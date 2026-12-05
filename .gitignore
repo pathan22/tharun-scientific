@@ -1,0 +1,22 @@
+# Dependencies & Build Output
+node_modules/
+build/
+dist/
+coverage/
+
+# Environment & Local Secrets
+.env*
+!.env.example
+
+# Runtime Database & Private Payment Proofs
+data/*.db
+data/*.db-wal
+data/*.db-shm
+data/payment_proofs/
+
+# Logs & OS Artifacts
+.DS_Store
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*

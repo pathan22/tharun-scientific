@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Tharun Scientific — Laboratory & Scientific Supplies | Kadapa</title>
+    <meta name="description" content="Tharun Scientific supplies laboratory glassware, scientific instruments, measuring equipment, consumables, and safety gear in Kadapa, Andhra Pradesh." />
+    <meta property="og:title" content="Tharun Scientific — Laboratory & Scientific Supplies" />
+    <meta property="og:description" content="Precision scientific equipment, glassware, reagents, and laboratory consumables in Kadapa, Andhra Pradesh." />
+    <meta property="og:type" content="website" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <script>
+      (function () {
+        window.addEventListener(
+          'error',
+          function (event) {
+            var filename = event && typeof event.filename === 'string' ? event.filename : '';
+            var msg = event && typeof event.message === 'string' ? event.message : '';
+            if (filename.indexOf('chrome-extension://') === 0 && msg.indexOf('Cannot set property fetch') !== -1) {
+              event.preventDefault();
+              event.stopImmediatePropagation();
+            }
+          },
+          true
+        );
+        try {
+          var saved = localStorage.getItem('tharun_scientific_theme_v1');
+          var prefersDark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
+          var useDark = saved === 'dark' || ((!saved || saved === 'system') && prefersDark);
+          if (useDark) document.documentElement.classList.add('dark');
+          else document.documentElement.classList.remove('dark');
+        } catch (e) {}
+      })();
+    </script>
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link href="https://fonts.googleapis.com/css2?family=DM+Sans:ital,opsz,wght@0,9..40,400..700;1,9..40,400..700&family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@500;600;700&display=swap" rel="stylesheet" />
+  </head>
+  <body class="bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 antialiased selection:bg-cyan-100 dark:selection:bg-cyan-900 selection:text-slate-900 dark:selection:text-slate-100 transition-colors duration-200">
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

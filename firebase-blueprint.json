@@ -1,0 +1,238 @@
+{
+  "entities": {
+    "Product": {
+      "title": "Product",
+      "description": "Scientific laboratory product in the Tharun Scientific catalogue.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 2, "maxLength": 180 },
+        "slug": { "type": "string", "minLength": 2, "maxLength": 200 },
+        "sku": { "type": "string", "minLength": 2, "maxLength": 64 },
+        "brand": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "manufacturer": { "type": "string", "maxLength": 120 },
+        "categoryId": { "type": "string", "maxLength": 64 },
+        "categoryName": { "type": "string", "maxLength": 80 },
+        "description": { "type": "string", "maxLength": 4000 },
+        "priceInr": { "type": "number" },
+        "mrpInr": { "type": "number" },
+        "packagingSize": { "type": "string", "maxLength": 80 },
+        "specifications": { "type": "object" },
+        "stockQuantity": { "type": "integer" },
+        "availability": { "type": "string", "enum": ["in_stock", "low_stock", "out_of_stock"] },
+        "safetyClass": { "type": "string", "enum": ["standard", "hazardous", "restricted"] },
+        "restrictionNotice": { "type": "string", "maxLength": 500 },
+        "requiresDocumentation": { "type": "boolean" },
+        "isSampleData": { "type": "boolean" },
+        "isFeatured": { "type": "boolean" },
+        "isBestSeller": { "type": "boolean" },
+        "isNewArrival": { "type": "boolean" },
+        "isOffer": { "type": "boolean" },
+        "images": { "type": "array" },
+        "keywords": { "type": "array" },
+        "chemicalFormula": { "type": "string", "maxLength": 64 },
+        "casNumber": { "type": "string", "maxLength": 64 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "name", "sku", "brand", "categoryId", "categoryName", "priceInr", "stockQuantity", "availability", "safetyClass", "requiresDocumentation", "isSampleData", "createdAt", "updatedAt"]
+    },
+    "Category": {
+      "title": "Category",
+      "description": "Catalogue category for Tharun Scientific.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 2, "maxLength": 80 },
+        "slug": { "type": "string", "minLength": 2, "maxLength": 80 },
+        "description": { "type": "string", "maxLength": 400 },
+        "displayOrder": { "type": "integer" },
+        "isActive": { "type": "boolean" }
+      },
+      "required": ["id", "name", "slug", "displayOrder", "isActive"]
+    },
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Private customer profile information isolated by user ID.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "displayName": { "type": "string", "maxLength": 120 },
+        "email": { "type": "string", "format": "email", "maxLength": 180 },
+        "phone": { "type": "string", "maxLength": 24 },
+        "institutionName": { "type": "string", "maxLength": 160 },
+        "gstNumber": { "type": "string", "maxLength": 32 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "displayName", "email", "createdAt", "updatedAt"]
+    },
+    "SavedAddress": {
+      "title": "SavedAddress",
+      "description": "Customer saved delivery address.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "userId": { "type": "string", "maxLength": 128 },
+        "label": { "type": "string", "maxLength": 40 },
+        "recipientName": { "type": "string", "maxLength": 120 },
+        "phone": { "type": "string", "maxLength": 24 },
+        "line1": { "type": "string", "maxLength": 200 },
+        "line2": { "type": "string", "maxLength": 200 },
+        "city": { "type": "string", "maxLength": 80 },
+        "state": { "type": "string", "maxLength": 80 },
+        "pinCode": { "type": "string", "pattern": "^[0-9]{6}$", "maxLength": 6 },
+        "isDefault": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "userId", "label", "recipientName", "phone", "line1", "city", "state", "pinCode", "isDefault", "createdAt"]
+    },
+    "CartItem": {
+      "title": "CartItem",
+      "description": "Persistent shopping cart line item owned by customer.",
+      "type": "object",
+      "properties": {
+        "productId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "quantity": { "type": "integer" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["productId", "quantity", "updatedAt"]
+    },
+    "Order": {
+      "title": "Order",
+      "description": "Customer purchase order or quote request.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "orderNumber": { "type": "string", "maxLength": 40 },
+        "userId": { "type": "string", "maxLength": 128 },
+        "customerName": { "type": "string", "maxLength": 120 },
+        "customerEmail": { "type": "string", "maxLength": 180 },
+        "customerPhone": { "type": "string", "maxLength": 24 },
+        "shippingAddress": { "type": "object" },
+        "items": { "type": "array" },
+        "subtotalInr": { "type": "number" },
+        "gstInr": { "type": "number" },
+        "deliveryChargeInr": { "type": "number" },
+        "totalInr": { "type": "number" },
+        "paymentMethod": { "type": "string", "enum": ["cod", "quote_request"] },
+        "paymentStatus": { "type": "string", "enum": ["pending_cod", "quote_requested", "paid_verified"] },
+        "status": { "type": "string", "enum": ["Pending", "Confirmed", "Processing", "Shipped", "Delivered", "Cancelled"] },
+        "complianceDocumentRef": { "type": "string", "maxLength": 300 },
+        "notes": { "type": "string", "maxLength": 500 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "orderNumber", "userId", "customerName", "customerEmail", "customerPhone", "shippingAddress", "items", "subtotalInr", "gstInr", "deliveryChargeInr", "totalInr", "paymentMethod", "paymentStatus", "status", "createdAt", "updatedAt"]
+    },
+    "Review": {
+      "title": "Review",
+      "description": "Customer review for a product or Tharun Scientific.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "productId": { "type": "string", "maxLength": 128 },
+        "userId": { "type": "string", "maxLength": 128 },
+        "authorName": { "type": "string", "maxLength": 100 },
+        "organization": { "type": "string", "maxLength": 140 },
+        "rating": { "type": "integer" },
+        "comment": { "type": "string", "maxLength": 800 },
+        "isSampleData": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "userId", "authorName", "rating", "comment", "isSampleData", "createdAt"]
+    },
+    "Banner": {
+      "title": "Banner",
+      "description": "Promotional banner managed by Admin.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "title": { "type": "string", "maxLength": 120 },
+        "subtitle": { "type": "string", "maxLength": 240 },
+        "ctaLabel": { "type": "string", "maxLength": 40 },
+        "targetCategory": { "type": "string", "maxLength": 64 },
+        "isActive": { "type": "boolean" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "title", "subtitle", "ctaLabel", "isActive", "updatedAt"]
+    },
+    "StoreSettings": {
+      "title": "StoreSettings",
+      "description": "Configurable business contact, tax, and payment settings.",
+      "type": "object",
+      "properties": {
+        "businessName": { "type": "string", "maxLength": 120 },
+        "address": { "type": "string", "maxLength": 300 },
+        "city": { "type": "string", "maxLength": 80 },
+        "state": { "type": "string", "maxLength": 80 },
+        "pinCode": { "type": "string", "maxLength": 12 },
+        "phone": { "type": "string", "maxLength": 40 },
+        "email": { "type": "string", "maxLength": 120 },
+        "openingHours": { "type": "string", "maxLength": 160 },
+        "gstPercent": { "type": "number" },
+        "freeDeliveryThresholdInr": { "type": "number" },
+        "standardDeliveryFeeInr": { "type": "number" },
+        "codEnabled": { "type": "boolean" },
+        "quoteRequestEnabled": { "type": "boolean" },
+        "onlinePaymentGatewayConfigured": { "type": "boolean" },
+        "isPlaceholderContact": { "type": "boolean" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["businessName", "address", "phone", "email", "openingHours", "gstPercent", "freeDeliveryThresholdInr", "standardDeliveryFeeInr", "codEnabled", "quoteRequestEnabled", "onlinePaymentGatewayConfigured", "updatedAt"]
+    },
+    "AdminMember": {
+      "title": "AdminMember",
+      "description": "Authorized administrator registry document.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128 },
+        "email": { "type": "string", "maxLength": 180 },
+        "addedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "email", "addedAt"]
+    }
+  },
+  "firestore": {
+    "/products/{productId}": {
+      "schema": { "$ref": "#/entities/Product" },
+      "description": "Publicly readable scientific product catalogue; admin-only writes."
+    },
+    "/categories/{categoryId}": {
+      "schema": { "$ref": "#/entities/Category" },
+      "description": "Publicly readable product categories; admin-only writes."
+    },
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Private customer PII profile; owner or admin only."
+    },
+    "/users/{userId}/addresses/{addressId}": {
+      "schema": { "$ref": "#/entities/SavedAddress" },
+      "description": "Customer saved delivery addresses; owner or admin only."
+    },
+    "/users/{userId}/cart/{productId}": {
+      "schema": { "$ref": "#/entities/CartItem" },
+      "description": "Customer persistent shopping cart items; owner only."
+    },
+    "/orders/{orderId}": {
+      "schema": { "$ref": "#/entities/Order" },
+      "description": "Customer orders; owner can create and read own orders, admin can read/update all."
+    },
+    "/reviews/{reviewId}": {
+      "schema": { "$ref": "#/entities/Review" },
+      "description": "Product and storefront reviews; public read, authenticated create, owner/admin delete."
+    },
+    "/banners/{bannerId}": {
+      "schema": { "$ref": "#/entities/Banner" },
+      "description": "Promotional banners; public read, admin-only write."
+    },
+    "/settings/{settingId}": {
+      "schema": { "$ref": "#/entities/StoreSettings" },
+      "description": "Configurable store settings; public read, admin-only write."
+    },
+    "/admins/{adminId}": {
+      "schema": { "$ref": "#/entities/AdminMember" },
+      "description": "Authorized administrator registry; admin-only read/write."
+    }
+  }
+}

@@ -1,0 +1,1661 @@
+import fs from 'fs';
+import { DatabaseSync } from 'node:sqlite';
+import path from 'path';
+import {
+  INITIAL_BANNERS,
+  INITIAL_CATEGORIES,
+  INITIAL_STORE_SETTINGS,
+} from '../src/data/storeDefaults.ts';
+import type {
+  AiSettings,
+  AuditLogEntry,
+  Banner,
+  CatalogueDocumentRecord,
+  Category,
+  CustomerEnquiry,
+  OfflineSaleRecord,
+  Order,
+  Product,
+  Review,
+  StoreSettings,
+  UnansweredQuestion,
+  UploadedMediaAsset,
+  UserProfile,
+  WebsiteContent,
+} from '../src/types/store.ts';
+
+const DATA_DIR = process.env.DATA_DIR
+  ? path.resolve(process.env.DATA_DIR)
+  : path.resolve(process.cwd(), 'data');
+if (!fs.existsSync(DATA_DIR)) {
+  fs.mkdirSync(DATA_DIR, { recursive: true });
+}
+
+const DB_PATH = path.resolve(DATA_DIR, 'tharun_scientific.db');
+export const db = new DatabaseSync(DB_PATH);
+
+db.exec(`
+  PRAGMA journal_mode = WAL;
+  PRAGMA foreign_keys = ON;
+
+  CREATE TABLE IF NOT EXISTS products (
+    id TEXT PRIMARY KEY,
+    slug TEXT NOT NULL,
+    sku TEXT NOT NULL,
+    barcode TEXT DEFAULT '',
+    name TEXT NOT NULL,
+    brand TEXT NOT NULL,
+    manufacturer TEXT DEFAULT '',
+    categoryId TEXT NOT NULL,
+    categoryName TEXT NOT NULL,
+    description TEXT NOT NULL,
+    priceInr REAL NOT NULL,
+    mrpInr REAL,
+    packagingSize TEXT DEFAULT '',
+    specificationsJson TEXT DEFAULT '{}',
+    stockQuantity INTEGER NOT NULL DEFAULT 0,
+    availability TEXT NOT NULL,
+    safetyClass TEXT NOT NULL DEFAULT 'standard',
+    restrictionNotice TEXT DEFAULT '',
+    requiresDocumentation INTEGER NOT NULL DEFAULT 0,
+    isSampleData INTEGER NOT NULL DEFAULT 0,
+    isFeatured INTEGER NOT NULL DEFAULT 0,
+    isBestSeller INTEGER NOT NULL DEFAULT 0,
+    isNewArrival INTEGER NOT NULL DEFAULT 0,
+    isOffer INTEGER NOT NULL DEFAULT 0,
+    imagesJson TEXT DEFAULT '[]',
+    keywordsJson TEXT DEFAULT '[]',
+    chemicalFormula TEXT DEFAULT '',
+    casNumber TEXT DEFAULT '',
+    createdAt TEXT NOT NULL,
+    updatedAt TEXT NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS categories (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    slug TEXT NOT NULL,
+    description TEXT DEFAULT '',
+    displayOrder INTEGER NOT NULL DEFAULT 0,
+    isActive INTEGER NOT NULL DEFAULT 1
+  );
+
+  CREATE TABLE IF NOT EXISTS banners (
+    id TEXT PRIMARY KEY,
+    title TEXT NOT NULL,
+    subtitle TEXT NOT NULL,
+    ctaLabel TEXT NOT NULL,
+    targetCategory TEXT DEFAULT '',
+    isActive INTEGER NOT NULL DEFAULT 1,
+    updatedAt TEXT NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS reviews (
+    id TEXT PRIMARY KEY,
+    productId TEXT DEFAULT '',
+    userId TEXT NOT NULL,
+    authorName TEXT NOT NULL,
+    organization TEXT DEFAULT '',
+    rating INTEGER NOT NULL,
+    comment TEXT NOT NULL,
+    isSampleData INTEGER NOT NULL DEFAULT 0,
+    createdAt TEXT NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS store_settings (
+    id TEXT PRIMARY KEY,
+    businessName TEXT NOT NULL,
+    contactPerson TEXT DEFAULT 'V. Sreenivas',
+    address TEXT NOT NULL,
+    city TEXT DEFAULT 'Kadapa',
+    state TEXT DEFAULT 'Andhra Pradesh',
+    pinCode TEXT DEFAULT '516001',
+    phone TEXT NOT NULL,
+    secondaryPhone TEXT DEFAULT '',
+    email TEXT NOT NULL,
+    gstin TEXT DEFAULT '',
+    openingHours TEXT NOT NULL,
+    gstPercent REAL NOT NULL DEFAULT 18,
+    freeDeliveryThresholdInr REAL NOT NULL DEFAULT 5000,
+    standardDeliveryFeeInr REAL NOT NULL DEFAULT 180,
+    codEnabled INTEGER NOT NULL DEFAULT 1,
+    quoteRequestEnabled INTEGER NOT NULL DEFAULT 1,
+    upiPaymentEnabled INTEGER NOT NULL DEFAULT 1,
+    upiQrUrl TEXT DEFAULT '',
+    upiId TEXT DEFAULT '',
+    isPlaceholderContact INTEGER NOT NULL DEFAULT 1,
+    updatedAt TEXT NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS website_content (
+    id TEXT PRIMARY KEY,
+    logoUrl TEXT DEFAULT '',
+    defaultTheme TEXT DEFAULT 'system',
+    aboutHeading TEXT NOT NULL,
+    aboutStory TEXT NOT NULL,
+    aboutHighlights TEXT NOT NULL,
+    faqsJson TEXT NOT NULL,
+    shippingPolicy TEXT NOT NULL,
+    returnsPolicy TEXT NOT NULL,
+    privacyPolicy TEXT NOT NULL,
+    termsPolicy TEXT NOT NULL,
+    updatedAt TEXT NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS ai_settings (
+    id TEXT PRIMARY KEY,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    customInstructions TEXT NOT NULL,
+    strictVerifiedOnly INTEGER NOT NULL DEFAULT 0,
+    updatedAt TEXT NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS ai_unanswered_questions (
+    id TEXT PRIMARY KEY,
+    question TEXT NOT NULL,
+    userEmail TEXT DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'open',
+    createdAt TEXT NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS enquiries (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    email TEXT NOT NULL,
+    phone TEXT DEFAULT '',
+    subject TEXT NOT NULL,
+    message TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'new',
+    adminNotes TEXT DEFAULT '',
+    createdAt TEXT NOT NULL,
+    updatedAt TEXT NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS customers (
+    uid TEXT PRIMARY KEY,
+    displayName TEXT NOT NULL,
+    email TEXT NOT NULL,
+    phone TEXT DEFAULT '',
+    institutionName TEXT DEFAULT '',
+    gstNumber TEXT DEFAULT '',
+    isDisabled INTEGER NOT NULL DEFAULT 0,
+    createdAt TEXT NOT NULL,
+    updatedAt TEXT NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS orders (
+    id TEXT PRIMARY KEY,
+    orderNumber TEXT NOT NULL,
+    userId TEXT NOT NULL,
+    customerName TEXT NOT NULL,
+    customerEmail TEXT NOT NULL,
+    customerPhone TEXT NOT NULL,
+    shippingAddressJson TEXT NOT NULL,
+    itemsJson TEXT NOT NULL,
+    subtotalInr REAL NOT NULL,
+    gstInr REAL NOT NULL,
+    deliveryChargeInr REAL NOT NULL,
+    totalInr REAL NOT NULL,
+    paymentMethod TEXT NOT NULL,
+    paymentStatus TEXT NOT NULL,
+    paymentReferenceId TEXT DEFAULT '',
+    paymentProofUrl TEXT DEFAULT '',
+    paymentProofFile TEXT DEFAULT '',
+    paymentProofUploadedAt TEXT DEFAULT '',
+    paymentVerificationNote TEXT DEFAULT '',
+    status TEXT NOT NULL,
+    trackingNumber TEXT DEFAULT '',
+    carrierName TEXT DEFAULT '',
+    trackingUrl TEXT DEFAULT '',
+    complianceDocumentRef TEXT DEFAULT '',
+    notes TEXT DEFAULT '',
+    createdAt TEXT NOT NULL,
+    updatedAt TEXT NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS catalogue_documents (
+    id TEXT PRIMARY KEY,
+    filename TEXT NOT NULL,
+    mimeType TEXT NOT NULL,
+    sizeBytes INTEGER NOT NULL,
+    fileUrl TEXT NOT NULL,
+    extractedCount INTEGER NOT NULL DEFAULT 0,
+    flaggedCount INTEGER NOT NULL DEFAULT 0,
+    pageCount INTEGER NOT NULL DEFAULT 0,
+    importedCount INTEGER NOT NULL DEFAULT 0,
+    duplicateCount INTEGER NOT NULL DEFAULT 0,
+    failedCount INTEGER NOT NULL DEFAULT 0,
+    verificationSummary TEXT DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'previewed',
+    uploadedBy TEXT NOT NULL,
+    createdAt TEXT NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS uploaded_assets (
+    id TEXT PRIMARY KEY,
+    filename TEXT NOT NULL,
+    mimeType TEXT NOT NULL,
+    sizeBytes INTEGER NOT NULL,
+    fileUrl TEXT NOT NULL,
+    kind TEXT NOT NULL DEFAULT 'product_image',
+    verified INTEGER NOT NULL DEFAULT 1,
+    verificationNote TEXT DEFAULT '',
+    uploadedBy TEXT NOT NULL,
+    createdAt TEXT NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS admin_accounts (
+    id TEXT PRIMARY KEY,
+    username TEXT DEFAULT '',
+    email TEXT NOT NULL UNIQUE,
+    passwordHash TEXT NOT NULL,
+    role TEXT NOT NULL DEFAULT 'owner_admin',
+    createdAt TEXT NOT NULL,
+    updatedAt TEXT NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS admin_sessions (
+    tokenHash TEXT PRIMARY KEY,
+    email TEXT NOT NULL,
+    role TEXT NOT NULL,
+    expiresAt TEXT NOT NULL,
+    createdAt TEXT NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS audit_logs (
+    id TEXT PRIMARY KEY,
+    actorEmail TEXT NOT NULL,
+    action TEXT NOT NULL,
+    targetType TEXT NOT NULL,
+    targetId TEXT NOT NULL,
+    details TEXT NOT NULL,
+    ipAddress TEXT DEFAULT '',
+    createdAt TEXT NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS server_config (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS inventory (
+    productId TEXT PRIMARY KEY,
+    sku TEXT NOT NULL,
+    totalQuantity INTEGER NOT NULL DEFAULT 0,
+    reservedQuantity INTEGER NOT NULL DEFAULT 0,
+    availableQuantity INTEGER NOT NULL DEFAULT 0,
+    minThreshold INTEGER NOT NULL DEFAULT 5,
+    status TEXT NOT NULL DEFAULT 'out_of_stock',
+    lastUpdatedBy TEXT NOT NULL DEFAULT 'system',
+    updatedAt TEXT NOT NULL
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_inventory_sku ON inventory(sku);
+
+  CREATE TABLE IF NOT EXISTS stock_movements (
+    id TEXT PRIMARY KEY,
+    productId TEXT NOT NULL,
+    sku TEXT NOT NULL,
+    productName TEXT NOT NULL,
+    movementType TEXT NOT NULL,
+    quantityDelta INTEGER NOT NULL,
+    previousTotal INTEGER NOT NULL,
+    newTotal INTEGER NOT NULL,
+    previousAvailable INTEGER NOT NULL,
+    newAvailable INTEGER NOT NULL,
+    reason TEXT DEFAULT '',
+    referenceId TEXT DEFAULT '',
+    source TEXT NOT NULL DEFAULT 'manual',
+    performedBy TEXT NOT NULL,
+    createdAt TEXT NOT NULL
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_stock_movements_product ON stock_movements(productId, createdAt DESC);
+
+  CREATE TABLE IF NOT EXISTS inventory_import_batches (
+    id TEXT PRIMARY KEY,
+    fileHash TEXT NOT NULL UNIQUE,
+    filename TEXT NOT NULL,
+    rowCount INTEGER NOT NULL,
+    updatedCount INTEGER NOT NULL,
+    importedBy TEXT NOT NULL,
+    createdAt TEXT NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS ai_stock_proposals (
+    id TEXT PRIMARY KEY,
+    productId TEXT NOT NULL,
+    sku TEXT NOT NULL,
+    productName TEXT NOT NULL,
+    operation TEXT NOT NULL,
+    quantity INTEGER NOT NULL,
+    currentTotal INTEGER NOT NULL,
+    currentAvailable INTEGER NOT NULL,
+    proposedTotal INTEGER NOT NULL,
+    proposedAvailable INTEGER NOT NULL,
+    currentThreshold INTEGER NOT NULL,
+    proposedThreshold INTEGER NOT NULL,
+    reason TEXT DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'pending',
+    proposedBy TEXT NOT NULL,
+    createdAt TEXT NOT NULL,
+    expiresAt TEXT NOT NULL,
+    confirmedAt TEXT DEFAULT '',
+    confirmedBy TEXT DEFAULT ''
+  );
+
+  CREATE TABLE IF NOT EXISTS offline_sales (
+    id TEXT PRIMARY KEY,
+    receiptNumber TEXT NOT NULL,
+    transactionType TEXT NOT NULL,
+    productId TEXT NOT NULL,
+    sku TEXT NOT NULL,
+    barcode TEXT DEFAULT '',
+    productName TEXT NOT NULL,
+    unitPriceInr REAL NOT NULL,
+    quantity INTEGER NOT NULL,
+    totalAmountInr REAL NOT NULL,
+    previousAvailable INTEGER NOT NULL,
+    newAvailable INTEGER NOT NULL,
+    stockDelta INTEGER NOT NULL,
+    reason TEXT DEFAULT '',
+    customerNote TEXT DEFAULT '',
+    paymentMode TEXT NOT NULL DEFAULT 'cash',
+    relatedSaleId TEXT DEFAULT '',
+    adminEmail TEXT NOT NULL,
+    adminUsername TEXT DEFAULT '',
+    createdAt TEXT NOT NULL
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_offline_sales_created ON offline_sales(createdAt DESC);
+`);
+
+try {
+  db.exec(`ALTER TABLE website_content ADD COLUMN defaultTheme TEXT DEFAULT 'system';`);
+} catch {
+  // Column already exists
+}
+for (const alterSql of [
+  `ALTER TABLE catalogue_documents ADD COLUMN pageCount INTEGER NOT NULL DEFAULT 0;`,
+  `ALTER TABLE catalogue_documents ADD COLUMN importedCount INTEGER NOT NULL DEFAULT 0;`,
+  `ALTER TABLE catalogue_documents ADD COLUMN duplicateCount INTEGER NOT NULL DEFAULT 0;`,
+  `ALTER TABLE catalogue_documents ADD COLUMN failedCount INTEGER NOT NULL DEFAULT 0;`,
+  `ALTER TABLE catalogue_documents ADD COLUMN verificationSummary TEXT DEFAULT '';`,
+  `ALTER TABLE store_settings ADD COLUMN contactPerson TEXT DEFAULT 'V. Sreenivas';`,
+  `ALTER TABLE store_settings ADD COLUMN secondaryPhone TEXT DEFAULT '';`,
+  `ALTER TABLE store_settings ADD COLUMN gstin TEXT DEFAULT '';`,
+  `ALTER TABLE store_settings ADD COLUMN upiPaymentEnabled INTEGER NOT NULL DEFAULT 1;`,
+  `ALTER TABLE store_settings ADD COLUMN upiQrUrl TEXT DEFAULT '';`,
+  `ALTER TABLE store_settings ADD COLUMN upiId TEXT DEFAULT '';`,
+  `ALTER TABLE admin_accounts ADD COLUMN username TEXT DEFAULT '';`,
+  `ALTER TABLE orders ADD COLUMN paymentReferenceId TEXT DEFAULT '';`,
+  `ALTER TABLE orders ADD COLUMN paymentProofUrl TEXT DEFAULT '';`,
+  `ALTER TABLE orders ADD COLUMN paymentProofFile TEXT DEFAULT '';`,
+  `ALTER TABLE orders ADD COLUMN paymentProofUploadedAt TEXT DEFAULT '';`,
+  `ALTER TABLE orders ADD COLUMN paymentVerificationNote TEXT DEFAULT '';`,
+  `ALTER TABLE products ADD COLUMN barcode TEXT DEFAULT '';`,
+]) {
+  try {
+    db.exec(alterSql);
+  } catch {
+    // Column already exists
+  }
+}
+
+const DEFAULT_FAQS = [
+  {
+    id: 'faq-1',
+    question: 'Are the prices and stock statuses shown on the website live?',
+    answer:
+      'Yes. Products, pricing, and stock availability reflect the live Tharun Scientifics inventory managed in the store database.',
+  },
+  {
+    id: 'faq-2',
+    question: 'How do I order restricted or hazardous laboratory chemicals?',
+    answer:
+      'Restricted or controlled chemicals cannot be purchased via unrestricted instant checkout. Customers must provide institutional registration or laboratory authorization details during checkout and submit via Request a Quote for compliance review.',
+  },
+  {
+    id: 'faq-3',
+    question: 'What payment options are available?',
+    answer:
+      'Tharun Scientifics supports UPI QR payments (with screenshot & reference ID verification), Cash on Delivery for eligible standard items, and Institutional Purchase Orders / Quote Requests.',
+  },
+  {
+    id: 'faq-4',
+    question: 'Do you provide GST invoices for colleges and laboratories?',
+    answer:
+      'Yes. Provide your institution name and GSTIN in your profile or checkout notes to receive itemized GST invoicing.',
+  },
+];
+
+const DEFAULT_WEBSITE_CONTENT: WebsiteContent = {
+  logoUrl: '',
+  defaultTheme: 'system',
+  aboutHeading: 'About Tharun Scientific',
+  aboutStory:
+    'Tharun Scientific is a dedicated scientific and laboratory supplies store based in Kadapa, Andhra Pradesh, India. We serve academic departments, junior and degree colleges, medical diagnostic laboratories, water testing units, and industrial quality-control facilities.',
+  aboutHighlights:
+    'Our catalogue spans Laboratory Chemicals, Borosilicate Glassware, Scientific Instruments, Measuring Instruments, Laboratory Equipment, Daily Consumables, Personal Protective Safety Gear, and Educational Practical Kits.',
+  faqs: DEFAULT_FAQS,
+  shippingPolicy:
+    'Tharun Scientific dispatches laboratory glassware, instruments, and reagents from Kadapa, Andhra Pradesh using protective foam-lined cartons. Hazardous and restricted chemicals are shipped only after institutional compliance verification.',
+  returnsPolicy:
+    'Inspect glassware and scientific instruments upon delivery. Any transit breakage or SKU discrepancy must be reported with unboxing photos within 48 hours of receipt. Opened chemical reagents and sterile consumables cannot be returned once factory seals are broken.',
+  privacyPolicy:
+    'Tharun Scientific collects only the name, phone number, email, institutional GSTIN, and delivery address necessary to fulfill and track your orders. Customer PII is strictly restricted to the customer and authorized store administrators.',
+  termsPolicy:
+    'Products supplied by Tharun Scientific are intended strictly for authorized academic, research, clinical, and industrial laboratory applications. Orders containing restricted or hazardous materials require institutional credentials.',
+  updatedAt: new Date().toISOString(),
+};
+
+const DEFAULT_AI_SETTINGS: AiSettings = {
+  enabled: true,
+  customInstructions:
+    'Be polite, accurate, and concise. Prioritize Kadapa institutional and academic customers and always ground answers in live catalogue availability.',
+  strictVerifiedOnly: false,
+  updatedAt: new Date().toISOString(),
+};
+
+export function seedDatabaseIfEmpty() {
+  const catCount = (db.prepare('SELECT COUNT(*) as cnt FROM categories').get() as { cnt: number }).cnt;
+  if (catCount === 0) {
+    const insertCat = db.prepare(
+      'INSERT INTO categories (id, name, slug, description, displayOrder, isActive) VALUES (?, ?, ?, ?, ?, ?)'
+    );
+    for (const c of INITIAL_CATEGORIES) {
+      insertCat.run(c.id, c.name, c.slug, c.description || '', c.displayOrder, c.isActive ? 1 : 0);
+    }
+  }
+
+  const bannerCount = (db.prepare('SELECT COUNT(*) as cnt FROM banners').get() as { cnt: number }).cnt;
+  if (bannerCount === 0) {
+    const insertBanner = db.prepare(
+      'INSERT INTO banners (id, title, subtitle, ctaLabel, targetCategory, isActive, updatedAt) VALUES (?, ?, ?, ?, ?, ?, ?)'
+    );
+    for (const b of INITIAL_BANNERS) {
+      insertBanner.run(
+        b.id,
+        b.title,
+        b.subtitle,
+        b.ctaLabel,
+        b.targetCategory || '',
+        b.isActive ? 1 : 0,
+        b.updatedAt
+      );
+    }
+  }
+
+  const settingsRow = db
+    .prepare('SELECT id, isPlaceholderContact FROM store_settings WHERE id = ?')
+    .get('store') as { id: string; isPlaceholderContact: number } | undefined;
+  if (!settingsRow) {
+    saveStoreSettingsRow(INITIAL_STORE_SETTINGS);
+  } else if (settingsRow.isPlaceholderContact === 1) {
+    const existing = getStoreSettingsRow();
+    saveStoreSettingsRow({
+      ...existing,
+      businessName: INITIAL_STORE_SETTINGS.businessName,
+      contactPerson: INITIAL_STORE_SETTINGS.contactPerson,
+      address: INITIAL_STORE_SETTINGS.address,
+      city: INITIAL_STORE_SETTINGS.city,
+      state: INITIAL_STORE_SETTINGS.state,
+      pinCode: INITIAL_STORE_SETTINGS.pinCode,
+      phone: INITIAL_STORE_SETTINGS.phone,
+      secondaryPhone: INITIAL_STORE_SETTINGS.secondaryPhone,
+      email: INITIAL_STORE_SETTINGS.email,
+      gstin: INITIAL_STORE_SETTINGS.gstin,
+      openingHours: INITIAL_STORE_SETTINGS.openingHours,
+      isPlaceholderContact: false,
+      updatedAt: new Date().toISOString(),
+    });
+  }
+
+  const webRow = db.prepare('SELECT id FROM website_content WHERE id = ?').get('main');
+  if (!webRow) {
+    saveWebsiteContentRow(DEFAULT_WEBSITE_CONTENT);
+  }
+
+  const aiRow = db.prepare('SELECT id FROM ai_settings WHERE id = ?').get('main');
+  if (!aiRow) {
+    saveAiSettingsRow(DEFAULT_AI_SETTINGS);
+  }
+
+  ensureAllProductsHaveSkusAndBarcodes();
+  syncMissingInventoryRows();
+}
+
+export function getOrCreateServerConfig(key: string, generator: () => string): string {
+  const row = db.prepare('SELECT value FROM server_config WHERE key = ?').get(key) as
+    | { value: string }
+    | undefined;
+  if (row?.value) return row.value;
+  const generated = generator();
+  db.prepare('INSERT OR IGNORE INTO server_config (key, value) VALUES (?, ?)').run(key, generated);
+  const after = db.prepare('SELECT value FROM server_config WHERE key = ?').get(key) as { value: string };
+  return after.value;
+}
+
+export function computeInventoryStatus(
+  availableQuantity: number,
+  minThreshold: number,
+  currentAvailability?: string
+): 'in_stock' | 'low_stock' | 'out_of_stock' | 'unconfirmed' {
+  if (currentAvailability === 'unconfirmed' && availableQuantity <= 0) {
+    return 'unconfirmed';
+  }
+  if (availableQuantity <= 0) return 'out_of_stock';
+  if (availableQuantity <= Math.max(0, minThreshold)) return 'low_stock';
+  return 'in_stock';
+}
+
+export function syncMissingInventoryRows(): void {
+  const products = db
+    .prepare('SELECT id, sku, name, stockQuantity, availability, updatedAt FROM products')
+    .all() as Array<{
+    id: string;
+    sku: string;
+    name: string;
+    stockQuantity: number;
+    availability: string;
+    updatedAt: string;
+  }>;
+  const insertInv = db.prepare(`
+    INSERT OR IGNORE INTO inventory (
+      productId, sku, totalQuantity, reservedQuantity, availableQuantity,
+      minThreshold, status, lastUpdatedBy, updatedAt
+    ) VALUES (?, ?, ?, 0, ?, 5, ?, 'system_sync', ?)
+  `);
+  for (const p of products) {
+    const qty = Math.max(0, Math.floor(Number(p.stockQuantity) || 0));
+    const status = computeInventoryStatus(qty, 5, p.availability);
+    insertInv.run(p.id, p.sku, qty, qty, status, p.updatedAt || new Date().toISOString());
+  }
+}
+
+function rowToProduct(r: Record<string, unknown>): Product {
+  return {
+    id: String(r.id),
+    slug: String(r.slug),
+    sku: String(r.sku),
+    barcode: r.barcode ? String(r.barcode) : undefined,
+    name: String(r.name),
+    brand: String(r.brand),
+    manufacturer: r.manufacturer ? String(r.manufacturer) : undefined,
+    categoryId: String(r.categoryId),
+    categoryName: String(r.categoryName),
+    description: String(r.description),
+    priceInr: Number(r.priceInr),
+    mrpInr: r.mrpInr != null ? Number(r.mrpInr) : undefined,
+    packagingSize: r.packagingSize ? String(r.packagingSize) : undefined,
+    specifications: JSON.parse(String(r.specificationsJson || '{}')),
+    stockQuantity: Number(r.stockQuantity),
+    availability: String(r.availability) as Product['availability'],
+    safetyClass: String(r.safetyClass) as Product['safetyClass'],
+    restrictionNotice: r.restrictionNotice ? String(r.restrictionNotice) : undefined,
+    requiresDocumentation: Boolean(r.requiresDocumentation),
+    isSampleData: Boolean(r.isSampleData),
+    isFeatured: Boolean(r.isFeatured),
+    isBestSeller: Boolean(r.isBestSeller),
+    isNewArrival: Boolean(r.isNewArrival),
+    isOffer: Boolean(r.isOffer),
+    images: JSON.parse(String(r.imagesJson || '[]')),
+    keywords: JSON.parse(String(r.keywordsJson || '[]')),
+    chemicalFormula: r.chemicalFormula ? String(r.chemicalFormula) : undefined,
+    casNumber: r.casNumber ? String(r.casNumber) : undefined,
+    createdAt: String(r.createdAt),
+    updatedAt: String(r.updatedAt),
+  };
+}
+
+export function listProducts(): Product[] {
+  const rows = db.prepare('SELECT * FROM products ORDER BY updatedAt DESC').all() as Record<string, unknown>[];
+  return rows.map(rowToProduct);
+}
+
+export function getProductById(id: string): Product | null {
+  const row = db.prepare('SELECT * FROM products WHERE id = ? LIMIT 1').get(id) as
+    | Record<string, unknown>
+    | undefined;
+  return row ? rowToProduct(row) : null;
+}
+
+export function findProductByIdentifier(identifier: string): Product | null {
+  const needle = identifier.trim();
+  if (!needle) return null;
+  const row = db
+    .prepare(
+      `SELECT * FROM products
+       WHERE id = ?
+          OR LOWER(TRIM(sku)) = LOWER(?)
+          OR (TRIM(COALESCE(barcode, '')) != '' AND LOWER(TRIM(barcode)) = LOWER(?))
+       LIMIT 1`
+    )
+    .get(needle, needle, needle) as Record<string, unknown> | undefined;
+  return row ? rowToProduct(row) : null;
+}
+
+export function normalizeBarcodeString(raw: string): string {
+  return String(raw || '')
+    .trim()
+    .replace(/[^\x20-\x7E]/g, '')
+    .slice(0, 64);
+}
+
+export function isSkuTaken(sku: string, excludeProductId?: string): boolean {
+  const clean = sku.trim();
+  if (!clean) return false;
+  const row = excludeProductId
+    ? (db
+        .prepare('SELECT id FROM products WHERE LOWER(TRIM(sku)) = LOWER(?) AND id != ? LIMIT 1')
+        .get(clean, excludeProductId) as { id: string } | undefined)
+    : (db
+        .prepare('SELECT id FROM products WHERE LOWER(TRIM(sku)) = LOWER(?) LIMIT 1')
+        .get(clean) as { id: string } | undefined);
+  return Boolean(row);
+}
+
+export function isBarcodeTaken(barcode: string, excludeProductId?: string): boolean {
+  const clean = normalizeBarcodeString(barcode);
+  if (!clean) return false;
+  const row = excludeProductId
+    ? (db
+        .prepare(
+          "SELECT id FROM products WHERE TRIM(COALESCE(barcode, '')) != '' AND LOWER(TRIM(barcode)) = LOWER(?) AND id != ? LIMIT 1"
+        )
+        .get(clean, excludeProductId) as { id: string } | undefined)
+    : (db
+        .prepare(
+          "SELECT id FROM products WHERE TRIM(COALESCE(barcode, '')) != '' AND LOWER(TRIM(barcode)) = LOWER(?) LIMIT 1"
+        )
+        .get(clean) as { id: string } | undefined);
+  return Boolean(row);
+}
+
+export function generateUniqueSku(categoryId?: string, usedLowerSkus?: Set<string>): string {
+  const used =
+    usedLowerSkus ||
+    new Set(
+      (db.prepare('SELECT sku FROM products').all() as Array<{ sku: string }>).map((r) =>
+        String(r.sku || '')
+          .trim()
+          .toLowerCase()
+      )
+    );
+
+  const catPrefix =
+    (categoryId || 'PRD')
+      .replace(/[^a-zA-Z0-9]/g, '')
+      .toUpperCase()
+      .slice(0, 3) || 'PRD';
+
+  let seq = used.size + 1;
+  while (seq < 1_000_000) {
+    const candidate = `TS-${catPrefix}-${String(seq).padStart(4, '0')}`;
+    const lower = candidate.toLowerCase();
+    if (!used.has(lower)) {
+      used.add(lower);
+      return candidate;
+    }
+    seq += 1;
+  }
+  const fallback = `TS-${catPrefix}-${crypto.randomUUID().slice(0, 6).toUpperCase()}`;
+  used.add(fallback.toLowerCase());
+  return fallback;
+}
+
+export function generateUniqueCode128Barcode(usedLowerBarcodes?: Set<string>): string {
+  const used =
+    usedLowerBarcodes ||
+    new Set(
+      (
+        db
+          .prepare("SELECT barcode FROM products WHERE TRIM(COALESCE(barcode, '')) != ''")
+          .all() as Array<{ barcode: string }>
+      ).map((r) => normalizeBarcodeString(r.barcode).toLowerCase())
+    );
+
+  let maxCounter = 10000000;
+  for (const existing of used) {
+    const m = existing.match(/^ts(\d{8,10})$/i);
+    if (m) {
+      const n = Number(m[1]);
+      if (Number.isFinite(n) && n > maxCounter) {
+        maxCounter = n;
+      }
+    }
+  }
+
+  let next = maxCounter + 1;
+  while (next < 999999999) {
+    const candidate = `TS${String(next).padStart(8, '0')}`;
+    const lower = candidate.toLowerCase();
+    if (!used.has(lower)) {
+      used.add(lower);
+      return candidate;
+    }
+    next += 1;
+  }
+
+  const fallback = `TS${crypto.randomUUID().replace(/-/g, '').slice(0, 8).toUpperCase()}`;
+  used.add(fallback.toLowerCase());
+  return fallback;
+}
+
+export function ensureAllProductsHaveSkusAndBarcodes(): {
+  generatedSkus: number;
+  generatedBarcodes: number;
+} {
+  const rows = db
+    .prepare('SELECT id, sku, barcode, categoryId FROM products ORDER BY createdAt ASC, id ASC')
+    .all() as Array<{
+    id: string;
+    sku: string;
+    barcode: string;
+    categoryId: string;
+  }>;
+
+  const usedSkus = new Set<string>();
+  const usedBarcodes = new Set<string>();
+
+  for (const r of rows) {
+    const skuClean = String(r.sku || '').trim().toLowerCase();
+    if (skuClean && !usedSkus.has(skuClean)) {
+      usedSkus.add(skuClean);
+    }
+    const bcClean = normalizeBarcodeString(String(r.barcode || '')).toLowerCase();
+    if (bcClean && !usedBarcodes.has(bcClean)) {
+      usedBarcodes.add(bcClean);
+    }
+  }
+
+  let generatedSkus = 0;
+  let generatedBarcodes = 0;
+
+  const seenSkus = new Set<string>();
+  const seenBarcodes = new Set<string>();
+
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const updateSkuStmt = db.prepare('UPDATE products SET sku = ? WHERE id = ?');
+    const updateInvSkuStmt = db.prepare('UPDATE inventory SET sku = ? WHERE productId = ?');
+    const updateBarcodeStmt = db.prepare('UPDATE products SET barcode = ? WHERE id = ?');
+
+    for (const r of rows) {
+      const currentSku = String(r.sku || '').trim();
+      const currentSkuLower = currentSku.toLowerCase();
+      if (!currentSku || seenSkus.has(currentSkuLower)) {
+        const nextSku = generateUniqueSku(r.categoryId, usedSkus);
+        updateSkuStmt.run(nextSku, r.id);
+        updateInvSkuStmt.run(nextSku, r.id);
+        seenSkus.add(nextSku.toLowerCase());
+        generatedSkus += 1;
+      } else {
+        seenSkus.add(currentSkuLower);
+      }
+
+      const currentBc = normalizeBarcodeString(String(r.barcode || ''));
+      const currentBcLower = currentBc.toLowerCase();
+      if (!currentBc || seenBarcodes.has(currentBcLower)) {
+        const nextBc = generateUniqueCode128Barcode(usedBarcodes);
+        updateBarcodeStmt.run(nextBc, r.id);
+        seenBarcodes.add(nextBc.toLowerCase());
+        generatedBarcodes += 1;
+      } else {
+        if (currentBc !== String(r.barcode || '')) {
+          updateBarcodeStmt.run(currentBc, r.id);
+        }
+        seenBarcodes.add(currentBcLower);
+      }
+    }
+
+    db.exec(`
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_products_sku_unique
+        ON products(LOWER(TRIM(sku))) WHERE TRIM(sku) != '';
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_products_barcode_unique
+        ON products(LOWER(TRIM(barcode))) WHERE TRIM(COALESCE(barcode, '')) != '';
+    `);
+
+    db.exec('COMMIT');
+  } catch (err) {
+    try {
+      db.exec('ROLLBACK');
+    } catch {
+      // ignore rollback errors
+    }
+    throw err;
+  }
+
+  return { generatedSkus, generatedBarcodes };
+}
+
+export function upsertProductRow(p: Product): void {
+  db.prepare(`
+    INSERT INTO products (
+      id, slug, sku, barcode, name, brand, manufacturer, categoryId, categoryName,
+      description, priceInr, mrpInr, packagingSize, specificationsJson,
+      stockQuantity, availability, safetyClass, restrictionNotice,
+      requiresDocumentation, isSampleData, isFeatured, isBestSeller,
+      isNewArrival, isOffer, imagesJson, keywordsJson, chemicalFormula,
+      casNumber, createdAt, updatedAt
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(id) DO UPDATE SET
+      slug=excluded.slug, sku=excluded.sku, barcode=excluded.barcode, name=excluded.name, brand=excluded.brand,
+      manufacturer=excluded.manufacturer, categoryId=excluded.categoryId,
+      categoryName=excluded.categoryName, description=excluded.description,
+      priceInr=excluded.priceInr, mrpInr=excluded.mrpInr, packagingSize=excluded.packagingSize,
+      specificationsJson=excluded.specificationsJson, stockQuantity=excluded.stockQuantity,
+      availability=excluded.availability, safetyClass=excluded.safetyClass,
+      restrictionNotice=excluded.restrictionNotice, requiresDocumentation=excluded.requiresDocumentation,
+      isSampleData=excluded.isSampleData, isFeatured=excluded.isFeatured,
+      isBestSeller=excluded.isBestSeller, isNewArrival=excluded.isNewArrival,
+      isOffer=excluded.isOffer, imagesJson=excluded.imagesJson,
+      keywordsJson=excluded.keywordsJson, chemicalFormula=excluded.chemicalFormula,
+      casNumber=excluded.casNumber, updatedAt=excluded.updatedAt
+  `).run(
+    p.id,
+    p.slug,
+    p.sku,
+    p.barcode || '',
+    p.name,
+    p.brand,
+    p.manufacturer || '',
+    p.categoryId,
+    p.categoryName,
+    p.description,
+    p.priceInr,
+    p.mrpInr ?? p.priceInr,
+    p.packagingSize || '',
+    JSON.stringify(p.specifications || {}),
+    p.stockQuantity,
+    p.availability,
+    p.safetyClass,
+    p.restrictionNotice || '',
+    p.requiresDocumentation ? 1 : 0,
+    p.isSampleData ? 1 : 0,
+    p.isFeatured ? 1 : 0,
+    p.isBestSeller ? 1 : 0,
+    p.isNewArrival ? 1 : 0,
+    p.isOffer ? 1 : 0,
+    JSON.stringify(p.images || []),
+    JSON.stringify(p.keywords || []),
+    p.chemicalFormula || '',
+    p.casNumber || '',
+    p.createdAt,
+    p.updatedAt
+  );
+}
+
+export function batchUpsertProducts(products: Product[]): void {
+  if (products.length === 0) return;
+  db.exec('BEGIN');
+  try {
+    for (const p of products) {
+      upsertProductRow(p);
+    }
+    db.exec('COMMIT');
+  } catch (err) {
+    db.exec('ROLLBACK');
+    throw err;
+  }
+}
+
+export function deleteProductRow(id: string): void {
+  db.prepare('DELETE FROM products WHERE id = ?').run(id);
+}
+
+export function listCategories(): Category[] {
+  const rows = db.prepare('SELECT * FROM categories ORDER BY displayOrder ASC').all() as Record<string, unknown>[];
+  return rows.map((r) => ({
+    id: String(r.id),
+    name: String(r.name),
+    slug: String(r.slug),
+    description: r.description ? String(r.description) : '',
+    displayOrder: Number(r.displayOrder),
+    isActive: Boolean(r.isActive),
+  }));
+}
+
+export function upsertCategoryRow(c: Category): void {
+  db.prepare(`
+    INSERT INTO categories (id, name, slug, description, displayOrder, isActive)
+    VALUES (?, ?, ?, ?, ?, ?)
+    ON CONFLICT(id) DO UPDATE SET
+      name=excluded.name, slug=excluded.slug, description=excluded.description,
+      displayOrder=excluded.displayOrder, isActive=excluded.isActive
+  `).run(c.id, c.name, c.slug, c.description || '', c.displayOrder, c.isActive ? 1 : 0);
+}
+
+export function deleteCategoryRow(id: string): void {
+  db.prepare('DELETE FROM categories WHERE id = ?').run(id);
+}
+
+export function listBanners(): Banner[] {
+  const rows = db.prepare('SELECT * FROM banners ORDER BY updatedAt DESC').all() as Record<string, unknown>[];
+  return rows.map((r) => ({
+    id: String(r.id),
+    title: String(r.title),
+    subtitle: String(r.subtitle),
+    ctaLabel: String(r.ctaLabel),
+    targetCategory: r.targetCategory ? String(r.targetCategory) : undefined,
+    isActive: Boolean(r.isActive),
+    updatedAt: String(r.updatedAt),
+  }));
+}
+
+export function upsertBannerRow(b: Banner): void {
+  db.prepare(`
+    INSERT INTO banners (id, title, subtitle, ctaLabel, targetCategory, isActive, updatedAt)
+    VALUES (?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(id) DO UPDATE SET
+      title=excluded.title, subtitle=excluded.subtitle, ctaLabel=excluded.ctaLabel,
+      targetCategory=excluded.targetCategory, isActive=excluded.isActive, updatedAt=excluded.updatedAt
+  `).run(b.id, b.title, b.subtitle, b.ctaLabel, b.targetCategory || '', b.isActive ? 1 : 0, b.updatedAt);
+}
+
+export function deleteBannerRow(id: string): void {
+  db.prepare('DELETE FROM banners WHERE id = ?').run(id);
+}
+
+export function listReviews(): Review[] {
+  const rows = db.prepare('SELECT * FROM reviews ORDER BY createdAt DESC').all() as Record<string, unknown>[];
+  return rows.map((r) => ({
+    id: String(r.id),
+    productId: r.productId ? String(r.productId) : undefined,
+    userId: String(r.userId),
+    authorName: String(r.authorName),
+    organization: r.organization ? String(r.organization) : undefined,
+    rating: Number(r.rating),
+    comment: String(r.comment),
+    isSampleData: Boolean(r.isSampleData),
+    createdAt: String(r.createdAt),
+  }));
+}
+
+export function insertReviewRow(r: Review): void {
+  db.prepare(`
+    INSERT INTO reviews (id, productId, userId, authorName, organization, rating, comment, isSampleData, createdAt)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `).run(
+    r.id,
+    r.productId || '',
+    r.userId,
+    r.authorName,
+    r.organization || '',
+    r.rating,
+    r.comment,
+    r.isSampleData ? 1 : 0,
+    r.createdAt
+  );
+}
+
+export function getStoreSettingsRow(): StoreSettings {
+  const r = db.prepare('SELECT * FROM store_settings WHERE id = ?').get('store') as Record<string, unknown> | undefined;
+  if (!r) return INITIAL_STORE_SETTINGS;
+  return {
+    businessName: String(r.businessName),
+    contactPerson: String(r.contactPerson || 'V. Sreenivas'),
+    address: String(r.address),
+    city: String(r.city || 'Kadapa'),
+    state: String(r.state || 'Andhra Pradesh'),
+    pinCode: String(r.pinCode || '516001'),
+    phone: String(r.phone),
+    secondaryPhone: String(r.secondaryPhone || ''),
+    email: String(r.email),
+    gstin: String(r.gstin || ''),
+    openingHours: String(r.openingHours),
+    gstPercent: Number(r.gstPercent),
+    freeDeliveryThresholdInr: Number(r.freeDeliveryThresholdInr),
+    standardDeliveryFeeInr: Number(r.standardDeliveryFeeInr),
+    codEnabled: Boolean(r.codEnabled),
+    quoteRequestEnabled: Boolean(r.quoteRequestEnabled),
+    upiPaymentEnabled:
+      r.upiPaymentEnabled === undefined ? true : Boolean(r.upiPaymentEnabled),
+    upiQrUrl: String(r.upiQrUrl || ''),
+    upiId: String(r.upiId || ''),
+    isPlaceholderContact: Boolean(r.isPlaceholderContact),
+    updatedAt: String(r.updatedAt),
+  };
+}
+
+export function saveStoreSettingsRow(s: StoreSettings): void {
+  db.prepare(`
+    INSERT INTO store_settings (
+      id, businessName, contactPerson, address, city, state, pinCode, phone, secondaryPhone,
+      email, gstin, openingHours, gstPercent, freeDeliveryThresholdInr, standardDeliveryFeeInr,
+      codEnabled, quoteRequestEnabled, upiPaymentEnabled, upiQrUrl, upiId,
+      isPlaceholderContact, updatedAt
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(id) DO UPDATE SET
+      businessName=excluded.businessName, contactPerson=excluded.contactPerson, address=excluded.address,
+      city=excluded.city, state=excluded.state, pinCode=excluded.pinCode, phone=excluded.phone,
+      secondaryPhone=excluded.secondaryPhone, email=excluded.email, gstin=excluded.gstin,
+      openingHours=excluded.openingHours, gstPercent=excluded.gstPercent,
+      freeDeliveryThresholdInr=excluded.freeDeliveryThresholdInr,
+      standardDeliveryFeeInr=excluded.standardDeliveryFeeInr,
+      codEnabled=excluded.codEnabled, quoteRequestEnabled=excluded.quoteRequestEnabled,
+      upiPaymentEnabled=excluded.upiPaymentEnabled, upiQrUrl=excluded.upiQrUrl, upiId=excluded.upiId,
+      isPlaceholderContact=excluded.isPlaceholderContact, updatedAt=excluded.updatedAt
+  `).run(
+    'store',
+    s.businessName,
+    s.contactPerson || '',
+    s.address,
+    s.city || 'Kadapa',
+    s.state || 'Andhra Pradesh',
+    s.pinCode || '516001',
+    s.phone,
+    s.secondaryPhone || '',
+    s.email,
+    s.gstin || '',
+    s.openingHours,
+    s.gstPercent,
+    s.freeDeliveryThresholdInr,
+    s.standardDeliveryFeeInr,
+    s.codEnabled ? 1 : 0,
+    s.quoteRequestEnabled ? 1 : 0,
+    s.upiPaymentEnabled !== false ? 1 : 0,
+    s.upiQrUrl || '',
+    s.upiId || '',
+    s.isPlaceholderContact ? 1 : 0,
+    s.updatedAt
+  );
+}
+
+export function getWebsiteContentRow(): WebsiteContent {
+  const r = db.prepare('SELECT * FROM website_content WHERE id = ?').get('main') as Record<string, unknown> | undefined;
+  if (!r) return DEFAULT_WEBSITE_CONTENT;
+  const rawTheme = String(r.defaultTheme || 'system');
+  const defaultTheme =
+    rawTheme === 'light' || rawTheme === 'dark' || rawTheme === 'system' ? rawTheme : 'system';
+  return {
+    logoUrl: String(r.logoUrl || ''),
+    defaultTheme,
+    aboutHeading: String(r.aboutHeading),
+    aboutStory: String(r.aboutStory),
+    aboutHighlights: String(r.aboutHighlights),
+    faqs: JSON.parse(String(r.faqsJson || '[]')),
+    shippingPolicy: String(r.shippingPolicy),
+    returnsPolicy: String(r.returnsPolicy),
+    privacyPolicy: String(r.privacyPolicy),
+    termsPolicy: String(r.termsPolicy),
+    updatedAt: String(r.updatedAt),
+  };
+}
+
+export function saveWebsiteContentRow(w: WebsiteContent): void {
+  const cleanTheme =
+    w.defaultTheme === 'light' || w.defaultTheme === 'dark' || w.defaultTheme === 'system'
+      ? w.defaultTheme
+      : 'system';
+  db.prepare(`
+    INSERT INTO website_content (
+      id, logoUrl, defaultTheme, aboutHeading, aboutStory, aboutHighlights, faqsJson,
+      shippingPolicy, returnsPolicy, privacyPolicy, termsPolicy, updatedAt
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(id) DO UPDATE SET
+      logoUrl=excluded.logoUrl, defaultTheme=excluded.defaultTheme, aboutHeading=excluded.aboutHeading, aboutStory=excluded.aboutStory,
+      aboutHighlights=excluded.aboutHighlights, faqsJson=excluded.faqsJson,
+      shippingPolicy=excluded.shippingPolicy, returnsPolicy=excluded.returnsPolicy,
+      privacyPolicy=excluded.privacyPolicy, termsPolicy=excluded.termsPolicy, updatedAt=excluded.updatedAt
+  `).run(
+    'main',
+    w.logoUrl || '',
+    cleanTheme,
+    w.aboutHeading,
+    w.aboutStory,
+    w.aboutHighlights,
+    JSON.stringify(w.faqs || []),
+    w.shippingPolicy,
+    w.returnsPolicy,
+    w.privacyPolicy,
+    w.termsPolicy,
+    w.updatedAt
+  );
+}
+
+export function getAiSettingsRow(): AiSettings {
+  const r = db.prepare('SELECT * FROM ai_settings WHERE id = ?').get('main') as Record<string, unknown> | undefined;
+  if (!r) return DEFAULT_AI_SETTINGS;
+  return {
+    enabled: Boolean(r.enabled),
+    customInstructions: String(r.customInstructions),
+    strictVerifiedOnly: Boolean(r.strictVerifiedOnly),
+    updatedAt: String(r.updatedAt),
+  };
+}
+
+export function saveAiSettingsRow(a: AiSettings): void {
+  db.prepare(`
+    INSERT INTO ai_settings (id, enabled, customInstructions, strictVerifiedOnly, updatedAt)
+    VALUES (?, ?, ?, ?, ?)
+    ON CONFLICT(id) DO UPDATE SET
+      enabled=excluded.enabled, customInstructions=excluded.customInstructions,
+      strictVerifiedOnly=excluded.strictVerifiedOnly, updatedAt=excluded.updatedAt
+  `).run('main', a.enabled ? 1 : 0, a.customInstructions, a.strictVerifiedOnly ? 1 : 0, a.updatedAt);
+}
+
+export function insertUnansweredQuestion(q: UnansweredQuestion): void {
+  db.prepare(
+    'INSERT INTO ai_unanswered_questions (id, question, userEmail, status, createdAt) VALUES (?, ?, ?, ?, ?)'
+  ).run(q.id, q.question, q.userEmail || '', q.status, q.createdAt);
+}
+
+export function listUnansweredQuestions(): UnansweredQuestion[] {
+  const rows = db
+    .prepare('SELECT * FROM ai_unanswered_questions ORDER BY createdAt DESC LIMIT 100')
+    .all() as Record<string, unknown>[];
+  return rows.map((r) => ({
+    id: String(r.id),
+    question: String(r.question),
+    userEmail: r.userEmail ? String(r.userEmail) : undefined,
+    status: String(r.status) as 'open' | 'resolved',
+    createdAt: String(r.createdAt),
+  }));
+}
+
+export function resolveUnansweredQuestion(id: string, status: 'open' | 'resolved'): void {
+  db.prepare('UPDATE ai_unanswered_questions SET status = ? WHERE id = ?').run(status, id);
+}
+
+export function insertEnquiry(e: CustomerEnquiry): void {
+  db.prepare(`
+    INSERT INTO enquiries (id, name, email, phone, subject, message, status, adminNotes, createdAt, updatedAt)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `).run(e.id, e.name, e.email, e.phone || '', e.subject, e.message, e.status, e.adminNotes || '', e.createdAt, e.updatedAt);
+}
+
+export function listEnquiries(): CustomerEnquiry[] {
+  const rows = db.prepare('SELECT * FROM enquiries ORDER BY createdAt DESC LIMIT 200').all() as Record<string, unknown>[];
+  return rows.map((r) => ({
+    id: String(r.id),
+    name: String(r.name),
+    email: String(r.email),
+    phone: r.phone ? String(r.phone) : undefined,
+    subject: String(r.subject),
+    message: String(r.message),
+    status: String(r.status) as CustomerEnquiry['status'],
+    adminNotes: r.adminNotes ? String(r.adminNotes) : undefined,
+    createdAt: String(r.createdAt),
+    updatedAt: String(r.updatedAt),
+  }));
+}
+
+export function updateEnquiryRow(id: string, status: CustomerEnquiry['status'], adminNotes: string): void {
+  db.prepare('UPDATE enquiries SET status = ?, adminNotes = ?, updatedAt = ? WHERE id = ?').run(
+    status,
+    adminNotes,
+    new Date().toISOString(),
+    id
+  );
+}
+
+export function upsertCustomerRow(c: UserProfile): void {
+  db.prepare(`
+    INSERT INTO customers (uid, displayName, email, phone, institutionName, gstNumber, isDisabled, createdAt, updatedAt)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(uid) DO UPDATE SET
+      displayName=excluded.displayName, email=excluded.email,
+      phone=CASE WHEN excluded.phone != '' THEN excluded.phone ELSE customers.phone END,
+      institutionName=CASE WHEN excluded.institutionName != '' THEN excluded.institutionName ELSE customers.institutionName END,
+      gstNumber=CASE WHEN excluded.gstNumber != '' THEN excluded.gstNumber ELSE customers.gstNumber END,
+      updatedAt=excluded.updatedAt
+  `).run(
+    c.uid,
+    c.displayName,
+    c.email,
+    c.phone || '',
+    c.institutionName || '',
+    c.gstNumber || '',
+    c.isDisabled ? 1 : 0,
+    c.createdAt,
+    c.updatedAt
+  );
+}
+
+export function listCustomers(): UserProfile[] {
+  const rows = db.prepare('SELECT * FROM customers ORDER BY updatedAt DESC').all() as Record<string, unknown>[];
+  return rows.map((r) => ({
+    uid: String(r.uid),
+    displayName: String(r.displayName),
+    email: String(r.email),
+    phone: r.phone ? String(r.phone) : undefined,
+    institutionName: r.institutionName ? String(r.institutionName) : undefined,
+    gstNumber: r.gstNumber ? String(r.gstNumber) : undefined,
+    isDisabled: Boolean(r.isDisabled),
+    createdAt: String(r.createdAt),
+    updatedAt: String(r.updatedAt),
+  }));
+}
+
+export function setCustomerDisabled(uid: string, disabled: boolean): void {
+  db.prepare('UPDATE customers SET isDisabled = ?, updatedAt = ? WHERE uid = ?').run(
+    disabled ? 1 : 0,
+    new Date().toISOString(),
+    uid
+  );
+}
+
+function rowToOrder(r: Record<string, unknown>): Order {
+  return {
+    id: String(r.id),
+    orderNumber: String(r.orderNumber),
+    userId: String(r.userId),
+    customerName: String(r.customerName),
+    customerEmail: String(r.customerEmail),
+    customerPhone: String(r.customerPhone),
+    shippingAddress: JSON.parse(String(r.shippingAddressJson)),
+    items: JSON.parse(String(r.itemsJson)),
+    subtotalInr: Number(r.subtotalInr),
+    gstInr: Number(r.gstInr),
+    deliveryChargeInr: Number(r.deliveryChargeInr),
+    totalInr: Number(r.totalInr),
+    paymentMethod: String(r.paymentMethod) as Order['paymentMethod'],
+    paymentStatus: String(r.paymentStatus) as Order['paymentStatus'],
+    paymentReferenceId: r.paymentReferenceId ? String(r.paymentReferenceId) : undefined,
+    paymentProofUrl: r.paymentProofUrl ? String(r.paymentProofUrl) : undefined,
+    paymentProofUploadedAt: r.paymentProofUploadedAt ? String(r.paymentProofUploadedAt) : undefined,
+    paymentVerificationNote: r.paymentVerificationNote ? String(r.paymentVerificationNote) : undefined,
+    status: String(r.status) as Order['status'],
+    trackingNumber: r.trackingNumber ? String(r.trackingNumber) : undefined,
+    carrierName: r.carrierName ? String(r.carrierName) : undefined,
+    trackingUrl: r.trackingUrl ? String(r.trackingUrl) : undefined,
+    complianceDocumentRef: r.complianceDocumentRef ? String(r.complianceDocumentRef) : undefined,
+    notes: r.notes ? String(r.notes) : undefined,
+    createdAt: String(r.createdAt),
+    updatedAt: String(r.updatedAt),
+  };
+}
+
+export function insertOrderRow(o: Order): void {
+  db.prepare(`
+    INSERT INTO orders (
+      id, orderNumber, userId, customerName, customerEmail, customerPhone,
+      shippingAddressJson, itemsJson, subtotalInr, gstInr, deliveryChargeInr,
+      totalInr, paymentMethod, paymentStatus, paymentReferenceId, paymentProofUrl,
+      paymentProofFile, paymentProofUploadedAt, paymentVerificationNote, status,
+      trackingNumber, carrierName, trackingUrl, complianceDocumentRef, notes, createdAt, updatedAt
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `).run(
+    o.id,
+    o.orderNumber,
+    o.userId,
+    o.customerName,
+    o.customerEmail,
+    o.customerPhone,
+    JSON.stringify(o.shippingAddress),
+    JSON.stringify(o.items),
+    o.subtotalInr,
+    o.gstInr,
+    o.deliveryChargeInr,
+    o.totalInr,
+    o.paymentMethod,
+    o.paymentStatus,
+    o.paymentReferenceId || '',
+    o.paymentProofUrl || '',
+    '',
+    o.paymentProofUploadedAt || '',
+    o.paymentVerificationNote || '',
+    o.status,
+    o.trackingNumber || '',
+    o.carrierName || '',
+    o.trackingUrl || '',
+    o.complianceDocumentRef || '',
+    o.notes || '',
+    o.createdAt,
+    o.updatedAt
+  );
+}
+
+export function listOrders(userId?: string): Order[] {
+  const rows = userId
+    ? (db.prepare('SELECT * FROM orders WHERE userId = ? ORDER BY createdAt DESC').all(userId) as Record<string, unknown>[])
+    : (db.prepare('SELECT * FROM orders ORDER BY createdAt DESC').all() as Record<string, unknown>[]);
+  return rows.map(rowToOrder);
+}
+
+export function getOrderById(id: string): Order | null {
+  const row = db.prepare('SELECT * FROM orders WHERE id = ?').get(id) as Record<string, unknown> | undefined;
+  return row ? rowToOrder(row) : null;
+}
+
+export function getOrderPaymentProofFile(id: string): string | null {
+  const row = db
+    .prepare('SELECT paymentProofFile FROM orders WHERE id = ?')
+    .get(id) as { paymentProofFile?: string } | undefined;
+  return row?.paymentProofFile ? String(row.paymentProofFile) : null;
+}
+
+export function attachOrderPaymentProof(
+  id: string,
+  updates: {
+    paymentReferenceId?: string;
+    paymentProofUrl: string;
+    paymentProofFile: string;
+    paymentProofUploadedAt: string;
+  }
+): void {
+  // IMPORTANT: Attaching payment proof NEVER marks an order paid_verified and NEVER alters fulfillment status.
+  db.prepare(`
+    UPDATE orders SET
+      paymentReferenceId = CASE WHEN ? != '' THEN ? ELSE paymentReferenceId END,
+      paymentProofUrl = ?,
+      paymentProofFile = ?,
+      paymentProofUploadedAt = ?,
+      paymentStatus = 'payment_verification_pending',
+      updatedAt = ?
+    WHERE id = ?
+  `).run(
+    updates.paymentReferenceId || '',
+    updates.paymentReferenceId || '',
+    updates.paymentProofUrl,
+    updates.paymentProofFile,
+    updates.paymentProofUploadedAt,
+    new Date().toISOString(),
+    id
+  );
+}
+
+export function updateOrderPaymentStatusManual(
+  id: string,
+  updates: {
+    paymentStatus: Order['paymentStatus'];
+    paymentVerificationNote?: string;
+  }
+): void {
+  // Keeps paymentStatus completely independent from fulfillment order.status
+  db.prepare(`
+    UPDATE orders SET
+      paymentStatus = ?,
+      paymentVerificationNote = COALESCE(?, paymentVerificationNote),
+      updatedAt = ?
+    WHERE id = ?
+  `).run(
+    updates.paymentStatus,
+    updates.paymentVerificationNote ?? null,
+    new Date().toISOString(),
+    id
+  );
+}
+
+export function updateOrderAdminRow(
+  id: string,
+  updates: {
+    status: Order['status'];
+    paymentStatus?: Order['paymentStatus'];
+    paymentVerificationNote?: string;
+    trackingNumber?: string;
+    carrierName?: string;
+    trackingUrl?: string;
+  }
+): void {
+  db.prepare(`
+    UPDATE orders SET
+      status = ?,
+      paymentStatus = COALESCE(?, paymentStatus),
+      paymentVerificationNote = COALESCE(?, paymentVerificationNote),
+      trackingNumber = COALESCE(?, trackingNumber),
+      carrierName = COALESCE(?, carrierName),
+      trackingUrl = COALESCE(?, trackingUrl),
+      updatedAt = ?
+    WHERE id = ?
+  `).run(
+    updates.status,
+    updates.paymentStatus ?? null,
+    updates.paymentVerificationNote ?? null,
+    updates.trackingNumber ?? null,
+    updates.carrierName ?? null,
+    updates.trackingUrl ?? null,
+    new Date().toISOString(),
+    id
+  );
+}
+
+export function insertCatalogueDocument(doc: CatalogueDocumentRecord): void {
+  db.prepare(`
+    INSERT INTO catalogue_documents (
+      id, filename, mimeType, sizeBytes, fileUrl, extractedCount, flaggedCount,
+      pageCount, importedCount, duplicateCount, failedCount, verificationSummary,
+      status, uploadedBy, createdAt
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `).run(
+    doc.id,
+    doc.filename,
+    doc.mimeType,
+    doc.sizeBytes,
+    doc.fileUrl,
+    doc.extractedCount,
+    doc.flaggedCount,
+    doc.pageCount ?? 0,
+    doc.importedCount ?? 0,
+    doc.duplicateCount ?? 0,
+    doc.failedCount ?? 0,
+    doc.verificationSummary || '',
+    doc.status,
+    doc.uploadedBy,
+    doc.createdAt
+  );
+}
+
+export function getCatalogueDocumentById(id: string): CatalogueDocumentRecord | null {
+  const r = db.prepare('SELECT * FROM catalogue_documents WHERE id = ?').get(id) as Record<string, unknown> | undefined;
+  if (!r) return null;
+  return {
+    id: String(r.id),
+    filename: String(r.filename),
+    mimeType: String(r.mimeType),
+    sizeBytes: Number(r.sizeBytes),
+    fileUrl: String(r.fileUrl),
+    extractedCount: Number(r.extractedCount),
+    flaggedCount: Number(r.flaggedCount),
+    pageCount: Number(r.pageCount || 0),
+    importedCount: Number(r.importedCount || 0),
+    duplicateCount: Number(r.duplicateCount || 0),
+    failedCount: Number(r.failedCount || 0),
+    verificationSummary: String(r.verificationSummary || ''),
+    status: String(r.status) as CatalogueDocumentRecord['status'],
+    uploadedBy: String(r.uploadedBy),
+    createdAt: String(r.createdAt),
+  };
+}
+
+export function updateCatalogueDocumentMeta(
+  id: string,
+  updates: {
+    extractedCount?: number;
+    flaggedCount?: number;
+    importedCount?: number;
+    duplicateCount?: number;
+    failedCount?: number;
+    status?: CatalogueDocumentRecord['status'];
+    verificationSummary?: string;
+  }
+): void {
+  db.prepare(`
+    UPDATE catalogue_documents SET
+      extractedCount = COALESCE(?, extractedCount),
+      flaggedCount = COALESCE(?, flaggedCount),
+      importedCount = COALESCE(?, importedCount),
+      duplicateCount = COALESCE(?, duplicateCount),
+      failedCount = COALESCE(?, failedCount),
+      status = COALESCE(?, status),
+      verificationSummary = COALESCE(?, verificationSummary)
+    WHERE id = ?
+  `).run(
+    updates.extractedCount ?? null,
+    updates.flaggedCount ?? null,
+    updates.importedCount ?? null,
+    updates.duplicateCount ?? null,
+    updates.failedCount ?? null,
+    updates.status ?? null,
+    updates.verificationSummary ?? null,
+    id
+  );
+}
+
+export function markCatalogueDocumentPublished(id: string): void {
+  db.prepare('UPDATE catalogue_documents SET status = ? WHERE id = ?').run('published', id);
+}
+
+export function listCatalogueDocuments(): CatalogueDocumentRecord[] {
+  const rows = db.prepare('SELECT * FROM catalogue_documents ORDER BY createdAt DESC').all() as Record<string, unknown>[];
+  return rows.map((r) => ({
+    id: String(r.id),
+    filename: String(r.filename),
+    mimeType: String(r.mimeType),
+    sizeBytes: Number(r.sizeBytes),
+    fileUrl: String(r.fileUrl),
+    extractedCount: Number(r.extractedCount),
+    flaggedCount: Number(r.flaggedCount),
+    pageCount: Number(r.pageCount || 0),
+    importedCount: Number(r.importedCount || 0),
+    duplicateCount: Number(r.duplicateCount || 0),
+    failedCount: Number(r.failedCount || 0),
+    verificationSummary: String(r.verificationSummary || ''),
+    status: String(r.status) as CatalogueDocumentRecord['status'],
+    uploadedBy: String(r.uploadedBy),
+    createdAt: String(r.createdAt),
+  }));
+}
+
+export function insertUploadedAsset(asset: UploadedMediaAsset): void {
+  db.prepare(`
+    INSERT INTO uploaded_assets (id, filename, mimeType, sizeBytes, fileUrl, kind, verified, verificationNote, uploadedBy, createdAt)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `).run(
+    asset.id,
+    asset.filename,
+    asset.mimeType,
+    asset.sizeBytes,
+    asset.fileUrl,
+    asset.kind,
+    asset.verified ? 1 : 0,
+    asset.verificationNote,
+    asset.uploadedBy,
+    asset.createdAt
+  );
+}
+
+export function listUploadedAssets(kind?: UploadedMediaAsset['kind']): UploadedMediaAsset[] {
+  const rows = kind
+    ? (db.prepare('SELECT * FROM uploaded_assets WHERE kind = ? ORDER BY createdAt DESC LIMIT 300').all(kind) as Record<string, unknown>[])
+    : (db.prepare('SELECT * FROM uploaded_assets ORDER BY createdAt DESC LIMIT 300').all() as Record<string, unknown>[]);
+  return rows.map((r) => ({
+    id: String(r.id),
+    filename: String(r.filename),
+    mimeType: String(r.mimeType),
+    sizeBytes: Number(r.sizeBytes),
+    fileUrl: String(r.fileUrl),
+    kind: String(r.kind) as UploadedMediaAsset['kind'],
+    verified: Boolean(r.verified),
+    verificationNote: String(r.verificationNote || ''),
+    uploadedBy: String(r.uploadedBy),
+    createdAt: String(r.createdAt),
+  }));
+}
+
+export function deleteUploadedAsset(id: string): void {
+  db.prepare('DELETE FROM uploaded_assets WHERE id = ?').run(id);
+}
+
+export function insertAuditLog(entry: AuditLogEntry): void {
+  db.prepare(`
+    INSERT INTO audit_logs (id, actorEmail, action, targetType, targetId, details, ipAddress, createdAt)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+  `).run(
+    entry.id,
+    entry.actorEmail,
+    entry.action,
+    entry.targetType,
+    entry.targetId,
+    entry.details,
+    entry.ipAddress,
+    entry.createdAt
+  );
+}
+
+export function listAuditLogs(): AuditLogEntry[] {
+  const rows = db.prepare('SELECT * FROM audit_logs ORDER BY createdAt DESC LIMIT 250').all() as Record<string, unknown>[];
+  return rows.map((r) => ({
+    id: String(r.id),
+    actorEmail: String(r.actorEmail),
+    action: String(r.action),
+    targetType: String(r.targetType),
+    targetId: String(r.targetId),
+    details: String(r.details),
+    ipAddress: String(r.ipAddress || ''),
+    createdAt: String(r.createdAt),
+  }));
+}
+
+function rowToOfflineSale(r: Record<string, unknown>): OfflineSaleRecord {
+  return {
+    id: String(r.id),
+    receiptNumber: String(r.receiptNumber),
+    transactionType: String(r.transactionType) as OfflineSaleRecord['transactionType'],
+    productId: String(r.productId),
+    sku: String(r.sku),
+    barcode: r.barcode ? String(r.barcode) : undefined,
+    productName: String(r.productName),
+    unitPriceInr: Number(r.unitPriceInr),
+    quantity: Number(r.quantity),
+    totalAmountInr: Number(r.totalAmountInr),
+    previousAvailable: Number(r.previousAvailable),
+    newAvailable: Number(r.newAvailable),
+    stockDelta: Number(r.stockDelta),
+    reason: String(r.reason || ''),
+    customerNote: r.customerNote ? String(r.customerNote) : undefined,
+    paymentMode: String(r.paymentMode || 'cash') as OfflineSaleRecord['paymentMode'],
+    relatedSaleId: r.relatedSaleId ? String(r.relatedSaleId) : undefined,
+    adminEmail: String(r.adminEmail),
+    adminUsername: r.adminUsername ? String(r.adminUsername) : undefined,
+    createdAt: String(r.createdAt),
+  };
+}
+
+export function insertOfflineSaleRow(s: OfflineSaleRecord): void {
+  db.prepare(`
+    INSERT INTO offline_sales (
+      id, receiptNumber, transactionType, productId, sku, barcode, productName,
+      unitPriceInr, quantity, totalAmountInr, previousAvailable, newAvailable,
+      stockDelta, reason, customerNote, paymentMode, relatedSaleId,
+      adminEmail, adminUsername, createdAt
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `).run(
+    s.id,
+    s.receiptNumber,
+    s.transactionType,
+    s.productId,
+    s.sku,
+    s.barcode || '',
+    s.productName,
+    s.unitPriceInr,
+    s.quantity,
+    s.totalAmountInr,
+    s.previousAvailable,
+    s.newAvailable,
+    s.stockDelta,
+    s.reason || '',
+    s.customerNote || '',
+    s.paymentMode,
+    s.relatedSaleId || '',
+    s.adminEmail,
+    s.adminUsername || '',
+    s.createdAt
+  );
+}
+
+export function listOfflineSales(limit = 200): OfflineSaleRecord[] {
+  const safeLimit = Math.max(1, Math.min(500, Math.floor(limit)));
+  const rows = db
+    .prepare('SELECT * FROM offline_sales ORDER BY createdAt DESC LIMIT ?')
+    .all(safeLimit) as Record<string, unknown>[];
+  return rows.map(rowToOfflineSale);
+}
+
+export function getOfflineSaleById(id: string): OfflineSaleRecord | null {
+  const row = db
+    .prepare('SELECT * FROM offline_sales WHERE id = ?')
+    .get(id) as Record<string, unknown> | undefined;
+  return row ? rowToOfflineSale(row) : null;
+}

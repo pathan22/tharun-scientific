@@ -1,0 +1,6 @@
+{
+  "name": "Tharun Scientific",
+  "description": "Scientific & laboratory supplies e-commerce platform for Tharun Scientific in Kadapa, Andhra Pradesh, featuring live catalogue search, order tracking, admin management, and Tharun AI Assistant.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
