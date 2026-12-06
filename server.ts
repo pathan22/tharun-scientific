@@ -1,6 +1,6 @@
+import 'dotenv/config';
 import crypto from 'crypto';
-import dotenv from 'dotenv';
-import express from 'express';
+import express, { type NextFunction, type Request, type Response } from 'express';
 import fs from 'fs';
 import multer from 'multer';
 import path from 'path';
@@ -11,67 +11,56 @@ import {
   Type,
 } from '@google/genai';
 import {
-  attachOrderPaymentProof,
-  batchUpsertProducts,
-  db,
-  deleteBannerRow,
-  deleteCategoryRow,
-  deleteProductRow,
-  deleteUploadedAsset,
-  ensureAllProductsHaveSkusAndBarcodes,
-  findProductByIdentifier,
-  generateUniqueCode128Barcode,
-  generateUniqueSku,
-  getAiSettingsRow,
-  getCatalogueDocumentById,
-  getOrderById,
-  getOrderPaymentProofFile,
-  getProductById,
-  getStoreSettingsRow,
-  getWebsiteContentRow,
-  insertAuditLog,
-  insertCatalogueDocument,
-  insertEnquiry,
-  insertOrderRow,
-  insertReviewRow,
-  insertUnansweredQuestion,
-  insertUploadedAsset,
-  isBarcodeTaken,
-  isSkuTaken,
-  listAuditLogs,
-  listBanners,
-  listCatalogueDocuments,
-  listCategories,
-  listCustomers,
-  listEnquiries,
-  listOfflineSales,
-  listOrders,
-  listProducts,
-  listReviews,
-  listUnansweredQuestions,
-  listUploadedAssets,
+  DataStoreError,
+  getDataStore,
+  getDbEngineMode,
   normalizeBarcodeString,
-  resolveUnansweredQuestion,
-  saveAiSettingsRow,
-  saveStoreSettingsRow,
-  saveWebsiteContentRow,
-  seedDatabaseIfEmpty,
-  setCustomerDisabled,
-  updateCatalogueDocumentMeta,
-  updateEnquiryRow,
-  updateOrderAdminRow,
-  updateOrderPaymentStatusManual,
-  upsertBannerRow,
-  upsertCategoryRow,
-  upsertCustomerRow,
-  upsertProductRow,
-} from './server/db.ts';
+} from './server/dataStore.ts';
+import {
+  checkFirebaseConnectivity,
+  getConfiguredDatabaseId,
+  getConfiguredProjectId,
+  OWNER_GOOGLE_EMAIL,
+  verifyFirebaseIdToken,
+} from './server/firebaseAdmin.ts';
+import {
+  checkAllR2Health,
+  deleteR2Object,
+  getPrivateR2SignedUrl,
+  getR2Config,
+  getR2ObjectBuffer,
+  isR2Configured,
+  isTrustedPublicR2Url,
+  r2ObjectExists,
+  resolvePublicR2UrlToStorageKey,
+} from './server/r2Storage.ts';
+import {
+  createGoogleDriveAuthUrl,
+  disconnectGoogleDrive,
+  executeDriveRestore,
+  getBackupSchedulerInfo,
+  getGoogleDriveConnectionSummary,
+  handleGoogleDriveOAuthCallback,
+  listDriveBackupFiles,
+  REQUIRED_OWNER_DRIVE_EMAIL,
+  runFullBackupToGoogleDrive,
+  startInProcessBackupScheduler,
+  verifyAndPrepareDriveRestore,
+} from './server/googleDriveBackup.ts';
 import {
   buildBarcodeLabelsPdf,
   type BarcodeLabelLayout,
   type PrintableBarcodeItem,
 } from './server/barcodePdf.ts';
+import { buildTaxInvoicePdf } from './server/invoicePdf.ts';
 import { encodeCode128B } from './src/utils/code128.ts';
+import { formatStateWithCode } from './src/utils/invoice.ts';
+import {
+  calculateOrderPricing,
+  normalizeDeliveryCharge,
+  normalizeGstRate,
+  roundCurrency,
+} from './src/utils/pricing.ts';
 import {
   clearAdminSessionCookie,
   constantTimeEqualString,
@@ -96,13 +85,13 @@ import {
   matchAssetUrlsForRow,
   resolveSafePaymentProofPath,
   resolveSafeUploadPath,
-  saveOriginalCatalogueDocument,
-  savePaymentProofImage,
-  saveUploadedImageFile,
+  storeCatalogueDocumentPersistent,
+  storePaymentProofPersistent,
+  storePublicImageAssetPersistent,
   UPLOADS_ROOT_DIR,
-  verifyStoredImageReadable,
-  verifyStoredPdfReadable,
-  verifyStoredSpreadsheetReadable,
+  verifyImageBufferReadable,
+  verifyPdfBufferReadable,
+  verifySpreadsheetBufferReadable,
 } from './server/catalogueImport.ts';
 import {
   formatGeminiHttpError,
@@ -118,7 +107,6 @@ import {
 import {
   applyInventoryMutation,
   commitStockImportRows,
-  deductInventoryForOrderInTx,
   getInventoryByProductOrSku,
   getInventorySummary,
   InventoryError,
@@ -128,7 +116,6 @@ import {
   listStockMovements,
   previewStockImportSpreadsheet,
   recordOfflineSaleOrAdjustmentTransaction,
-  restoreInventoryForOrderInTx,
   syncProductInventoryOnSave,
 } from './server/inventory.ts';
 import type {
@@ -153,10 +140,22 @@ import type {
 } from './src/types/store.ts';
 import { searchProducts } from './src/utils/search.ts';
 
-dotenv.config();
-seedDatabaseIfEmpty();
+function readCliArg(name: string): string | undefined {
+  const args = process.argv.slice(2);
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i];
+    if (arg === `--${name}` && i + 1 < args.length) {
+      return args[i + 1];
+    }
+    if (arg.startsWith(`--${name}=`)) {
+      return arg.slice(name.length + 3);
+    }
+  }
+  return undefined;
+}
 
-const PORT = Number(process.env.PORT || 3000);
+const PORT = Number(readCliArg('port') || process.env.PORT || 3000);
+const CLI_HOST = readCliArg('host');
 const ROOT_DIR = process.cwd();
 const UPLOADS_DIR = UPLOADS_ROOT_DIR;
 if (!fs.existsSync(UPLOADS_DIR)) {
@@ -191,7 +190,9 @@ function loadFirebaseConfig(): FirebaseAppletConfig | null {
 }
 
 const fbConfig = loadFirebaseConfig();
-const BOOTSTRAP_OWNER_EMAIL = 'pathanadil2004@gmail.com';
+const BOOTSTRAP_OWNER_EMAIL = (process.env.BOOTSTRAP_OWNER_EMAIL || OWNER_GOOGLE_EMAIL)
+  .trim()
+  .toLowerCase();
 
 async function verifyFirebaseCustomerToken(authHeader?: string): Promise<{
   ok: boolean;
@@ -200,39 +201,10 @@ async function verifyFirebaseCustomerToken(authHeader?: string): Promise<{
   displayName?: string;
   emailVerified?: boolean;
 }> {
-  if (!authHeader?.startsWith('Bearer ') || !fbConfig?.apiKey) return { ok: false };
-  const idToken = authHeader.slice('Bearer '.length).trim();
-  if (!idToken) return { ok: false };
-  try {
-    const resp = await fetch(
-      `https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=${fbConfig.apiKey}`,
-      {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ idToken }),
-      }
-    );
-    if (!resp.ok) return { ok: false };
-    const data = (await resp.json()) as {
-      users?: Array<{
-        localId: string;
-        email?: string;
-        displayName?: string;
-        emailVerified?: boolean;
-      }>;
-    };
-    const u = data.users?.[0];
-    if (!u) return { ok: false };
-    return {
-      ok: true,
-      uid: u.localId,
-      email: u.email,
-      displayName: u.displayName,
-      emailVerified: Boolean(u.emailVerified),
-    };
-  } catch {
-    return { ok: false };
-  }
+  return verifyFirebaseIdToken(
+    authHeader,
+    process.env.VITE_FIREBASE_API_KEY || fbConfig?.apiKey
+  );
 }
 
 function getEnvAdminCredentials(): { email: string; passcode: string } | null {
@@ -242,14 +214,16 @@ function getEnvAdminCredentials(): { email: string; passcode: string } | null {
   return { email, passcode };
 }
 
-function getClaimedAdminAccount():
-  | { id: string; username: string; email: string; passwordHash: string; role: string }
-  | undefined {
-  return db
-    .prepare('SELECT id, username, email, passwordHash, role FROM admin_accounts ORDER BY updatedAt DESC LIMIT 1')
-    .get() as
-    | { id: string; username: string; email: string; passwordHash: string; role: string }
-    | undefined;
+async function getClaimedAdminAccount() {
+  return getDataStore().getClaimedAdminAccount();
+}
+
+function asyncHandler(
+  fn: (req: Request, res: Response, next: NextFunction) => Promise<unknown>
+) {
+  return (req: Request, res: Response, next: NextFunction) => {
+    Promise.resolve(fn(req, res, next)).catch(next);
+  };
 }
 
 const MAX_PAYMENT_PROOF_BYTES = 8 * 1024 * 1024;
@@ -330,6 +304,9 @@ function sanitizeProductForAi(p: Product) {
     categoryId: p.categoryId,
     categoryName: p.categoryName,
     priceInr: p.priceInr,
+    gstRate: normalizeGstRate(p.gstRate, 18),
+    deliveryChargeInr: normalizeDeliveryCharge(p.deliveryChargeInr, 0),
+    freeDelivery: Boolean(p.freeDelivery),
     packagingSize: p.packagingSize,
     specifications: p.specifications,
     stockQuantity: p.stockQuantity,
@@ -395,373 +372,504 @@ async function startServer() {
   const adminApiRateLimit = createRateLimiter({ windowMs: 60 * 1000, maxRequests: 180, prefix: 'admin_api' });
   const aiRateLimit = createRateLimiter({ windowMs: 5 * 60 * 1000, maxRequests: 40, prefix: 'ai_chat' });
 
-  app.get('/api/health', (_req, res) => {
-    res.json({ ok: true, service: 'tharun-scientific-api' });
-  });
-
-  // ==========================================
-  // PUBLIC STOREFRONT & CUSTOMER ROUTES (Live SQLite DB)
-  // ==========================================
-  app.get('/api/store/bootstrap', (_req, res) => {
-    const ai = getAiSettingsRow();
-    res.json({
-      products: listProducts(),
-      categories: listCategories(),
-      banners: listBanners(),
-      reviews: listReviews(),
-      settings: getStoreSettingsRow(),
-      websiteContent: getWebsiteContentRow(),
-      aiEnabled: ai.enabled,
-    });
-  });
-
-  app.get('/api/products', (_req, res) => {
-    const products = listProducts();
-    res.json({ products, total: products.length });
-  });
-
-  app.get('/api/products/search', (req, res) => {
-    const q = typeof req.query.q === 'string' ? req.query.q.trim() : '';
-    const category = typeof req.query.category === 'string' ? req.query.category.trim() : 'all';
-    const brand = typeof req.query.brand === 'string' ? req.query.brand.trim() : 'all';
-    const availability =
-      typeof req.query.availability === 'string' ? req.query.availability.trim() : 'all';
-    const safety = typeof req.query.safety === 'string' ? req.query.safety.trim() : 'all';
-    const maxPriceRaw = typeof req.query.maxPrice === 'string' ? req.query.maxPrice.trim() : '';
-    const sort = typeof req.query.sort === 'string' ? req.query.sort.trim() : 'relevance';
-
-    const allProducts = listProducts();
-    const searched = q ? searchProducts(allProducts, q) : [...allProducts];
-    const normalizedCategory = category.toLowerCase();
-
-    const filtered = searched.filter((p) => {
-      if (category && normalizedCategory !== 'all') {
-        const matchesId = p.categoryId.toLowerCase() === normalizedCategory;
-        const matchesName = p.categoryName.toLowerCase() === normalizedCategory;
-        if (!matchesId && !matchesName) return false;
-      }
-      if (brand && brand.toLowerCase() !== 'all' && p.brand.toLowerCase() !== brand.toLowerCase()) {
-        return false;
-      }
-      if (availability && availability !== 'all' && p.availability !== availability) {
-        return false;
-      }
-      if (safety && safety !== 'all' && p.safetyClass !== safety) {
-        return false;
-      }
-      if (maxPriceRaw !== '' && !Number.isNaN(Number(maxPriceRaw)) && p.priceInr > Number(maxPriceRaw)) {
-        return false;
-      }
-      return true;
-    });
-
-    let sorted = filtered;
-    if (sort === 'price_asc') {
-      sorted = [...filtered].sort((a, b) => a.priceInr - b.priceInr);
-    } else if (sort === 'price_desc') {
-      sorted = [...filtered].sort((a, b) => b.priceInr - a.priceInr);
-    } else if (sort === 'popular') {
-      sorted = [...filtered].sort(
-        (a, b) => Number(Boolean(b.isBestSeller)) - Number(Boolean(a.isBestSeller))
+  if (getDbEngineMode() !== 'misconfigured_production') {
+    await getDataStore().seedDatabaseIfEmpty().catch((err) => {
+      console.error(
+        `Database bootstrap seed failed (project=${getConfiguredProjectId()}, database=${getConfiguredDatabaseId()}):`,
+        err instanceof Error ? err.message : err
       );
-    } else if (sort === 'newest') {
-      sorted = [...filtered].sort((a, b) => b.createdAt.localeCompare(a.createdAt));
-    }
+    });
+  }
 
-    res.json({
-      products: sorted,
-      totalInCatalog: allProducts.length,
-      matchCount: sorted.length,
-      unfilteredMatchCount: searched.length,
-      searchQuery: q,
+  app.get('/api/health', (_req, res) => {
+    const dbMode = getDbEngineMode();
+    res.status(dbMode === 'misconfigured_production' ? 503 : 200).json({
+      ok: dbMode !== 'misconfigured_production',
+      service: 'tharun-scientific-api',
+      dbMode,
+      projectId: getConfiguredProjectId(),
+      databaseId: getConfiguredDatabaseId(),
+      r2Configured: isR2Configured(),
     });
   });
 
-  app.post('/api/enquiries', verifyCsrfProtection, (req, res) => {
-    const { name, email, phone, subject, message } = req.body as Record<string, string>;
-    if (!name?.trim() || !email?.trim() || !subject?.trim() || !message?.trim()) {
-      res.status(400).json({ error: 'Name, email, subject, and message are required.' });
-      return;
-    }
-    const now = new Date().toISOString();
-    const id = `enq-${Date.now()}-${crypto.randomUUID().slice(0, 5)}`;
-    insertEnquiry({
-      id,
-      name: name.trim().slice(0, 120),
-      email: email.trim().slice(0, 180),
-      phone: (phone || '').trim().slice(0, 24),
-      subject: subject.trim().slice(0, 160),
-      message: message.trim().slice(0, 2000),
-      status: 'new',
-      createdAt: now,
-      updatedAt: now,
-    });
-    res.json({ ok: true, id });
-  });
-
-  app.post('/api/customers/sync', verifyCsrfProtection, async (req, res) => {
-    const verified = await verifyFirebaseCustomerToken(req.headers.authorization);
-    if (!verified.ok || !verified.uid || !verified.email) {
-      res.status(401).json({ error: 'Valid customer authentication required.' });
-      return;
-    }
-    const { displayName, phone, institutionName, gstNumber } = req.body as Record<string, string>;
-    const existing = db
-      .prepare('SELECT * FROM customers WHERE uid = ?')
-      .get(verified.uid) as { isDisabled?: number; createdAt?: string } | undefined;
-    if (existing?.isDisabled) {
-      res.status(403).json({ error: 'This customer account has been disabled by the store administrator.' });
-      return;
-    }
-    const now = new Date().toISOString();
-    upsertCustomerRow({
-      uid: verified.uid,
-      displayName: (displayName || verified.displayName || verified.email.split('@')[0]).trim().slice(0, 120),
-      email: verified.email,
-      phone: (phone || '').trim().slice(0, 24),
-      institutionName: (institutionName || '').trim().slice(0, 160),
-      gstNumber: (gstNumber || '').trim().slice(0, 32),
-      createdAt: existing?.createdAt || now,
-      updatedAt: now,
-    });
-    res.json({ ok: true });
-  });
-
-  app.get('/api/orders/mine', async (req, res) => {
-    const verified = await verifyFirebaseCustomerToken(req.headers.authorization);
-    if (!verified.ok || !verified.uid) {
-      res.status(401).json({ error: 'Sign in required to view your orders.' });
-      return;
-    }
-    res.json({ orders: listOrders(verified.uid) });
-  });
-
-  app.post('/api/orders', verifyCsrfProtection, async (req, res) => {
-    const verified = await verifyFirebaseCustomerToken(req.headers.authorization);
-    if (!verified.ok || !verified.uid || !verified.emailVerified) {
-      res.status(401).json({ error: 'Verified customer sign-in is required to place an order.' });
-      return;
-    }
-
-    const custRow = db
-      .prepare('SELECT isDisabled FROM customers WHERE uid = ?')
-      .get(verified.uid) as { isDisabled?: number } | undefined;
-    if (custRow?.isDisabled) {
-      res.status(403).json({ error: 'Your account is currently disabled. Please contact Tharun Scientific.' });
-      return;
-    }
-
-    const body = req.body as {
-      customerName?: string;
-      customerEmail?: string;
-      customerPhone?: string;
-      shippingAddress?: Order['shippingAddress'];
-      items?: Array<{ productId: string; quantity: number }>;
-      paymentMethod?: Order['paymentMethod'];
-      paymentReferenceId?: string;
-      complianceDocumentRef?: string;
-      notes?: string;
-    };
-
-    if (
-      !body.customerName?.trim() ||
-      !body.customerPhone?.trim() ||
-      !body.shippingAddress?.line1?.trim() ||
-      !/^[0-9]{6}$/.test(body.shippingAddress?.pinCode || '') ||
-      !Array.isArray(body.items) ||
-      body.items.length === 0
-    ) {
-      res.status(400).json({ error: 'Valid delivery details, 6-digit PIN code, and cart items are required.' });
-      return;
-    }
-
-    const dbProducts = listProducts();
-    const settings = getStoreSettingsRow();
-    const orderItems: OrderItem[] = [];
-    let subtotalInr = 0;
-    let hasRestricted = false;
-    let hasHazardous = false;
-
-    for (const reqItem of body.items) {
-      const prod = dbProducts.find((p) => p.id === reqItem.productId);
-      if (!prod) {
-        res.status(400).json({ error: `Product ${reqItem.productId} is no longer available.` });
-        return;
-      }
-      const qty = Math.max(1, Math.min(999, Math.floor(Number(reqItem.quantity) || 1)));
-      if (prod.availability === 'unconfirmed') {
-        res.status(400).json({ error: `Stock for ${prod.name} is unconfirmed; please submit a quote enquiry.` });
-        return;
-      }
-      if (prod.availability === 'out_of_stock' || prod.stockQuantity < qty) {
-        res.status(400).json({ error: `Insufficient stock for ${prod.name}.` });
-        return;
-      }
-      if (prod.safetyClass === 'restricted') hasRestricted = true;
-      if (prod.safetyClass === 'hazardous') hasHazardous = true;
-
-      const lineTotal = prod.priceInr * qty;
-      subtotalInr += lineTotal;
-      orderItems.push({
-        productId: prod.id,
-        sku: prod.sku,
-        name: prod.name,
-        brand: prod.brand,
-        packagingSize: prod.packagingSize || 'Standard',
-        safetyClass: prod.safetyClass,
-        requiresDocumentation: prod.requiresDocumentation,
-        unitPriceInr: prod.priceInr,
-        quantity: qty,
-        lineTotalInr: lineTotal,
+  // ==========================================
+  // PUBLIC STOREFRONT & CUSTOMER ROUTES (Live Firestore / Fallback DB)
+  // ==========================================
+  app.get(
+    '/api/store/bootstrap',
+    asyncHandler(async (_req, res) => {
+      const store = getDataStore();
+      const [products, categories, banners, reviews, settings, websiteContent, ai] =
+        await Promise.all([
+          store.listProducts(),
+          store.listCategories(),
+          store.listBanners(),
+          store.listReviews(),
+          store.getStoreSettingsRow(),
+          store.getWebsiteContentRow(),
+          store.getAiSettingsRow(),
+        ]);
+      res.json({
+        products,
+        categories,
+        banners,
+        reviews,
+        settings,
+        websiteContent,
+        aiEnabled: ai.enabled,
       });
-    }
+    })
+  );
 
-    if ((hasRestricted || hasHazardous) && !(body.complianceDocumentRef || '').trim()) {
-      res.status(400).json({
-        error: 'Compliance documentation reference is required for hazardous or restricted items.',
+  app.get(
+    '/api/products',
+    asyncHandler(async (_req, res) => {
+      const products = await getDataStore().listProducts();
+      res.json({ products, total: products.length });
+    })
+  );
+
+  app.get(
+    '/api/products/search',
+    asyncHandler(async (req, res) => {
+      const q = typeof req.query.q === 'string' ? req.query.q.trim() : '';
+      const category = typeof req.query.category === 'string' ? req.query.category.trim() : 'all';
+      const brand = typeof req.query.brand === 'string' ? req.query.brand.trim() : 'all';
+      const availability =
+        typeof req.query.availability === 'string' ? req.query.availability.trim() : 'all';
+      const safety = typeof req.query.safety === 'string' ? req.query.safety.trim() : 'all';
+      const maxPriceRaw = typeof req.query.maxPrice === 'string' ? req.query.maxPrice.trim() : '';
+      const sort = typeof req.query.sort === 'string' ? req.query.sort.trim() : 'relevance';
+
+      const allProducts = await getDataStore().listProducts();
+      const searched = q ? searchProducts(allProducts, q) : [...allProducts];
+      const normalizedCategory = category.toLowerCase();
+
+      const filtered = searched.filter((p) => {
+        if (category && normalizedCategory !== 'all') {
+          const matchesId = p.categoryId.toLowerCase() === normalizedCategory;
+          const matchesName = p.categoryName.toLowerCase() === normalizedCategory;
+          if (!matchesId && !matchesName) return false;
+        }
+        if (brand && brand.toLowerCase() !== 'all' && p.brand.toLowerCase() !== brand.toLowerCase()) {
+          return false;
+        }
+        if (availability && availability !== 'all' && p.availability !== availability) {
+          return false;
+        }
+        if (safety && safety !== 'all' && p.safetyClass !== safety) {
+          return false;
+        }
+        if (maxPriceRaw !== '' && !Number.isNaN(Number(maxPriceRaw)) && p.priceInr > Number(maxPriceRaw)) {
+          return false;
+        }
+        return true;
       });
-      return;
-    }
 
-    const upiConfigured = settings.upiPaymentEnabled !== false && Boolean(settings.upiQrUrl || settings.upiId);
-    let paymentMethod: Order['paymentMethod'] = 'quote_request';
-    if (hasRestricted) {
-      paymentMethod = 'quote_request';
-    } else if (body.paymentMethod === 'upi_qr') {
-      if (!upiConfigured) {
+      let sorted = filtered;
+      if (sort === 'price_asc') {
+        sorted = [...filtered].sort((a, b) => a.priceInr - b.priceInr);
+      } else if (sort === 'price_desc') {
+        sorted = [...filtered].sort((a, b) => b.priceInr - a.priceInr);
+      } else if (sort === 'popular') {
+        sorted = [...filtered].sort(
+          (a, b) => Number(Boolean(b.isBestSeller)) - Number(Boolean(a.isBestSeller))
+        );
+      } else if (sort === 'newest') {
+        sorted = [...filtered].sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+      }
+
+      res.json({
+        products: sorted,
+        totalInCatalog: allProducts.length,
+        matchCount: sorted.length,
+        unfilteredMatchCount: searched.length,
+        searchQuery: q,
+      });
+    })
+  );
+
+  app.post(
+    '/api/enquiries',
+    verifyCsrfProtection,
+    asyncHandler(async (req, res) => {
+      const { name, email, phone, subject, message } = req.body as Record<string, string>;
+      if (!name?.trim() || !email?.trim() || !subject?.trim() || !message?.trim()) {
+        res.status(400).json({ error: 'Name, email, subject, and message are required.' });
+        return;
+      }
+      const now = new Date().toISOString();
+      const id = `enq-${Date.now()}-${crypto.randomUUID().slice(0, 5)}`;
+      await getDataStore().insertEnquiry({
+        id,
+        name: name.trim().slice(0, 120),
+        email: email.trim().slice(0, 180),
+        phone: (phone || '').trim().slice(0, 24),
+        subject: subject.trim().slice(0, 160),
+        message: message.trim().slice(0, 2000),
+        status: 'new',
+        createdAt: now,
+        updatedAt: now,
+      });
+      res.json({ ok: true, id });
+    })
+  );
+
+  app.post(
+    '/api/customers/sync',
+    verifyCsrfProtection,
+    asyncHandler(async (req, res) => {
+      const verified = await verifyFirebaseCustomerToken(req.headers.authorization);
+      if (!verified.ok || !verified.uid || !verified.email) {
+        res.status(401).json({ error: 'Valid customer authentication required.' });
+        return;
+      }
+      const store = getDataStore();
+      const { displayName, phone, institutionName, gstNumber } = req.body as Record<string, string>;
+      const existing = await store.getCustomerByUid(verified.uid);
+      if (existing?.isDisabled) {
+        res.status(403).json({ error: 'This customer account has been disabled by the store administrator.' });
+        return;
+      }
+      const now = new Date().toISOString();
+      await store.upsertCustomerRow({
+        uid: verified.uid,
+        displayName: (displayName || verified.displayName || verified.email.split('@')[0]).trim().slice(0, 120),
+        email: verified.email,
+        phone: (phone || '').trim().slice(0, 24),
+        institutionName: (institutionName || '').trim().slice(0, 160),
+        gstNumber: (gstNumber || '').trim().slice(0, 32),
+        createdAt: existing?.createdAt || now,
+        updatedAt: now,
+      });
+      res.json({ ok: true });
+    })
+  );
+
+  app.get(
+    '/api/orders/mine',
+    asyncHandler(async (req, res) => {
+      const verified = await verifyFirebaseCustomerToken(req.headers.authorization);
+      if (!verified.ok || !verified.uid) {
+        res.status(401).json({ error: 'Sign in required to view your orders.' });
+        return;
+      }
+      res.json({ orders: await getDataStore().listOrders(verified.uid) });
+    })
+  );
+
+  app.post(
+    '/api/orders',
+    verifyCsrfProtection,
+    asyncHandler(async (req, res) => {
+      const verified = await verifyFirebaseCustomerToken(req.headers.authorization);
+      if (!verified.ok || !verified.uid || !verified.emailVerified) {
+        res.status(401).json({ error: 'Verified customer sign-in is required to place an order.' });
+        return;
+      }
+
+      const store = getDataStore();
+      const custRow = await store.getCustomerByUid(verified.uid);
+      if (custRow?.isDisabled) {
+        res.status(403).json({ error: 'Your account is currently disabled. Please contact Tharun Scientific.' });
+        return;
+      }
+
+      const body = req.body as {
+        customerName?: string;
+        customerEmail?: string;
+        customerPhone?: string;
+        customerGstin?: string;
+        shippingAddress?: Order['shippingAddress'];
+        items?: Array<{ productId: string; quantity: number }>;
+        paymentMethod?: Order['paymentMethod'];
+        paymentReferenceId?: string;
+        complianceDocumentRef?: string;
+        notes?: string;
+      };
+
+      if (
+        !body.customerName?.trim() ||
+        !body.customerPhone?.trim() ||
+        !body.shippingAddress?.line1?.trim() ||
+        !/^[0-9]{6}$/.test(body.shippingAddress?.pinCode || '') ||
+        !Array.isArray(body.items) ||
+        body.items.length === 0
+      ) {
+        res.status(400).json({ error: 'Valid delivery details, 6-digit PIN code, and cart items are required.' });
+        return;
+      }
+
+      const [dbProducts, settings] = await Promise.all([
+        store.listProducts(),
+        store.getStoreSettingsRow(),
+      ]);
+      const pricedEntries: Array<{ product: Product; quantity: number }> = [];
+      let hasRestricted = false;
+      let hasHazardous = false;
+
+      for (const reqItem of body.items) {
+        const prod = dbProducts.find((p) => p.id === reqItem.productId);
+        if (!prod) {
+          res.status(400).json({ error: `Product ${reqItem.productId} is no longer available.` });
+          return;
+        }
+        const qty = Math.max(1, Math.min(999, Math.floor(Number(reqItem.quantity) || 1)));
+        if (prod.availability === 'unconfirmed') {
+          res.status(400).json({ error: `Stock for ${prod.name} is unconfirmed; please submit a quote enquiry.` });
+          return;
+        }
+        if (prod.availability === 'out_of_stock' || prod.stockQuantity < qty) {
+          res.status(400).json({ error: `Insufficient stock for ${prod.name}.` });
+          return;
+        }
+        if (prod.safetyClass === 'restricted') hasRestricted = true;
+        if (prod.safetyClass === 'hazardous') hasHazardous = true;
+
+        const existingIdx = pricedEntries.findIndex((entry) => entry.product.id === prod.id);
+        if (existingIdx >= 0) {
+          const mergedQty = Math.min(999, pricedEntries[existingIdx].quantity + qty);
+          if (prod.stockQuantity < mergedQty) {
+            res.status(400).json({ error: `Insufficient stock for ${prod.name}.` });
+            return;
+          }
+          pricedEntries[existingIdx].quantity = mergedQty;
+        } else {
+          pricedEntries.push({ product: prod, quantity: qty });
+        }
+      }
+
+      if ((hasRestricted || hasHazardous) && !(body.complianceDocumentRef || '').trim()) {
         res.status(400).json({
-          error: 'Official shop UPI QR code has not been configured yet. Please select Cash on Delivery or Request a Quote, or contact us on WhatsApp.',
+          error: 'Compliance documentation reference is required for hazardous or restricted items.',
         });
         return;
       }
-      paymentMethod = 'upi_qr';
-    } else if (body.paymentMethod === 'cod' && settings.codEnabled) {
-      paymentMethod = 'cod';
-    } else if (body.paymentMethod === 'quote_request' && settings.quoteRequestEnabled) {
-      paymentMethod = 'quote_request';
-    } else if (settings.codEnabled) {
-      paymentMethod = 'cod';
-    }
 
-    const cleanPaymentRef = (body.paymentReferenceId || '').trim().slice(0, 100);
-    if (paymentMethod === 'upi_qr' && cleanPaymentRef.length < 4) {
-      res.status(400).json({
-        error: 'Please enter a valid UPI Transaction / Reference ID (UTR) before placing your UPI order.',
+      const isStoreQrAssetAvailable = async (assetUrl: string): Promise<boolean> => {
+        const clean = String(assetUrl || '').trim();
+        if (!clean) return false;
+        const r2Key = resolvePublicR2UrlToStorageKey(clean);
+        if (r2Key) {
+          return isR2Configured() ? await r2ObjectExists('public', r2Key) : true;
+        }
+        if (clean.startsWith('/uploads/')) {
+          const disk = resolveSafeUploadPath(clean);
+          return Boolean(disk && fs.existsSync(disk));
+        }
+        if (clean.startsWith('/assets/invoice/')) {
+          const rel = clean.slice('/assets/invoice/'.length);
+          if (!rel || rel.includes('/') || rel.includes('\\') || rel.includes('..')) {
+            return false;
+          }
+          const invoiceAssetsDir = path.resolve(process.cwd(), 'public', 'assets', 'invoice');
+          const candidate = path.resolve(invoiceAssetsDir, rel);
+          const relative = path.relative(invoiceAssetsDir, candidate);
+          if (!relative || relative.startsWith('..') || path.isAbsolute(relative)) {
+            return false;
+          }
+          return fs.existsSync(candidate);
+        }
+        return false;
+      };
+
+      const hasValidQrAsset = await isStoreQrAssetAvailable(settings.upiQrUrl || '');
+      const hasValidUpiId = Boolean(settings.upiId?.trim() && settings.upiId.includes('@'));
+      const upiConfigured = settings.upiPaymentEnabled !== false && (hasValidQrAsset || hasValidUpiId);
+      let paymentMethod: Order['paymentMethod'] = 'quote_request';
+      if (hasRestricted) {
+        paymentMethod = 'quote_request';
+      } else if (body.paymentMethod === 'upi_qr') {
+        if (!upiConfigured) {
+          res.status(400).json({
+            error:
+              'Official shop payment QR code is currently unavailable. Please select Cash on Delivery or Request a Quote, or contact our shop directly.',
+          });
+          return;
+        }
+        paymentMethod = 'upi_qr';
+      } else if (body.paymentMethod === 'cod' && settings.codEnabled) {
+        paymentMethod = 'cod';
+      } else if (body.paymentMethod === 'quote_request' && settings.quoteRequestEnabled) {
+        paymentMethod = 'quote_request';
+      } else if (settings.codEnabled) {
+        paymentMethod = 'cod';
+      }
+
+      const cleanPaymentRef = (body.paymentReferenceId || '').trim().slice(0, 100);
+      if (paymentMethod === 'upi_qr' && cleanPaymentRef.length < 4) {
+        res.status(400).json({
+          error: 'Please enter a valid UPI Transaction / Reference ID (UTR) before placing your UPI order.',
+        });
+        return;
+      }
+
+      // IMPORTANT: Manual UPI orders ALWAYS start in 'payment_verification_pending' and NEVER auto-mark as paid.
+      const initialPaymentStatus: Order['paymentStatus'] =
+        paymentMethod === 'upi_qr'
+          ? 'payment_verification_pending'
+          : paymentMethod === 'cod'
+          ? 'pending_cod'
+          : 'quote_requested';
+
+      const pricing = calculateOrderPricing(pricedEntries);
+      const orderItems: OrderItem[] = pricedEntries.map((entry, idx) => {
+        const prod = entry.product;
+        const calcLine = pricing.lines[idx];
+        return {
+          productId: prod.id,
+          sku: prod.sku,
+          hsnCode: prod.hsnCode || calcLine.hsnCode || '',
+          name: prod.name,
+          brand: prod.brand,
+          packagingSize: prod.packagingSize || 'Standard',
+          safetyClass: prod.safetyClass,
+          requiresDocumentation: prod.requiresDocumentation,
+          unitPriceInr: calcLine.unitPriceInr,
+          mrpInr: calcLine.mrpInr,
+          quantity: calcLine.quantity,
+          discountPercent: calcLine.discountPercent,
+          discountAmountInr: calcLine.discountAmountInr,
+          taxableAmountInr: calcLine.taxableAmountInr,
+          lineTotalInr: calcLine.lineTotalInr,
+          gstRate: calcLine.gstRate,
+          gstAmountInr: calcLine.gstAmountInr,
+          deliveryChargeInr: calcLine.deliveryChargeInr,
+          freeDelivery: calcLine.freeDelivery,
+        };
       });
-      return;
-    }
 
-    // IMPORTANT: Manual UPI orders ALWAYS start in 'payment_verification_pending' and NEVER auto-mark as paid.
-    const initialPaymentStatus: Order['paymentStatus'] =
-      paymentMethod === 'upi_qr'
-        ? 'payment_verification_pending'
-        : paymentMethod === 'cod'
-        ? 'pending_cod'
-        : 'quote_requested';
+      const subtotalInr = pricing.subtotalInr;
+      const gstInr = pricing.gstInr;
+      const deliveryChargeInr = pricing.deliveryChargeInr;
+      const totalInr = pricing.totalInr;
 
-    const gstInr = Math.round((subtotalInr * settings.gstPercent) / 100);
-    const deliveryChargeInr =
-      subtotalInr >= settings.freeDeliveryThresholdInr ? 0 : settings.standardDeliveryFeeInr;
-    const totalInr = subtotalInr + gstInr + deliveryChargeInr;
+      const now = new Date().toISOString();
+      const orderNumber = `TS-${new Date().getFullYear()}-${String(Date.now()).slice(-5)}`;
+      let invoiceNumber = orderNumber;
+      let suffix = 1;
+      while (await store.isInvoiceNumberTaken(invoiceNumber)) {
+        invoiceNumber = `${orderNumber}-${suffix}`;
+        suffix += 1;
+      }
 
-    const now = new Date().toISOString();
-    const order: Order = {
-      id: `ord-${Date.now()}-${crypto.randomUUID().slice(0, 5)}`,
-      orderNumber: `TS-${new Date().getFullYear()}-${String(Date.now()).slice(-5)}`,
-      userId: verified.uid,
-      customerName: body.customerName.trim().slice(0, 120),
-      customerEmail: (body.customerEmail || verified.email || '').trim().slice(0, 180),
-      customerPhone: body.customerPhone.trim().slice(0, 24),
-      shippingAddress: {
+      const cleanCustomerGstin = (body.customerGstin || custRow?.gstNumber || '')
+        .trim()
+        .toUpperCase()
+        .slice(0, 25);
+      const cleanState = body.shippingAddress.state.trim().slice(0, 80);
+      const shippingSnapshot: Order['shippingAddress'] = {
         recipientName: body.customerName.trim().slice(0, 120),
         phone: body.customerPhone.trim().slice(0, 24),
         line1: body.shippingAddress.line1.trim().slice(0, 200),
         line2: body.shippingAddress.line2?.trim().slice(0, 200),
         city: body.shippingAddress.city.trim().slice(0, 80),
-        state: body.shippingAddress.state.trim().slice(0, 80),
+        state: cleanState,
         pinCode: body.shippingAddress.pinCode.trim(),
-      },
-      items: orderItems,
-      subtotalInr,
-      gstInr,
-      deliveryChargeInr,
-      totalInr,
-      paymentMethod,
-      paymentStatus: initialPaymentStatus,
-      paymentReferenceId: paymentMethod === 'upi_qr' ? cleanPaymentRef : undefined,
-      status: 'Pending',
-      complianceDocumentRef: body.complianceDocumentRef?.trim().slice(0, 300),
-      notes: body.notes?.trim().slice(0, 500),
-      createdAt: now,
-      updatedAt: now,
-    };
+      };
+      const stateFormatted = formatStateWithCode(cleanState, cleanCustomerGstin);
 
-    try {
-      db.exec('BEGIN IMMEDIATE');
-      deductInventoryForOrderInTx(
-        orderItems,
-        order.orderNumber,
-        order.customerEmail || verified.email || 'customer'
-      );
-      insertOrderRow(order);
-      upsertCustomerRow({
-        uid: verified.uid,
-        displayName: order.customerName,
-        email: order.customerEmail,
-        phone: order.customerPhone,
+      const order: Order = {
+        id: `ord-${Date.now()}-${crypto.randomUUID().slice(0, 5)}`,
+        orderNumber,
+        invoiceNumber,
+        invoiceDate: now,
+        userId: verified.uid,
+        customerName: body.customerName.trim().slice(0, 120),
+        customerEmail: (body.customerEmail || verified.email || '').trim().slice(0, 180),
+        customerPhone: body.customerPhone.trim().slice(0, 24),
+        billingName: body.customerName.trim().slice(0, 120),
+        billingAddress: shippingSnapshot,
+        shippingAddress: shippingSnapshot,
+        customerGstin: cleanCustomerGstin || undefined,
+        customerState: stateFormatted || cleanState,
+        placeOfSupply: stateFormatted || cleanState,
+        taxMode: 'auto',
+        items: orderItems,
+        subtotalInr,
+        gstInr,
+        gstBreakdown: pricing.gstBreakdown,
+        deliveryChargeInr,
+        roundOffInr: pricing.roundOffInr,
+        totalInr,
+        receivedAmountInr: 0,
+        youSavedInr: pricing.youSavedInr,
+        invoiceTerms: settings.invoiceTerms || 'Thanks for doing business with us!',
+        paymentMethod,
+        paymentStatus: initialPaymentStatus,
+        paymentReferenceId: paymentMethod === 'upi_qr' ? cleanPaymentRef : undefined,
+        status: 'Pending',
+        complianceDocumentRef: body.complianceDocumentRef?.trim().slice(0, 300),
+        notes: body.notes?.trim().slice(0, 500),
         createdAt: now,
         updatedAt: now,
-      });
-      db.exec('COMMIT');
-      res.json({ ok: true, order });
-    } catch (err) {
+      };
+
       try {
-        db.exec('ROLLBACK');
-      } catch {
-        // ignore rollback error
+        const placedOrder = await store.placeOrderAtomic(order, {
+          uid: verified.uid,
+          displayName: order.customerName,
+          email: order.customerEmail,
+          phone: order.customerPhone,
+          createdAt: now,
+          updatedAt: now,
+        });
+        res.json({ ok: true, order: placedOrder });
+      } catch (err) {
+        if (err instanceof DataStoreError) {
+          res.status(err.status).json({ error: err.message });
+          return;
+        }
+        res.status(500).json({ error: err instanceof Error ? err.message : 'Unable to place order.' });
       }
-      if (err instanceof InventoryError) {
-        res.status(err.status).json({ error: err.message });
-        return;
-      }
-      res.status(500).json({ error: err instanceof Error ? err.message : 'Unable to place order.' });
-    }
-  });
+    })
+  );
 
   // ==========================================
   // MANUAL UPI PAYMENT PROOF ROUTES (Customer Authenticated & Linked to Order)
   // ==========================================
-  app.post('/api/orders/:id/payment-proof', verifyCsrfProtection, async (req, res) => {
-    const verified = await verifyFirebaseCustomerToken(req.headers.authorization);
-    if (!verified.ok || !verified.uid || !verified.emailVerified) {
-      res.status(401).json({ error: 'Verified customer authentication is required to upload payment proof.' });
-      return;
-    }
+  app.post(
+    '/api/orders/:id/payment-proof',
+    verifyCsrfProtection,
+    asyncHandler(async (req, res) => {
+      const verified = await verifyFirebaseCustomerToken(req.headers.authorization);
+      if (!verified.ok || !verified.uid || !verified.emailVerified) {
+        res.status(401).json({ error: 'Verified customer authentication is required to upload payment proof.' });
+        return;
+      }
 
-    const orderId = String(req.params.id);
-    const order = getOrderById(orderId);
-    if (!order || order.userId !== verified.uid) {
-      res.status(404).json({ error: 'Order not found.' });
-      return;
-    }
-    if (order.status === 'Cancelled') {
-      res.status(400).json({ error: 'Cannot attach payment proof to a cancelled order.' });
-      return;
-    }
-    if (order.paymentStatus === 'paid_verified') {
-      res.status(400).json({ error: 'Payment for this order is already confirmed.' });
-      return;
-    }
-    if (order.paymentMethod !== 'upi_qr') {
-      res.status(400).json({ error: 'Payment proof uploads apply only to UPI QR Payment orders.' });
-      return;
-    }
+      const store = getDataStore();
+      const orderId = String(req.params.id);
+      const order = await store.getOrderById(orderId);
+      if (!order || order.userId !== verified.uid) {
+        res.status(404).json({ error: 'Order not found.' });
+        return;
+      }
+      if (order.status === 'Cancelled') {
+        res.status(400).json({ error: 'Cannot attach payment proof to a cancelled order.' });
+        return;
+      }
+      if (order.paymentStatus === 'paid_verified') {
+        res.status(400).json({ error: 'Payment for this order is already confirmed.' });
+        return;
+      }
+      if (order.paymentMethod !== 'upi_qr') {
+        res.status(400).json({ error: 'Payment proof uploads apply only to UPI QR Payment orders.' });
+        return;
+      }
 
-    uploadMemory.fields([
-      { name: 'screenshot', maxCount: 1 },
-      { name: 'file', maxCount: 1 },
-    ])(req, res, (uploadErr) => {
-      if (uploadErr) {
+      try {
+        await new Promise<void>((resolve, reject) => {
+          uploadMemory.fields([
+            { name: 'screenshot', maxCount: 1 },
+            { name: 'file', maxCount: 1 },
+          ])(req, res, (uploadErr) => {
+            if (uploadErr) reject(uploadErr);
+            else resolve();
+          });
+        });
+      } catch (uploadErr) {
         const msg =
           uploadErr instanceof multer.MulterError && uploadErr.code === 'LIMIT_FILE_SIZE'
             ? 'Payment screenshot must be 8 MB or smaller.'
@@ -790,42 +898,44 @@ async function startServer() {
 
       try {
         const origName = path.basename(file.originalname || 'upi-screenshot.png').slice(0, 120);
-        const saved = savePaymentProofImage(order.id, origName, file.buffer);
-        const check = verifyStoredImageReadable(saved.diskPath);
+        const check = verifyImageBufferReadable(file.buffer, origName);
         if (!check.readable) {
-          try {
-            fs.unlinkSync(saved.diskPath);
-          } catch {
-            // ignore cleanup
-          }
-          res.status(400).json({ error: check.error || 'Uploaded screenshot could not be verified as a readable image.' });
+          res.status(400).json({
+            error: check.error || 'Uploaded screenshot could not be verified as a readable image.',
+          });
           return;
         }
 
-        const previousFile = getOrderPaymentProofFile(order.id);
-        if (previousFile && previousFile !== saved.safeFilename) {
-          const prevPath = resolveSafePaymentProofPath(previousFile);
-          if (prevPath && fs.existsSync(prevPath)) {
-            try {
-              fs.unlinkSync(prevPath);
-            } catch {
-              // ignore cleanup
+        const saved = await storePaymentProofPersistent(order.id, origName, file.buffer);
+        const previousFile = await store.getOrderPaymentProofFile(order.id);
+        const nextStoredKey = saved.storageKey || saved.safeFilename;
+        if (previousFile && previousFile !== nextStoredKey) {
+          if (previousFile.startsWith('payment-proofs/')) {
+            await deleteR2Object('private', previousFile).catch(() => {});
+          } else {
+            const prevPath = resolveSafePaymentProofPath(previousFile);
+            if (prevPath && fs.existsSync(prevPath)) {
+              try {
+                fs.unlinkSync(prevPath);
+              } catch {
+                // ignore cleanup
+              }
             }
           }
         }
 
         const now = new Date().toISOString();
         const proofUrl = `/api/orders/${encodeURIComponent(order.id)}/payment-proof`;
-        attachOrderPaymentProof(order.id, {
+        await store.attachOrderPaymentProof(order.id, {
           paymentReferenceId: nextRef,
           paymentProofUrl: proofUrl,
-          paymentProofFile: saved.safeFilename,
+          paymentProofFile: nextStoredKey,
           paymentProofUploadedAt: now,
         });
 
         res.json({
           ok: true,
-          order: getOrderById(order.id),
+          order: await store.getOrderById(order.id),
           verificationSummary: check.summary,
         });
       } catch (err) {
@@ -833,588 +943,893 @@ async function startServer() {
           error: err instanceof Error ? err.message : 'Unable to save payment proof screenshot.',
         });
       }
-    });
-  });
+    })
+  );
 
-  app.get('/api/orders/:id/payment-proof', async (req, res) => {
-    const verified = await verifyFirebaseCustomerToken(req.headers.authorization);
-    if (!verified.ok || !verified.uid) {
-      res.status(401).json({ error: 'Customer authentication required to view payment proof.' });
-      return;
-    }
-
-    const order = getOrderById(String(req.params.id));
-    if (!order || order.userId !== verified.uid) {
-      res.status(404).json({ error: 'Order not found.' });
-      return;
-    }
-
-    const proofFile = getOrderPaymentProofFile(order.id);
-    if (!proofFile) {
-      res.status(404).json({ error: 'No payment proof uploaded for this order.' });
-      return;
-    }
-
-    const diskPath = resolveSafePaymentProofPath(proofFile);
-    if (!diskPath || !fs.existsSync(diskPath)) {
-      res.status(404).json({ error: 'Payment proof file is unavailable.' });
-      return;
-    }
-
-    res.setHeader('X-Content-Type-Options', 'nosniff');
-    res.setHeader('Cache-Control', 'private, no-store');
-    res.sendFile(diskPath);
-  });
-
-  app.post('/api/orders/:id/cancel', verifyCsrfProtection, async (req, res) => {
-    const verified = await verifyFirebaseCustomerToken(req.headers.authorization);
-    if (!verified.ok || !verified.uid) {
-      res.status(401).json({ error: 'Authentication required.' });
-      return;
-    }
-    const order = getOrderById(String(req.params.id));
-    if (!order || order.userId !== verified.uid) {
-      res.status(404).json({ error: 'Order not found.' });
-      return;
-    }
-    if (order.status !== 'Pending') {
-      res.status(400).json({ error: 'Only Pending orders can be cancelled by the customer.' });
-      return;
-    }
-    db.exec('BEGIN IMMEDIATE');
-    try {
-      updateOrderAdminRow(order.id, { status: 'Cancelled' });
-      restoreInventoryForOrderInTx(
-        order.items,
-        order.orderNumber,
-        verified.email || order.customerEmail || 'customer'
-      );
-      db.exec('COMMIT');
-      res.json({ ok: true });
-    } catch (err) {
-      try {
-        db.exec('ROLLBACK');
-      } catch {
-        // ignore
+  app.get(
+    '/api/orders/:id/payment-proof',
+    asyncHandler(async (req, res) => {
+      const verified = await verifyFirebaseCustomerToken(req.headers.authorization);
+      if (!verified.ok || !verified.uid) {
+        res.status(401).json({ error: 'Customer authentication required to view payment proof.' });
+        return;
       }
-      res.status(500).json({ error: err instanceof Error ? err.message : 'Unable to cancel order.' });
-    }
-  });
 
-  app.post('/api/reviews', verifyCsrfProtection, async (req, res) => {
-    const verified = await verifyFirebaseCustomerToken(req.headers.authorization);
-    if (!verified.ok || !verified.uid || !verified.emailVerified) {
-      res.status(401).json({ error: 'Verified customer sign-in required to post a review.' });
-      return;
-    }
-    const { authorName, organization, rating, comment, productId } = req.body as {
-      authorName?: string;
-      organization?: string;
-      rating?: number;
-      comment?: string;
-      productId?: string;
-    };
-    if (!comment?.trim() || comment.trim().length < 4) {
-      res.status(400).json({ error: 'Review comment must be at least 4 characters.' });
-      return;
-    }
-    const cleanRating = Math.min(5, Math.max(1, Math.round(Number(rating) || 5)));
-    insertReviewRow({
-      id: `rev-${Date.now()}-${crypto.randomUUID().slice(0, 5)}`,
-      productId: productId?.trim(),
-      userId: verified.uid,
-      authorName: (authorName || verified.displayName || 'Verified Customer').trim().slice(0, 100),
-      organization: organization?.trim().slice(0, 140),
-      rating: cleanRating,
-      comment: comment.trim().slice(0, 800),
-      isSampleData: false,
-      createdAt: new Date().toISOString(),
-    });
-    res.json({ ok: true });
-  });
+      const store = getDataStore();
+      const order = await store.getOrderById(String(req.params.id));
+      if (!order || order.userId !== verified.uid) {
+        res.status(404).json({ error: 'Order not found.' });
+        return;
+      }
+
+      const proofFile = await store.getOrderPaymentProofFile(order.id);
+      if (!proofFile) {
+        res.status(404).json({ error: 'No payment proof uploaded for this order.' });
+        return;
+      }
+
+      if (proofFile.startsWith('payment-proofs/')) {
+        if (req.query.mode === 'signed_url') {
+          const signedUrl = await getPrivateR2SignedUrl(proofFile);
+          res.json({ ok: true, signedUrl, expiresInSeconds: getR2Config().signedUrlTtlSeconds });
+          return;
+        }
+        const obj = await getR2ObjectBuffer('private', proofFile);
+        res.setHeader('Content-Type', obj.contentType || 'image/png');
+        res.setHeader('X-Content-Type-Options', 'nosniff');
+        res.setHeader('Cache-Control', 'private, no-store');
+        res.send(obj.buffer);
+        return;
+      }
+
+      const diskPath = resolveSafePaymentProofPath(proofFile);
+      if (!diskPath || !fs.existsSync(diskPath)) {
+        res.status(404).json({ error: 'Payment proof file is unavailable.' });
+        return;
+      }
+
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Cache-Control', 'private, no-store');
+      res.sendFile(diskPath);
+    })
+  );
+
+  // Customer: Download Two-Page A4 Tax Invoice PDF (Authenticated owner only)
+  app.get(
+    '/api/orders/:id/invoice.pdf',
+    asyncHandler(async (req, res) => {
+      const verified = await verifyFirebaseCustomerToken(req.headers.authorization);
+      if (!verified.ok || !verified.uid) {
+        res.status(401).json({ error: 'Authentication required to download Tax Invoice PDF.' });
+        return;
+      }
+
+      const store = getDataStore();
+      const order = await store.getOrderById(String(req.params.id));
+      if (!order || order.userId !== verified.uid) {
+        res.status(404).json({ error: 'Order not found.' });
+        return;
+      }
+
+      try {
+        const [settings, websiteContent] = await Promise.all([
+          store.getStoreSettingsRow(),
+          store.getWebsiteContentRow(),
+        ]);
+        const pdfBytes = await buildTaxInvoicePdf(order, settings, websiteContent);
+        const safeFileInv = (order.invoiceNumber || order.orderNumber).replace(/[^a-zA-Z0-9_-]/g, '-');
+        const disposition = req.query.disposition === 'inline' ? 'inline' : 'attachment';
+
+        res.setHeader('Content-Type', 'application/pdf');
+        res.setHeader('Content-Disposition', `${disposition}; filename="Tax-Invoice-${safeFileInv}.pdf"`);
+        res.setHeader('X-Content-Type-Options', 'nosniff');
+        res.setHeader('Cache-Control', 'private, no-store');
+        res.send(Buffer.from(pdfBytes));
+      } catch (err) {
+        res.status(500).json({
+          error: err instanceof Error ? err.message : 'Unable to generate Tax Invoice PDF.',
+        });
+      }
+    })
+  );
+
+  app.post(
+    '/api/orders/:id/cancel',
+    verifyCsrfProtection,
+    asyncHandler(async (req, res) => {
+      const verified = await verifyFirebaseCustomerToken(req.headers.authorization);
+      if (!verified.ok || !verified.uid) {
+        res.status(401).json({ error: 'Authentication required.' });
+        return;
+      }
+      const store = getDataStore();
+      const order = await store.getOrderById(String(req.params.id));
+      if (!order || order.userId !== verified.uid) {
+        res.status(404).json({ error: 'Order not found.' });
+        return;
+      }
+      if (order.status !== 'Pending') {
+        res.status(400).json({ error: 'Only Pending orders can be cancelled by the customer.' });
+        return;
+      }
+      try {
+        await store.updateOrderStatusAtomic(
+          order.id,
+          { status: 'Cancelled' },
+          verified.email || order.customerEmail || 'customer'
+        );
+        res.json({ ok: true });
+      } catch (err) {
+        if (err instanceof DataStoreError) {
+          res.status(err.status).json({ error: err.message });
+          return;
+        }
+        res.status(500).json({ error: err instanceof Error ? err.message : 'Unable to cancel order.' });
+      }
+    })
+  );
+
+  app.post(
+    '/api/reviews',
+    verifyCsrfProtection,
+    asyncHandler(async (req, res) => {
+      const verified = await verifyFirebaseCustomerToken(req.headers.authorization);
+      if (!verified.ok || !verified.uid || !verified.emailVerified) {
+        res.status(401).json({ error: 'Verified customer sign-in required to post a review.' });
+        return;
+      }
+      const { authorName, organization, rating, comment, productId } = req.body as {
+        authorName?: string;
+        organization?: string;
+        rating?: number;
+        comment?: string;
+        productId?: string;
+      };
+      if (!comment?.trim() || comment.trim().length < 4) {
+        res.status(400).json({ error: 'Review comment must be at least 4 characters.' });
+        return;
+      }
+      const cleanRating = Math.min(5, Math.max(1, Math.round(Number(rating) || 5)));
+      await getDataStore().insertReviewRow({
+        id: `rev-${Date.now()}-${crypto.randomUUID().slice(0, 5)}`,
+        productId: productId?.trim(),
+        userId: verified.uid,
+        authorName: (authorName || verified.displayName || 'Verified Customer').trim().slice(0, 100),
+        organization: organization?.trim().slice(0, 140),
+        rating: cleanRating,
+        comment: comment.trim().slice(0, 800),
+        isSampleData: false,
+        createdAt: new Date().toISOString(),
+      });
+      res.json({ ok: true });
+    })
+  );
 
   // ==========================================
   // ADMIN AUTHENTICATION ROUTES (/api/admin/auth/*)
   // ==========================================
-  app.get('/api/admin/auth/status', authRateLimit, (req, res) => {
-    const envCreds = getEnvAdminCredentials();
-    const claimed = getClaimedAdminAccount();
-    const mode = claimed ? 'claimed' : envCreds ? 'env' : 'unclaimed';
+  app.get(
+    '/api/admin/auth/status',
+    authRateLimit,
+    asyncHandler(async (req, res) => {
+      const envCreds = getEnvAdminCredentials();
+      const claimed = await getClaimedAdminAccount();
+      const mode = claimed ? 'claimed' : envCreds ? 'env' : 'unclaimed';
 
-    const token = extractSessionToken(req);
-    const session = verifyAdminSessionToken(token);
+      const token = extractSessionToken(req);
+      const session = await verifyAdminSessionToken(token);
 
-    res.json({
-      mode,
-      authenticated: session.valid,
-      adminEmail: session.valid ? claimed?.email || session.email : undefined,
-      adminUsername: session.valid ? claimed?.username || undefined : undefined,
-      role: session.valid ? session.role : undefined,
-    });
-  });
-
-  app.post('/api/admin/auth/setup', authRateLimit, verifyCsrfProtection, (req, res) => {
-    if (getEnvAdminCredentials() || getClaimedAdminAccount()) {
-      res.status(403).json({
-        error: 'Administrator account is already configured. Please sign in at /admin/login.',
+      res.json({
+        mode,
+        authenticated: session.valid,
+        adminEmail: session.valid ? claimed?.email || session.email : undefined,
+        adminUsername: session.valid ? claimed?.username || undefined : undefined,
+        role: session.valid ? session.role : undefined,
       });
-      return;
-    }
+    })
+  );
 
-    const { username, email, password } = req.body as {
-      username?: string;
-      email?: string;
-      password?: string;
-    };
-    const cleanEmail = (email || '').trim().toLowerCase();
-    const cleanUsername = (username || cleanEmail.split('@')[0] || 'admin')
-      .trim()
-      .toLowerCase()
-      .replace(/[^a-z0-9._-]/g, '');
-    if (
-      !cleanEmail ||
-      !cleanEmail.includes('@') ||
-      cleanUsername.length < 3 ||
-      typeof password !== 'string' ||
-      password.length < 8
-    ) {
-      res.status(400).json({
-        error: 'Enter a valid username (min 3 characters), email, and password (min 8 characters).',
-      });
-      return;
-    }
+  app.post(
+    '/api/admin/auth/setup',
+    authRateLimit,
+    verifyCsrfProtection,
+    asyncHandler(async (req, res) => {
+      if (getEnvAdminCredentials() || (await getClaimedAdminAccount())) {
+        res.status(403).json({
+          error: 'Administrator account is already configured. Please sign in at /admin/login.',
+        });
+        return;
+      }
 
-    const now = new Date().toISOString();
-    const passwordHash = hashPasswordScrypt(password);
-    db.prepare(
-      'INSERT INTO admin_accounts (id, username, email, passwordHash, role, createdAt, updatedAt) VALUES (?, ?, ?, ?, ?, ?, ?)'
-    ).run('admin-owner', cleanUsername, cleanEmail, passwordHash, 'owner_admin', now, now);
+      const { username, email, password } = req.body as {
+        username?: string;
+        email?: string;
+        password?: string;
+      };
+      const cleanEmail = (email || '').trim().toLowerCase();
+      const cleanUsername = (username || cleanEmail.split('@')[0] || 'admin')
+        .trim()
+        .toLowerCase()
+        .replace(/[^a-z0-9._-]/g, '');
+      if (
+        !cleanEmail ||
+        !cleanEmail.includes('@') ||
+        cleanUsername.length < 3 ||
+        typeof password !== 'string' ||
+        password.length < 8
+      ) {
+        res.status(400).json({
+          error: 'Enter a valid username (min 3 characters), email, and password (min 8 characters).',
+        });
+        return;
+      }
 
-    const { rawToken } = createAdminSession(cleanEmail, 'owner_admin');
-    setAdminSessionCookie(res, rawToken);
+      const store = getDataStore();
+      const now = new Date().toISOString();
+      const passwordHash = hashPasswordScrypt(password);
+      await store.saveAdminAccountAtomic(
+        {
+          id: 'admin-owner',
+          username: cleanUsername,
+          email: cleanEmail,
+          passwordHash,
+          role: 'owner_admin',
+          createdAt: now,
+          updatedAt: now,
+        },
+        false
+      );
 
-    insertAuditLog({
-      id: `aud-${Date.now()}-${crypto.randomUUID().slice(0, 6)}`,
-      actorEmail: cleanEmail,
-      action: 'ADMIN_ACCOUNT_CLAIMED',
-      targetType: 'admin_account',
-      targetId: 'admin-owner',
-      details: `Initial administrator account claimed (${cleanUsername}).`,
-      ipAddress: getClientIp(req),
-      createdAt: now,
-    });
+      const { rawToken } = await createAdminSession(cleanEmail, 'owner_admin');
+      setAdminSessionCookie(res, rawToken);
 
-    res.json({ ok: true, email: cleanEmail, username: cleanUsername, sessionToken: rawToken });
-  });
-
-  app.post('/api/admin/auth/login', authRateLimit, verifyCsrfProtection, (req, res) => {
-    const { identifier, email, username, password } = req.body as {
-      identifier?: string;
-      email?: string;
-      username?: string;
-      password?: string;
-    };
-    const cleanIdentifier = (identifier || email || username || '').trim().toLowerCase();
-    if (!cleanIdentifier || typeof password !== 'string' || !password) {
-      res.status(400).json({ error: 'Username or email and password are required.' });
-      return;
-    }
-
-    const envCreds = getEnvAdminCredentials();
-    const claimed = getClaimedAdminAccount();
-    let valid = false;
-    let role = 'owner_admin';
-    let sessionEmail = cleanIdentifier;
-    let sessionUsername: string | undefined;
-
-    if (claimed) {
-      const matchesEmail = constantTimeEqualString(cleanIdentifier, claimed.email.toLowerCase());
-      const matchesUsername =
-        Boolean(claimed.username) &&
-        constantTimeEqualString(cleanIdentifier, claimed.username.toLowerCase());
-      valid = (matchesEmail || matchesUsername) && verifyPasswordScrypt(password, claimed.passwordHash);
-      role = claimed.role;
-      sessionEmail = claimed.email;
-      sessionUsername = claimed.username || undefined;
-    } else if (envCreds) {
-      valid =
-        constantTimeEqualString(cleanIdentifier, envCreds.email) &&
-        constantTimeEqualString(password, envCreds.passcode);
-      sessionEmail = envCreds.email;
-    } else {
-      res.status(400).json({ error: 'Admin account not yet initialized. Complete first-run setup.' });
-      return;
-    }
-
-    if (!valid) {
-      insertAuditLog({
+      await store.insertAuditLog({
         id: `aud-${Date.now()}-${crypto.randomUUID().slice(0, 6)}`,
-        actorEmail: cleanIdentifier,
-        action: 'ADMIN_LOGIN_FAILED',
+        actorEmail: cleanEmail,
+        action: 'ADMIN_ACCOUNT_CLAIMED',
+        targetType: 'admin_account',
+        targetId: 'admin-owner',
+        details: `Initial administrator account claimed (${cleanUsername}).`,
+        ipAddress: getClientIp(req),
+        createdAt: now,
+      });
+
+      res.json({ ok: true, email: cleanEmail, username: cleanUsername, sessionToken: rawToken });
+    })
+  );
+
+  app.post(
+    '/api/admin/auth/login',
+    authRateLimit,
+    verifyCsrfProtection,
+    asyncHandler(async (req, res) => {
+      const { identifier, email, username, password } = req.body as {
+        identifier?: string;
+        email?: string;
+        username?: string;
+        password?: string;
+      };
+      const cleanIdentifier = (identifier || email || username || '').trim().toLowerCase();
+      if (!cleanIdentifier || typeof password !== 'string' || !password) {
+        res.status(400).json({ error: 'Username or email and password are required.' });
+        return;
+      }
+
+      const store = getDataStore();
+      const envCreds = getEnvAdminCredentials();
+      const claimed = await getClaimedAdminAccount();
+      let valid = false;
+      let role = 'owner_admin';
+      let sessionEmail = cleanIdentifier;
+      let sessionUsername: string | undefined;
+
+      if (claimed) {
+        const matchesEmail = constantTimeEqualString(cleanIdentifier, claimed.email.toLowerCase());
+        const matchesUsername =
+          Boolean(claimed.username) &&
+          constantTimeEqualString(cleanIdentifier, claimed.username.toLowerCase());
+        valid = (matchesEmail || matchesUsername) && verifyPasswordScrypt(password, claimed.passwordHash);
+        role = claimed.role;
+        sessionEmail = claimed.email;
+        sessionUsername = claimed.username || undefined;
+      } else if (envCreds) {
+        valid =
+          constantTimeEqualString(cleanIdentifier, envCreds.email) &&
+          constantTimeEqualString(password, envCreds.passcode);
+        sessionEmail = envCreds.email;
+      } else {
+        res.status(400).json({ error: 'Admin account not yet initialized. Complete first-run setup.' });
+        return;
+      }
+
+      if (!valid) {
+        await store.insertAuditLog({
+          id: `aud-${Date.now()}-${crypto.randomUUID().slice(0, 6)}`,
+          actorEmail: cleanIdentifier,
+          action: 'ADMIN_LOGIN_FAILED',
+          targetType: 'admin_session',
+          targetId: cleanIdentifier,
+          details: 'Failed admin login attempt.',
+          ipAddress: getClientIp(req),
+          createdAt: new Date().toISOString(),
+        });
+        res.status(401).json({ error: 'Invalid administrator username/email or password.' });
+        return;
+      }
+
+      const { rawToken } = await createAdminSession(sessionEmail, role);
+      setAdminSessionCookie(res, rawToken);
+
+      await store.insertAuditLog({
+        id: `aud-${Date.now()}-${crypto.randomUUID().slice(0, 6)}`,
+        actorEmail: sessionEmail,
+        action: 'ADMIN_LOGIN_SUCCESS',
         targetType: 'admin_session',
-        targetId: cleanIdentifier,
-        details: 'Failed admin login attempt.',
+        targetId: sessionEmail,
+        details: 'Administrator signed in.',
         ipAddress: getClientIp(req),
         createdAt: new Date().toISOString(),
       });
-      res.status(401).json({ error: 'Invalid administrator username/email or password.' });
-      return;
-    }
 
-    const { rawToken } = createAdminSession(sessionEmail, role);
-    setAdminSessionCookie(res, rawToken);
-
-    insertAuditLog({
-      id: `aud-${Date.now()}-${crypto.randomUUID().slice(0, 6)}`,
-      actorEmail: sessionEmail,
-      action: 'ADMIN_LOGIN_SUCCESS',
-      targetType: 'admin_session',
-      targetId: sessionEmail,
-      details: 'Administrator signed in.',
-      ipAddress: getClientIp(req),
-      createdAt: new Date().toISOString(),
-    });
-
-    res.json({
-      ok: true,
-      email: sessionEmail,
-      username: sessionUsername,
-      role,
-      sessionToken: rawToken,
-    });
-  });
-
-  app.post('/api/admin/auth/reset-with-owner', authRateLimit, verifyCsrfProtection, async (req, res) => {
-    const claimed = getClaimedAdminAccount();
-    if (getEnvAdminCredentials() && !claimed) {
-      res.status(400).json({
-        error: 'Admin passcode is managed via server Secrets (ADMIN_PASSCODE). Update it in Settings > Secrets.',
+      res.json({
+        ok: true,
+        email: sessionEmail,
+        username: sessionUsername,
+        role,
+        sessionToken: rawToken,
       });
-      return;
-    }
+    })
+  );
 
-    const { firebaseIdToken, newEmail, newPassword } = req.body as {
-      firebaseIdToken?: string;
-      newEmail?: string;
-      newPassword?: string;
-    };
+  app.post(
+    '/api/admin/auth/reset-with-owner',
+    authRateLimit,
+    verifyCsrfProtection,
+    asyncHandler(async (req, res) => {
+      const claimed = await getClaimedAdminAccount();
+      if (getEnvAdminCredentials() && !claimed) {
+        res.status(400).json({
+          error: 'Admin passcode is managed via server Secrets (ADMIN_PASSCODE). Update it in Settings > Secrets.',
+        });
+        return;
+      }
 
-    if (!firebaseIdToken || typeof newPassword !== 'string' || newPassword.length < 8) {
-      res.status(400).json({
-        error: 'Verified Google owner sign-in and a new password (min 8 chars) are required.',
-      });
-      return;
-    }
+      const { firebaseIdToken, newEmail, newPassword } = req.body as {
+        firebaseIdToken?: string;
+        newEmail?: string;
+        newPassword?: string;
+      };
 
-    const verified = await verifyFirebaseCustomerToken(`Bearer ${firebaseIdToken}`);
-    if (
-      !verified.ok ||
-      !verified.emailVerified ||
-      verified.email?.toLowerCase() !== BOOTSTRAP_OWNER_EMAIL.toLowerCase()
-    ) {
-      res.status(403).json({
-        error: 'Owner verification requires signing in with the authorized owner Google account.',
-      });
-      return;
-    }
+      if (!firebaseIdToken || typeof newPassword !== 'string' || newPassword.length < 8) {
+        res.status(400).json({
+          error: 'Verified Google owner sign-in and a new password (min 8 chars) are required.',
+        });
+        return;
+      }
 
-    const targetEmail = (newEmail || verified.email).trim().toLowerCase();
-    const targetUsername = claimed?.username || targetEmail.split('@')[0];
-    const passwordHash = hashPasswordScrypt(newPassword);
-    const now = new Date().toISOString();
+      const verified = await verifyFirebaseCustomerToken(`Bearer ${firebaseIdToken}`);
+      if (
+        !verified.ok ||
+        !verified.emailVerified ||
+        verified.email?.toLowerCase() !== BOOTSTRAP_OWNER_EMAIL.toLowerCase()
+      ) {
+        res.status(403).json({
+          error: 'Owner verification requires signing in with the authorized owner Google account.',
+        });
+        return;
+      }
 
-    db.prepare(`
-      INSERT INTO admin_accounts (id, username, email, passwordHash, role, createdAt, updatedAt)
-      VALUES ('admin-owner', ?, ?, ?, 'owner_admin', ?, ?)
-      ON CONFLICT(id) DO UPDATE SET
-        username=excluded.username, email=excluded.email, passwordHash=excluded.passwordHash, updatedAt=excluded.updatedAt
-    `).run(targetUsername, targetEmail, passwordHash, now, now);
+      const store = getDataStore();
+      const targetEmail = (newEmail || verified.email).trim().toLowerCase();
+      const targetUsername = claimed?.username || targetEmail.split('@')[0];
+      const passwordHash = hashPasswordScrypt(newPassword);
+      const now = new Date().toISOString();
 
-    db.prepare('DELETE FROM admin_sessions').run();
+      await store.saveAdminAccountAtomic(
+        {
+          id: 'admin-owner',
+          username: targetUsername,
+          email: targetEmail,
+          passwordHash,
+          role: 'owner_admin',
+          createdAt: claimed?.createdAt || now,
+          updatedAt: now,
+        },
+        true
+      );
 
-    insertAuditLog({
-      id: `aud-${Date.now()}-${crypto.randomUUID().slice(0, 6)}`,
-      actorEmail: targetEmail,
-      action: 'ADMIN_PASSWORD_RESET',
-      targetType: 'admin_account',
-      targetId: 'admin-owner',
-      details: 'Administrator password reset via verified Google owner identity.',
-      ipAddress: getClientIp(req),
-      createdAt: now,
-    });
-
-    res.json({ ok: true, email: targetEmail, username: targetUsername });
-  });
-
-  app.post('/api/admin/auth/logout', verifyCsrfProtection, (req, res) => {
-    const token = extractSessionToken(req);
-    const verified = verifyAdminSessionToken(token);
-    revokeAdminSessionToken(token);
-    clearAdminSessionCookie(res);
-    if (verified.valid && verified.email) {
-      insertAuditLog({
+      await store.insertAuditLog({
         id: `aud-${Date.now()}-${crypto.randomUUID().slice(0, 6)}`,
-        actorEmail: verified.email,
-        action: 'ADMIN_LOGOUT',
-        targetType: 'admin_session',
-        targetId: verified.email,
-        details: 'Administrator signed out.',
+        actorEmail: targetEmail,
+        action: 'ADMIN_PASSWORD_RESET',
+        targetType: 'admin_account',
+        targetId: 'admin-owner',
+        details: 'Administrator password reset via verified Google owner identity.',
         ipAddress: getClientIp(req),
-        createdAt: new Date().toISOString(),
+        createdAt: now,
       });
-    }
-    res.json({ ok: true });
-  });
+
+      res.json({ ok: true, email: targetEmail, username: targetUsername });
+    })
+  );
+
+  app.post(
+    '/api/admin/auth/logout',
+    verifyCsrfProtection,
+    asyncHandler(async (req, res) => {
+      const token = extractSessionToken(req);
+      const verified = await verifyAdminSessionToken(token);
+      await revokeAdminSessionToken(token);
+      clearAdminSessionCookie(res);
+      if (verified.valid && verified.email) {
+        await getDataStore().insertAuditLog({
+          id: `aud-${Date.now()}-${crypto.randomUUID().slice(0, 6)}`,
+          actorEmail: verified.email,
+          action: 'ADMIN_LOGOUT',
+          targetType: 'admin_session',
+          targetId: verified.email,
+          details: 'Administrator signed out.',
+          ipAddress: getClientIp(req),
+          createdAt: new Date().toISOString(),
+        });
+      }
+      res.json({ ok: true });
+    })
+  );
+
+  // Google Drive OAuth 2.0 Callback (MUST remain before requireAdminAuth; verified via single-use signed state)
+  app.get(
+    '/api/admin/backups/google-drive/callback',
+    asyncHandler(async (req, res) => {
+      const escapeHtml = (input: string) =>
+        input
+          .replace(/&/g, '&amp;')
+          .replace(/</g, '&lt;')
+          .replace(/>/g, '&gt;')
+          .replace(/"/g, '&quot;')
+          .replace(/'/g, '&#39;');
+
+      const renderCallbackHtml = (params: {
+        ok: boolean;
+        title: string;
+        message: string;
+        connectedEmail?: string;
+      }) => {
+        const payloadJson = JSON.stringify({
+          type: 'tharun-drive-oauth',
+          ok: params.ok,
+          connectedEmail: params.connectedEmail,
+          error: params.ok ? undefined : params.message,
+        }).replace(/</g, '\\u003c');
+
+        return `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>${escapeHtml(params.title)}</title>
+  <style>
+    body { font-family: system-ui, -apple-system, sans-serif; background: #f8fafc; color: #0f172a; margin: 0; padding: 32px; display: flex; align-items: center; justify-content: center; min-height: 100vh; }
+    .card { max-width: 480px; width: 100%; background: #fff; border: 1px solid #e2e8f0; border-radius: 16px; padding: 28px; box-shadow: 0 10px 30px rgba(15,23,42,.08); }
+    .badge { display: inline-block; padding: 4px 10px; border-radius: 999px; font-size: 12px; font-weight: 600; background: ${params.ok ? '#dcfce7; color: #166534;' : '#fee2e2; color: #991b1b;'} }
+    h1 { font-size: 20px; margin: 12px 0 8px; }
+    p { font-size: 14px; line-height: 1.5; color: #475569; margin: 0 0 20px; }
+    .btn { display: inline-block; background: #0f172a; color: #fff; text-decoration: none; border: none; padding: 10px 16px; border-radius: 8px; font-size: 14px; font-weight: 600; cursor: pointer; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <span class="badge">${params.ok ? 'Google Drive Connected' : 'Authorization Failed'}</span>
+    <h1>${escapeHtml(params.title)}</h1>
+    <p>${escapeHtml(params.message)}</p>
+    <button class="btn" onclick="window.close()">Close Window</button>
+    <a class="btn" style="background:#334155;margin-left:8px" href="/#/admin?tab=backups${params.ok ? '&drive=connected' : ''}">Return to Admin</a>
+  </div>
+  <script>
+    (function() {
+      try {
+        if (window.opener && !window.opener.closed) {
+          window.opener.postMessage(${payloadJson}, window.location.origin);
+          ${params.ok ? 'setTimeout(function() { window.close(); }, 1200);' : ''}
+        }
+      } catch (e) {}
+    })();
+  </script>
+</body>
+</html>`;
+      };
+
+      const oauthErr = typeof req.query.error === 'string' ? req.query.error.trim() : '';
+      if (oauthErr) {
+        res.status(400).send(
+          renderCallbackHtml({
+            ok: false,
+            title: 'Google Drive Authorization Cancelled',
+            message: `Google returned an authorization error: ${oauthErr}. Only ${REQUIRED_OWNER_DRIVE_EMAIL} can authorize backups.`,
+          })
+        );
+        return;
+      }
+
+      const code = typeof req.query.code === 'string' ? req.query.code.trim() : '';
+      const state = typeof req.query.state === 'string' ? req.query.state.trim() : '';
+      if (!code || !state) {
+        res.status(400).send(
+          renderCallbackHtml({
+            ok: false,
+            title: 'Missing Authorization Parameters',
+            message: 'Missing OAuth code or state parameter. Please restart the connection from the Admin Panel.',
+          })
+        );
+        return;
+      }
+
+      try {
+        const result = await handleGoogleDriveOAuthCallback({ code, state });
+        await getDataStore().insertAuditLog({
+          id: `aud-${Date.now()}-${crypto.randomUUID().slice(0, 6)}`,
+          actorEmail: result.connectedEmail,
+          action: 'GOOGLE_DRIVE_CONNECTED',
+          targetType: 'backup_storage',
+          targetId: result.rootFolderId,
+          details: `Authorized Google Drive backup destination for ${result.connectedEmail}.`,
+          ipAddress: getClientIp(req),
+          createdAt: new Date().toISOString(),
+        });
+
+        res.status(200).send(
+          renderCallbackHtml({
+            ok: true,
+            title: 'Google Drive Backup Destination Authorized',
+            message: `Verified owner account ${result.connectedEmail}. Encrypted refresh token stored securely on the backend.`,
+            connectedEmail: result.connectedEmail,
+          })
+        );
+      } catch (err) {
+        const status = err instanceof DataStoreError ? err.status : 500;
+        const message =
+          err instanceof Error
+            ? err.message
+            : 'Failed to authorize Google Drive backup destination.';
+        res.status(status).send(
+          renderCallbackHtml({
+            ok: false,
+            title: 'Google Drive Authorization Rejected',
+            message,
+          })
+        );
+      }
+    })
+  );
+
+  // External Cron Backup Trigger (Render Cron Job -> POST /api/cron/backup with Bearer CRON_BACKUP_SECRET)
+  app.post(
+    '/api/cron/backup',
+    asyncHandler(async (req, res) => {
+      const expectedSecret = (process.env.CRON_BACKUP_SECRET || '').trim();
+      if (!expectedSecret) {
+        res.status(503).json({ error: 'CRON_BACKUP_SECRET is not configured on the server.' });
+        return;
+      }
+      const authHeader = req.headers.authorization || '';
+      const providedToken = authHeader.startsWith('Bearer ')
+        ? authHeader.slice('Bearer '.length).trim()
+        : '';
+      if (!providedToken || !constantTimeEqualString(providedToken, expectedSecret)) {
+        res.status(401).json({ error: 'Unauthorized cron backup request.' });
+        return;
+      }
+
+      try {
+        const backupLog = await runFullBackupToGoogleDrive({
+          trigger: 'scheduled',
+          triggeredBy: 'cron-endpoint',
+        });
+        res.json({
+          ok: backupLog.status === 'completed' || backupLog.status === 'partial',
+          backup: backupLog,
+        });
+      } catch (err) {
+        if (err instanceof DataStoreError) {
+          res.status(err.status).json({ error: err.message });
+          return;
+        }
+        res.status(500).json({
+          error: err instanceof Error ? err.message : 'Scheduled backup execution failed.',
+        });
+      }
+    })
+  );
 
   // ==========================================
   // PROTECTED ADMIN MANAGEMENT APIs (/api/admin/*)
   // ==========================================
   app.use('/api/admin', adminApiRateLimit, verifyCsrfProtection, requireAdminAuth);
 
-  app.post('/api/admin/auth/account', (req: AdminRequest, res) => {
-    const { currentPassword, newUsername, newEmail, newPassword } = req.body as {
-      currentPassword?: string;
-      newUsername?: string;
-      newEmail?: string;
-      newPassword?: string;
-    };
+  app.post(
+    '/api/admin/auth/account',
+    asyncHandler(async (req: AdminRequest, res) => {
+      const { currentPassword, newUsername, newEmail, newPassword } = req.body as {
+        currentPassword?: string;
+        newUsername?: string;
+        newEmail?: string;
+        newPassword?: string;
+      };
 
-    if (typeof currentPassword !== 'string' || !currentPassword) {
-      res.status(400).json({ error: 'Current password is required to update admin credentials.' });
-      return;
-    }
-
-    const claimed = getClaimedAdminAccount();
-    const envCreds = getEnvAdminCredentials();
-
-    let currentValid = false;
-    if (claimed) {
-      currentValid = verifyPasswordScrypt(currentPassword, claimed.passwordHash);
-    } else if (envCreds) {
-      currentValid = constantTimeEqualString(currentPassword, envCreds.passcode);
-    }
-
-    if (!currentValid) {
-      recordAuditLog(
-        req,
-        'ADMIN_ACCOUNT_UPDATE_FAILED',
-        'admin_account',
-        claimed?.id || 'admin-owner',
-        'Rejected credential update due to invalid current password.'
-      );
-      res.status(401).json({ error: 'Current password verification failed.' });
-      return;
-    }
-
-    const targetEmail = (newEmail ?? claimed?.email ?? req.adminUser?.email ?? '').trim().toLowerCase();
-    if (!targetEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(targetEmail)) {
-      res.status(400).json({ error: 'Enter a valid administrator email address.' });
-      return;
-    }
-
-    const rawUsername = (newUsername ?? claimed?.username ?? '').trim();
-    if (rawUsername && !/^[a-zA-Z0-9._-]{3,40}$/.test(rawUsername)) {
-      res.status(400).json({
-        error: 'Username must be 3–40 characters using only letters, numbers, dots, underscores, or hyphens.',
-      });
-      return;
-    }
-    const targetUsername = rawUsername ? rawUsername.toLowerCase() : claimed?.username || '';
-
-    const wantsPasswordChange = typeof newPassword === 'string' && newPassword.length > 0;
-    if (wantsPasswordChange && newPassword!.length < 8) {
-      res.status(400).json({ error: 'New password must be at least 8 characters.' });
-      return;
-    }
-
-    const nextPasswordHash = wantsPasswordChange
-      ? hashPasswordScrypt(newPassword!)
-      : claimed
-      ? claimed.passwordHash
-      : hashPasswordScrypt(currentPassword);
-
-    const now = new Date().toISOString();
-    const role = claimed?.role || req.adminUser?.role || 'owner_admin';
-
-    db.exec('BEGIN IMMEDIATE');
-    try {
-      db.prepare("DELETE FROM admin_accounts WHERE id != 'admin-owner'").run();
-      db.prepare(`
-        INSERT INTO admin_accounts (id, username, email, passwordHash, role, createdAt, updatedAt)
-        VALUES ('admin-owner', ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(id) DO UPDATE SET
-          username=excluded.username,
-          email=excluded.email,
-          passwordHash=excluded.passwordHash,
-          updatedAt=excluded.updatedAt
-      `).run(targetUsername, targetEmail, nextPasswordHash, role, now, now);
-
-      const persisted = getClaimedAdminAccount();
-      if (
-        !persisted ||
-        persisted.email.toLowerCase() !== targetEmail ||
-        (wantsPasswordChange && !verifyPasswordScrypt(newPassword!, persisted.passwordHash))
-      ) {
-        throw new Error('Failed to verify persisted administrator credentials.');
+      if (typeof currentPassword !== 'string' || !currentPassword) {
+        res.status(400).json({ error: 'Current password is required to update admin credentials.' });
+        return;
       }
 
-      // Rotate active sessions on credential updates and issue a fresh token for the authenticated admin
-      db.prepare('DELETE FROM admin_sessions').run();
-      const { rawToken } = createAdminSession(targetEmail, role);
-      db.exec('COMMIT');
+      const store = getDataStore();
+      const claimed = await getClaimedAdminAccount();
+      const envCreds = getEnvAdminCredentials();
 
-      setAdminSessionCookie(res, rawToken);
+      let currentValid = false;
+      if (claimed) {
+        currentValid = verifyPasswordScrypt(currentPassword, claimed.passwordHash);
+      } else if (envCreds) {
+        currentValid = constantTimeEqualString(currentPassword, envCreds.passcode);
+      }
 
-      const changes: string[] = [];
-      if (targetUsername !== (claimed?.username || '')) changes.push('username');
-      if (targetEmail !== (claimed?.email || req.adminUser?.email || '')) changes.push('email');
-      if (wantsPasswordChange) changes.push('password');
+      if (!currentValid) {
+        await recordAuditLog(
+          req,
+          'ADMIN_ACCOUNT_UPDATE_FAILED',
+          'admin_account',
+          claimed?.id || 'admin-owner',
+          'Rejected credential update due to invalid current password.'
+        );
+        res.status(401).json({ error: 'Current password verification failed.' });
+        return;
+      }
 
-      recordAuditLog(
-        req,
-        'ADMIN_ACCOUNT_UPDATED',
-        'admin_account',
-        'admin-owner',
-        `Updated admin credentials (${changes.length > 0 ? changes.join(', ') : 'profile confirmed'}).`,
-        targetEmail
+      const targetEmail = (newEmail ?? claimed?.email ?? req.adminUser?.email ?? '').trim().toLowerCase();
+      if (!targetEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(targetEmail)) {
+        res.status(400).json({ error: 'Enter a valid administrator email address.' });
+        return;
+      }
+
+      const rawUsername = (newUsername ?? claimed?.username ?? '').trim();
+      if (rawUsername && !/^[a-zA-Z0-9._-]{3,40}$/.test(rawUsername)) {
+        res.status(400).json({
+          error: 'Username must be 3–40 characters using only letters, numbers, dots, underscores, or hyphens.',
+        });
+        return;
+      }
+      const targetUsername = rawUsername ? rawUsername.toLowerCase() : claimed?.username || '';
+
+      const wantsPasswordChange = typeof newPassword === 'string' && newPassword.length > 0;
+      if (wantsPasswordChange && newPassword!.length < 8) {
+        res.status(400).json({ error: 'New password must be at least 8 characters.' });
+        return;
+      }
+
+      const nextPasswordHash = wantsPasswordChange
+        ? hashPasswordScrypt(newPassword!)
+        : claimed
+        ? claimed.passwordHash
+        : hashPasswordScrypt(currentPassword);
+
+      const now = new Date().toISOString();
+      const role = claimed?.role || req.adminUser?.role || 'owner_admin';
+
+      try {
+        await store.saveAdminAccountAtomic(
+          {
+            id: 'admin-owner',
+            username: targetUsername,
+            email: targetEmail,
+            passwordHash: nextPasswordHash,
+            role,
+            createdAt: claimed?.createdAt || now,
+            updatedAt: now,
+          },
+          true
+        );
+
+        const persisted = await getClaimedAdminAccount();
+        if (
+          !persisted ||
+          persisted.email.toLowerCase() !== targetEmail ||
+          (wantsPasswordChange && !verifyPasswordScrypt(newPassword!, persisted.passwordHash))
+        ) {
+          throw new Error('Failed to verify persisted administrator credentials.');
+        }
+
+        const { rawToken } = await createAdminSession(targetEmail, role);
+        setAdminSessionCookie(res, rawToken);
+
+        const changes: string[] = [];
+        if (targetUsername !== (claimed?.username || '')) changes.push('username');
+        if (targetEmail !== (claimed?.email || req.adminUser?.email || '')) changes.push('email');
+        if (wantsPasswordChange) changes.push('password');
+
+        await recordAuditLog(
+          req,
+          'ADMIN_ACCOUNT_UPDATED',
+          'admin_account',
+          'admin-owner',
+          `Updated admin credentials (${changes.length > 0 ? changes.join(', ') : 'profile confirmed'}).`,
+          targetEmail
+        );
+
+        res.json({
+          ok: true,
+          email: targetEmail,
+          username: targetUsername || undefined,
+          sessionToken: rawToken,
+        });
+      } catch (err) {
+        res.status(500).json({
+          error: err instanceof Error ? err.message : 'Could not persist administrator credentials.',
+        });
+      }
+    })
+  );
+
+  app.post(
+    '/api/admin/auth/change-password',
+    asyncHandler(async (req: AdminRequest, res) => {
+      const { currentPassword, newPassword } = req.body as {
+        currentPassword?: string;
+        newPassword?: string;
+      };
+      const store = getDataStore();
+      const claimed = await getClaimedAdminAccount();
+      const envCreds = getEnvAdminCredentials();
+
+      let currentValid = false;
+      if (claimed) {
+        currentValid = Boolean(currentPassword && verifyPasswordScrypt(currentPassword, claimed.passwordHash));
+      } else if (envCreds) {
+        currentValid = Boolean(currentPassword && constantTimeEqualString(currentPassword, envCreds.passcode));
+      }
+
+      if (!currentValid) {
+        res.status(401).json({ error: 'Current password is incorrect.' });
+        return;
+      }
+      if (typeof newPassword !== 'string' || newPassword.length < 8) {
+        res.status(400).json({ error: 'New password must be at least 8 characters.' });
+        return;
+      }
+
+      const nextHash = hashPasswordScrypt(newPassword);
+      const now = new Date().toISOString();
+      const targetEmail = claimed?.email || req.adminUser?.email || BOOTSTRAP_OWNER_EMAIL;
+      const targetUsername = claimed?.username || '';
+      const role = claimed?.role || 'owner_admin';
+
+      try {
+        await store.saveAdminAccountAtomic(
+          {
+            id: 'admin-owner',
+            username: targetUsername,
+            email: targetEmail,
+            passwordHash: nextHash,
+            role,
+            createdAt: claimed?.createdAt || now,
+            updatedAt: now,
+          },
+          true
+        );
+
+        const persisted = await getClaimedAdminAccount();
+        if (!persisted || !verifyPasswordScrypt(newPassword, persisted.passwordHash)) {
+          throw new Error('Failed to verify persisted administrator password.');
+        }
+
+        const { rawToken } = await createAdminSession(targetEmail, role);
+        setAdminSessionCookie(res, rawToken);
+        await recordAuditLog(req, 'ADMIN_PASSWORD_CHANGED', 'admin_account', 'admin-owner', 'Password updated.');
+        res.json({ ok: true, email: targetEmail, username: targetUsername || undefined, sessionToken: rawToken });
+      } catch (err) {
+        res.status(500).json({
+          error: err instanceof Error ? err.message : 'Failed to update password.',
+        });
+      }
+    })
+  );
+
+  app.get(
+    '/api/admin/dashboard',
+    asyncHandler(async (_req: AdminRequest, res) => {
+      const store = getDataStore();
+      const [
+        products,
+        orders,
+        customers,
+        inventory,
+        inventorySummary,
+        stockMovements,
+        inventoryImportBatches,
+        categories,
+        banners,
+        settings,
+        websiteContent,
+        aiSettings,
+        unansweredQuestions,
+        enquiries,
+        catalogueDocuments,
+        uploadedAssets,
+        auditLogs,
+        offlineSales,
+      ] = await Promise.all([
+        store.listProducts(),
+        store.listOrders(),
+        store.listCustomers(),
+        listInventoryWithProducts(),
+        getInventorySummary(),
+        listStockMovements(150),
+        listRecentInventoryImportBatches(),
+        store.listCategories(),
+        store.listBanners(),
+        store.getStoreSettingsRow(),
+        store.getWebsiteContentRow(),
+        store.getAiSettingsRow(),
+        store.listUnansweredQuestions(),
+        store.listEnquiries(),
+        store.listCatalogueDocuments(),
+        store.listUploadedAssets(),
+        store.listAuditLogs(),
+        store.listOfflineSales(200),
+      ]);
+
+      const activeOrders = orders.filter((o) => o.status !== 'Cancelled');
+      const totalSales = activeOrders.reduce((acc, o) => acc + o.totalInr, 0);
+      const pendingOrders = orders.filter((o) => o.status === 'Pending').length;
+      const completedOrders = orders.filter((o) => o.status === 'Delivered').length;
+      const lowStockProducts = products.filter(
+        (p) => p.availability === 'low_stock' || p.availability === 'out_of_stock' || p.stockQuantity <= 5
       );
 
       res.json({
-        ok: true,
-        email: targetEmail,
-        username: targetUsername || undefined,
-        sessionToken: rawToken,
+        metrics: {
+          totalProducts: products.length,
+          totalCustomers: customers.length,
+          totalOrders: orders.length,
+          pendingOrders,
+          completedOrders,
+          totalSales,
+          lowStockCount: inventorySummary.lowStockCount + inventorySummary.outOfStockCount,
+        },
+        lowStockProducts,
+        recentOrders: orders.slice(0, 8),
+        products,
+        categories,
+        banners,
+        settings,
+        websiteContent,
+        aiSettings,
+        unansweredQuestions,
+        enquiries,
+        orders,
+        customers,
+        catalogueDocuments,
+        uploadedAssets,
+        auditLogs,
+        inventory,
+        inventorySummary,
+        stockMovements,
+        inventoryImportBatches,
+        offlineSales,
       });
-    } catch (err) {
-      try {
-        db.exec('ROLLBACK');
-      } catch {
-        // ignore rollback error
-      }
-      res.status(500).json({
-        error: err instanceof Error ? err.message : 'Could not persist administrator credentials.',
-      });
-    }
-  });
-
-  app.post('/api/admin/auth/change-password', (req: AdminRequest, res) => {
-    const { currentPassword, newPassword } = req.body as {
-      currentPassword?: string;
-      newPassword?: string;
-    };
-    const claimed = getClaimedAdminAccount();
-    const envCreds = getEnvAdminCredentials();
-
-    let currentValid = false;
-    if (claimed) {
-      currentValid = Boolean(currentPassword && verifyPasswordScrypt(currentPassword, claimed.passwordHash));
-    } else if (envCreds) {
-      currentValid = Boolean(currentPassword && constantTimeEqualString(currentPassword, envCreds.passcode));
-    }
-
-    if (!currentValid) {
-      res.status(401).json({ error: 'Current password is incorrect.' });
-      return;
-    }
-    if (typeof newPassword !== 'string' || newPassword.length < 8) {
-      res.status(400).json({ error: 'New password must be at least 8 characters.' });
-      return;
-    }
-
-    const nextHash = hashPasswordScrypt(newPassword);
-    const now = new Date().toISOString();
-    const targetEmail = claimed?.email || req.adminUser?.email || BOOTSTRAP_OWNER_EMAIL;
-    const targetUsername = claimed?.username || '';
-    const role = claimed?.role || 'owner_admin';
-
-    db.exec('BEGIN IMMEDIATE');
-    try {
-      db.prepare("DELETE FROM admin_accounts WHERE id != 'admin-owner'").run();
-      db.prepare(`
-        INSERT INTO admin_accounts (id, username, email, passwordHash, role, createdAt, updatedAt)
-        VALUES ('admin-owner', ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(id) DO UPDATE SET
-          passwordHash=excluded.passwordHash, updatedAt=excluded.updatedAt
-      `).run(targetUsername, targetEmail, nextHash, role, now, now);
-
-      const persisted = getClaimedAdminAccount();
-      if (!persisted || !verifyPasswordScrypt(newPassword, persisted.passwordHash)) {
-        throw new Error('Failed to verify persisted administrator password.');
-      }
-
-      db.prepare('DELETE FROM admin_sessions').run();
-      const { rawToken } = createAdminSession(targetEmail, role);
-      db.exec('COMMIT');
-
-      setAdminSessionCookie(res, rawToken);
-      recordAuditLog(req, 'ADMIN_PASSWORD_CHANGED', 'admin_account', 'admin-owner', 'Password updated.');
-      res.json({ ok: true, email: targetEmail, username: targetUsername || undefined, sessionToken: rawToken });
-    } catch (err) {
-      try {
-        db.exec('ROLLBACK');
-      } catch {
-        // ignore rollback error
-      }
-      res.status(500).json({
-        error: err instanceof Error ? err.message : 'Failed to update password.',
-      });
-    }
-  });
-
-  app.get('/api/admin/dashboard', (_req: AdminRequest, res) => {
-    const products = listProducts();
-    const orders = listOrders();
-    const customers = listCustomers();
-    const activeOrders = orders.filter((o) => o.status !== 'Cancelled');
-    const totalSales = activeOrders.reduce((acc, o) => acc + o.totalInr, 0);
-    const pendingOrders = orders.filter((o) => o.status === 'Pending').length;
-    const completedOrders = orders.filter((o) => o.status === 'Delivered').length;
-    const lowStockProducts = products.filter(
-      (p) => p.availability === 'low_stock' || p.availability === 'out_of_stock' || p.stockQuantity <= 5
-    );
-
-    const inventory = listInventoryWithProducts();
-    const inventorySummary = getInventorySummary();
-    const stockMovements = listStockMovements(150);
-    const inventoryImportBatches = listRecentInventoryImportBatches();
-
-    res.json({
-      metrics: {
-        totalProducts: products.length,
-        totalCustomers: customers.length,
-        totalOrders: orders.length,
-        pendingOrders,
-        completedOrders,
-        totalSales,
-        lowStockCount: inventorySummary.lowStockCount + inventorySummary.outOfStockCount,
-      },
-      lowStockProducts,
-      recentOrders: orders.slice(0, 8),
-      products,
-      categories: listCategories(),
-      banners: listBanners(),
-      settings: getStoreSettingsRow(),
-      websiteContent: getWebsiteContentRow(),
-      aiSettings: getAiSettingsRow(),
-      unansweredQuestions: listUnansweredQuestions(),
-      enquiries: listEnquiries(),
-      orders,
-      customers,
-      catalogueDocuments: listCatalogueDocuments(),
-      uploadedAssets: listUploadedAssets(),
-      auditLogs: listAuditLogs(),
-      inventory,
-      inventorySummary,
-      stockMovements,
-      inventoryImportBatches,
-      offlineSales: listOfflineSales(200),
-    });
-  });
+    })
+  );
 
   // Upload multiple catalogue files (PDF, XLSX, XLS, CSV) and product images (PNG, JPEG, WebP)
-  app.post('/api/admin/uploads/files', (req: AdminRequest, res) => {
-    uploadMemory.array('files', 20)(req, res, async (uploadErr) => {
-      if (uploadErr) {
+  app.post(
+    '/api/admin/uploads/files',
+    asyncHandler(async (req: AdminRequest, res) => {
+      try {
+        await new Promise<void>((resolve, reject) => {
+          uploadMemory.array('files', 20)(req, res, (uploadErr) => {
+            if (uploadErr) reject(uploadErr);
+            else resolve();
+          });
+        });
+      } catch (uploadErr) {
         const msg =
           uploadErr instanceof multer.MulterError && uploadErr.code === 'LIMIT_FILE_SIZE'
             ? 'One or more files exceed the 25 MB upload size limit.'
@@ -1431,7 +1846,8 @@ async function startServer() {
         return;
       }
 
-      const existingProducts = listProducts();
+      const store = getDataStore();
+      const existingProducts = await store.listProducts();
       const results: FileUploadVerification[] = [];
       const now = new Date().toISOString();
 
@@ -1491,19 +1907,13 @@ async function startServer() {
 
         try {
           if (isImg) {
-            const saved = saveUploadedImageFile(origName, file.buffer, 'products');
-            const verified = verifyStoredImageReadable(saved.diskPath);
+            const verified = verifyImageBufferReadable(file.buffer, origName);
             if (!verified.readable) {
-              try {
-                fs.unlinkSync(saved.diskPath);
-              } catch {
-                // ignore cleanup errors
-              }
               results.push({
-                id: saved.id,
+                id: `err-${crypto.randomUUID().slice(0, 6)}`,
                 originalName: origName,
                 kind: 'image',
-                mimeType: file.mimetype || `image/${saved.format}`,
+                mimeType: file.mimetype || 'image/png',
                 sizeBytes: file.size,
                 fileUrl: '',
                 readable: false,
@@ -1513,19 +1923,25 @@ async function startServer() {
               continue;
             }
 
-            const asset: UploadedMediaAsset = {
+            const saved = await storePublicImageAssetPersistent(origName, file.buffer, 'products');
+            const asset: UploadedMediaAsset & {
+              storageKey?: string;
+              bucketType?: 'public' | 'private' | 'local';
+            } = {
               id: saved.id,
               filename: origName,
-              mimeType: file.mimetype || `image/${saved.format}`,
-              sizeBytes: verified.sizeBytes,
+              mimeType: saved.contentType || file.mimetype || `image/${saved.format}`,
+              sizeBytes: saved.sizeBytes,
               fileUrl: saved.fileUrl,
               kind: 'product_image',
               verified: true,
               verificationNote: verified.summary,
               uploadedBy: req.adminUser?.email || 'admin',
               createdAt: now,
+              storageKey: saved.storageKey,
+              bucketType: saved.bucketType,
             };
-            insertUploadedAsset(asset);
+            await store.insertUploadedAsset(asset);
 
             const matchedSkus: string[] = [];
             for (const prod of existingProducts) {
@@ -1534,7 +1950,7 @@ async function startServer() {
               }
             }
 
-            recordAuditLog(
+            await recordAuditLog(
               req,
               'PRODUCT_IMAGE_UPLOADED',
               'media',
@@ -1547,128 +1963,131 @@ async function startServer() {
               originalName: origName,
               kind: 'image',
               mimeType: asset.mimeType,
-              sizeBytes: verified.sizeBytes,
+              sizeBytes: saved.sizeBytes,
               fileUrl: saved.fileUrl,
               readable: true,
               verificationSummary: verified.summary,
               autoMatchedSkus: matchedSkus,
             });
-          } else {
-            const savedDoc = saveOriginalCatalogueDocument(origName, file.buffer);
-            if (isPdf) {
-              const check = await verifyStoredPdfReadable(savedDoc.diskPath);
-              if (!check.readable) {
-                try {
-                  fs.unlinkSync(savedDoc.diskPath);
-                } catch {
-                  // ignore cleanup errors
-                }
-                results.push({
-                  id: savedDoc.id,
-                  originalName: origName,
-                  kind: 'pdf',
-                  mimeType: file.mimetype || 'application/pdf',
-                  sizeBytes: file.size,
-                  fileUrl: '',
-                  readable: false,
-                  verificationSummary: check.summary,
-                  error: check.error,
-                });
-                continue;
-              }
-              insertCatalogueDocument({
-                id: savedDoc.id,
-                filename: origName,
-                mimeType: file.mimetype || 'application/pdf',
-                sizeBytes: file.size,
-                fileUrl: savedDoc.fileUrl,
-                extractedCount: 0,
-                flaggedCount: 0,
-                pageCount: check.pageCount,
-                importedCount: 0,
-                duplicateCount: 0,
-                failedCount: 0,
-                verificationSummary: check.summary,
-                status: 'uploaded',
-                uploadedBy: req.adminUser?.email || 'admin',
-                createdAt: now,
-              });
-              recordAuditLog(
-                req,
-                'CATALOGUE_UPLOADED',
-                'catalogue_document',
-                savedDoc.id,
-                `Uploaded & verified ${origName} (${check.summary})`
-              );
+          } else if (isPdf) {
+            const check = await verifyPdfBufferReadable(file.buffer);
+            if (!check.readable) {
               results.push({
-                id: savedDoc.id,
+                id: `err-${crypto.randomUUID().slice(0, 6)}`,
                 originalName: origName,
                 kind: 'pdf',
                 mimeType: file.mimetype || 'application/pdf',
                 sizeBytes: file.size,
-                fileUrl: savedDoc.fileUrl,
-                readable: true,
-                pageCount: check.pageCount,
+                fileUrl: '',
+                readable: false,
                 verificationSummary: check.summary,
+                error: check.error,
               });
-            } else {
-              const check = verifyStoredSpreadsheetReadable(savedDoc.diskPath, origName);
-              if (!check.readable) {
-                try {
-                  fs.unlinkSync(savedDoc.diskPath);
-                } catch {
-                  // ignore cleanup errors
-                }
-                results.push({
-                  id: savedDoc.id,
-                  originalName: origName,
-                  kind: 'spreadsheet',
-                  mimeType: file.mimetype || ext,
-                  sizeBytes: file.size,
-                  fileUrl: '',
-                  readable: false,
-                  verificationSummary: check.summary,
-                  error: check.error,
-                });
-                continue;
-              }
-              insertCatalogueDocument({
-                id: savedDoc.id,
-                filename: origName,
-                mimeType: file.mimetype || ext,
-                sizeBytes: file.size,
-                fileUrl: savedDoc.fileUrl,
-                extractedCount: check.estimatedRows,
-                flaggedCount: 0,
-                pageCount: check.sheetNames.length,
-                importedCount: 0,
-                duplicateCount: 0,
-                failedCount: 0,
-                verificationSummary: check.summary,
-                status: 'uploaded',
-                uploadedBy: req.adminUser?.email || 'admin',
-                createdAt: now,
-              });
-              recordAuditLog(
-                req,
-                'CATALOGUE_UPLOADED',
-                'catalogue_document',
-                savedDoc.id,
-                `Uploaded & verified ${origName} (${check.summary})`
-              );
+              continue;
+            }
+
+            const savedDoc = await storeCatalogueDocumentPersistent(
+              origName,
+              file.buffer,
+              file.mimetype || 'application/pdf'
+            );
+            await store.insertCatalogueDocument({
+              id: savedDoc.id,
+              filename: origName,
+              mimeType: file.mimetype || 'application/pdf',
+              sizeBytes: file.size,
+              fileUrl: savedDoc.fileUrl,
+              storageKey: savedDoc.storageKey,
+              bucketType: savedDoc.bucketType,
+              extractedCount: 0,
+              flaggedCount: 0,
+              pageCount: check.pageCount,
+              importedCount: 0,
+              duplicateCount: 0,
+              failedCount: 0,
+              verificationSummary: check.summary,
+              status: 'uploaded',
+              uploadedBy: req.adminUser?.email || 'admin',
+              createdAt: now,
+            });
+            await recordAuditLog(
+              req,
+              'CATALOGUE_UPLOADED',
+              'catalogue_document',
+              savedDoc.id,
+              `Uploaded & verified ${origName} (${check.summary})`
+            );
+            results.push({
+              id: savedDoc.id,
+              originalName: origName,
+              kind: 'pdf',
+              mimeType: file.mimetype || 'application/pdf',
+              sizeBytes: file.size,
+              fileUrl: savedDoc.fileUrl,
+              readable: true,
+              pageCount: check.pageCount,
+              verificationSummary: check.summary,
+            });
+          } else {
+            const check = verifySpreadsheetBufferReadable(file.buffer, origName);
+            if (!check.readable) {
               results.push({
-                id: savedDoc.id,
+                id: `err-${crypto.randomUUID().slice(0, 6)}`,
                 originalName: origName,
                 kind: 'spreadsheet',
                 mimeType: file.mimetype || ext,
                 sizeBytes: file.size,
-                fileUrl: savedDoc.fileUrl,
-                readable: true,
-                sheetNames: check.sheetNames,
-                estimatedRows: check.estimatedRows,
+                fileUrl: '',
+                readable: false,
                 verificationSummary: check.summary,
+                error: check.error,
               });
+              continue;
             }
+
+            const savedDoc = await storeCatalogueDocumentPersistent(
+              origName,
+              file.buffer,
+              file.mimetype || 'application/octet-stream'
+            );
+            await store.insertCatalogueDocument({
+              id: savedDoc.id,
+              filename: origName,
+              mimeType: file.mimetype || ext,
+              sizeBytes: file.size,
+              fileUrl: savedDoc.fileUrl,
+              storageKey: savedDoc.storageKey,
+              bucketType: savedDoc.bucketType,
+              extractedCount: check.estimatedRows,
+              flaggedCount: 0,
+              pageCount: check.sheetNames.length,
+              importedCount: 0,
+              duplicateCount: 0,
+              failedCount: 0,
+              verificationSummary: check.summary,
+              status: 'uploaded',
+              uploadedBy: req.adminUser?.email || 'admin',
+              createdAt: now,
+            });
+            await recordAuditLog(
+              req,
+              'CATALOGUE_UPLOADED',
+              'catalogue_document',
+              savedDoc.id,
+              `Uploaded & verified ${origName} (${check.summary})`
+            );
+            results.push({
+              id: savedDoc.id,
+              originalName: origName,
+              kind: 'spreadsheet',
+              mimeType: file.mimetype || ext,
+              sizeBytes: file.size,
+              fileUrl: savedDoc.fileUrl,
+              readable: true,
+              sheetNames: check.sheetNames,
+              estimatedRows: check.estimatedRows,
+              verificationSummary: check.summary,
+            });
           }
         } catch (err) {
           results.push({
@@ -1688,70 +2107,130 @@ async function startServer() {
       const verifiedCount = results.filter((r) => r.readable).length;
       const failedCount = results.length - verifiedCount;
       res.json({ ok: verifiedCount > 0, files: results, verifiedCount, failedCount });
-    });
-  });
+    })
+  );
 
-  // Auto-match uploaded product images to existing SQLite products by filename vs SKU/Name
-  app.post('/api/admin/uploads/assets/match', (req: AdminRequest, res) => {
-    const assets = listUploadedAssets('product_image').filter((a) => a.verified);
-    const products = listProducts();
-    let matchedCount = 0;
-    const updatedProducts: Product[] = [];
+  // Auto-match uploaded product images to existing products by filename vs SKU/Name
+  app.post(
+    '/api/admin/uploads/assets/match',
+    asyncHandler(async (req: AdminRequest, res) => {
+      const store = getDataStore();
+      const assets = (await store.listUploadedAssets('product_image')).filter((a) => a.verified);
+      const products = await store.listProducts();
+      let matchedCount = 0;
+      const updatedProducts: Product[] = [];
 
-    for (const prod of products) {
-      const hits = matchAssetUrlsForRow(prod.sku, prod.name, assets);
-      if (hits.length === 0) continue;
-      const currentImgs = Array.isArray(prod.images) ? prod.images : [];
-      const merged = Array.from(new Set([...hits, ...currentImgs])).slice(0, 8);
-      if (merged.length !== currentImgs.length || merged.some((u, i) => u !== currentImgs[i])) {
-        updatedProducts.push({
-          ...prod,
-          images: merged,
-          updatedAt: new Date().toISOString(),
-        });
-        matchedCount++;
-      }
-    }
-
-    if (updatedProducts.length > 0) {
-      batchUpsertProducts(updatedProducts);
-      recordAuditLog(
-        req,
-        'IMAGES_AUTO_MATCHED',
-        'product',
-        'batch',
-        `Matched uploaded images to ${matchedCount} product(s).`
-      );
-    }
-
-    res.json({ ok: true, matchedCount });
-  });
-
-  app.delete('/api/admin/uploads/assets/:id', (req: AdminRequest, res) => {
-    const id = String(req.params.id);
-    const asset = listUploadedAssets().find((a) => a.id === id);
-    if (asset?.fileUrl) {
-      const diskPath = resolveSafeUploadPath(asset.fileUrl);
-      if (diskPath && fs.existsSync(diskPath)) {
-        try {
-          fs.unlinkSync(diskPath);
-        } catch {
-          // ignore unlink errors
+      for (const prod of products) {
+        const hits = matchAssetUrlsForRow(prod.sku, prod.name, assets);
+        if (hits.length === 0) continue;
+        const currentImgs = Array.isArray(prod.images) ? prod.images : [];
+        const merged = Array.from(new Set([...hits, ...currentImgs])).slice(0, 8);
+        if (merged.length !== currentImgs.length || merged.some((u, i) => u !== currentImgs[i])) {
+          updatedProducts.push({
+            ...prod,
+            images: merged,
+            updatedAt: new Date().toISOString(),
+          });
+          matchedCount++;
         }
       }
-    }
-    deleteUploadedAsset(id);
-    recordAuditLog(req, 'MEDIA_ASSET_DELETED', 'media', id, `Deleted uploaded asset ${id}`);
-    res.json({ ok: true });
-  });
 
-  // Dedicated Website Logo multipart upload (PNG/JPEG/WebP/GIF/BMP/ICO/SVG <= 10MB) -> saves to uploads/brand/ and persists to SQLite
-  app.post('/api/admin/upload-logo', (req: AdminRequest, res) => {
-    uploadMemory.fields([
-      { name: 'logo', maxCount: 1 },
-      { name: 'file', maxCount: 1 },
-    ])(req, res, (uploadErr) => {
-      if (uploadErr) {
+      if (updatedProducts.length > 0) {
+        await store.batchUpsertProducts(updatedProducts);
+        await recordAuditLog(
+          req,
+          'IMAGES_AUTO_MATCHED',
+          'product',
+          'batch',
+          `Matched uploaded images to ${matchedCount} product(s).`
+        );
+      }
+
+      res.json({ ok: true, matchedCount });
+    })
+  );
+
+  app.delete(
+    '/api/admin/uploads/assets/:id',
+    asyncHandler(async (req: AdminRequest, res) => {
+      const store = getDataStore();
+      const id = String(req.params.id);
+      const asset = await store.getUploadedAssetById(id);
+      if (asset) {
+        if (asset.storageKey && (asset.bucketType === 'public' || asset.bucketType === 'private')) {
+          await deleteR2Object(asset.bucketType, asset.storageKey).catch(() => {});
+        } else if (asset.fileUrl) {
+          const r2Key = resolvePublicR2UrlToStorageKey(asset.fileUrl);
+          if (r2Key) {
+            await deleteR2Object('public', r2Key).catch(() => {});
+          } else {
+            const diskPath = resolveSafeUploadPath(asset.fileUrl);
+            if (diskPath && fs.existsSync(diskPath)) {
+              try {
+                fs.unlinkSync(diskPath);
+              } catch {
+                // ignore unlink errors
+              }
+            }
+          }
+        }
+      }
+      await store.deleteUploadedAsset(id);
+      await recordAuditLog(req, 'MEDIA_ASSET_DELETED', 'media', id, `Deleted uploaded asset ${id}`);
+      res.json({ ok: true });
+    })
+  );
+
+  // Admin-only retrieval for uploaded supplier catalogue documents (R2 private bucket or local fallback)
+  app.get(
+    '/api/admin/catalogue-documents/:id/file',
+    asyncHandler(async (req: AdminRequest, res) => {
+      const doc = await getDataStore().getCatalogueDocumentById(String(req.params.id));
+      if (!doc) {
+        res.status(404).json({ error: 'Catalogue document not found.' });
+        return;
+      }
+      if (doc.bucketType === 'private' && doc.storageKey) {
+        if (req.query.mode === 'signed_url') {
+          const signedUrl = await getPrivateR2SignedUrl(doc.storageKey);
+          res.json({ ok: true, signedUrl, expiresInSeconds: getR2Config().signedUrlTtlSeconds });
+          return;
+        }
+        const obj = await getR2ObjectBuffer('private', doc.storageKey);
+        const safeName = path.basename(doc.filename || 'catalogue.bin').replace(/["\r\n]/g, '_');
+        res.setHeader('Content-Type', doc.mimeType || obj.contentType || 'application/octet-stream');
+        res.setHeader('Content-Disposition', `inline; filename="${safeName}"`);
+        res.setHeader('X-Content-Type-Options', 'nosniff');
+        res.setHeader('Cache-Control', 'private, no-store');
+        res.send(obj.buffer);
+        return;
+      }
+      const diskPath = resolveSafeUploadPath(doc.fileUrl);
+      if (!diskPath || !fs.existsSync(diskPath)) {
+        res.status(404).json({ error: 'Catalogue file is unavailable in storage.' });
+        return;
+      }
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Cache-Control', 'private, no-store');
+      res.sendFile(diskPath);
+    })
+  );
+
+  // Dedicated Website Logo multipart upload (PNG/JPEG/WebP/GIF/BMP/ICO/SVG <= 10MB) -> Cloudflare R2 / local fallback + Firestore
+  app.post(
+    '/api/admin/upload-logo',
+    asyncHandler(async (req: AdminRequest, res) => {
+      try {
+        await new Promise<void>((resolve, reject) => {
+          uploadMemory.fields([
+            { name: 'logo', maxCount: 1 },
+            { name: 'file', maxCount: 1 },
+          ])(req, res, (uploadErr) => {
+            if (uploadErr) reject(uploadErr);
+            else resolve();
+          });
+        });
+      } catch (uploadErr) {
         const msg =
           uploadErr instanceof multer.MulterError && uploadErr.code === 'LIMIT_FILE_SIZE'
             ? 'Logo image must be 10 MB or smaller.'
@@ -1775,32 +2254,33 @@ async function startServer() {
 
       try {
         const origName = path.basename(file.originalname || 'official-logo.png').slice(0, 120);
-        const saved = saveUploadedImageFile(origName, file.buffer, 'brand', { allowSvg: true });
-        const check = verifyStoredImageReadable(saved.diskPath);
+        const check = verifyImageBufferReadable(file.buffer, origName);
         if (!check.readable) {
-          try {
-            fs.unlinkSync(saved.diskPath);
-          } catch {
-            // ignore
-          }
-          res.status(400).json({ error: check.error || 'Logo file could not be verified on disk.' });
+          res.status(400).json({ error: check.error || 'Logo file could not be verified.' });
           return;
         }
 
+        const saved = await storePublicImageAssetPersistent(origName, file.buffer, 'brand', {
+          allowSvg: true,
+        });
+
+        const store = getDataStore();
         const now = new Date().toISOString();
-        const currentContent = getWebsiteContentRow();
-        saveWebsiteContentRow({
+        const currentContent = await store.getWebsiteContentRow();
+        await store.saveWebsiteContentRow({
           ...currentContent,
           logoUrl: saved.fileUrl,
           updatedAt: now,
         });
 
-        insertUploadedAsset({
+        await store.insertUploadedAsset({
           id: saved.id,
           filename: origName,
-          mimeType: file.mimetype || (saved.format === 'svg' ? 'image/svg+xml' : `image/${saved.format}`),
-          sizeBytes: check.sizeBytes,
+          mimeType: saved.contentType || file.mimetype || `image/${saved.format}`,
+          sizeBytes: saved.sizeBytes,
           fileUrl: saved.fileUrl,
+          storageKey: saved.storageKey,
+          bucketType: saved.bucketType,
           kind: 'brand_logo',
           verified: true,
           verificationNote: check.summary,
@@ -1808,7 +2288,7 @@ async function startServer() {
           createdAt: now,
         });
 
-        recordAuditLog(
+        await recordAuditLog(
           req,
           'WEBSITE_LOGO_UPDATED',
           'website_content',
@@ -1820,7 +2300,7 @@ async function startServer() {
           ok: true,
           logoUrl: saved.fileUrl,
           filename: origName,
-          sizeBytes: check.sizeBytes,
+          sizeBytes: saved.sizeBytes,
           verificationSummary: check.summary,
         });
       } catch (err) {
@@ -1828,867 +2308,1387 @@ async function startServer() {
           error: err instanceof Error ? err.message : 'Invalid logo image.',
         });
       }
-    });
-  });
+    })
+  );
 
-  app.delete('/api/admin/upload-logo', (req: AdminRequest, res) => {
-    const current = getWebsiteContentRow();
-    saveWebsiteContentRow({
-      ...current,
-      logoUrl: '',
-      updatedAt: new Date().toISOString(),
-    });
-    recordAuditLog(req, 'WEBSITE_LOGO_REMOVED', 'website_content', 'main', 'Cleared website logo.');
-    res.json({ ok: true });
-  });
+  app.delete(
+    '/api/admin/upload-logo',
+    asyncHandler(async (req: AdminRequest, res) => {
+      const store = getDataStore();
+      const current = await store.getWebsiteContentRow();
+      await store.saveWebsiteContentRow({
+        ...current,
+        logoUrl: '',
+        updatedAt: new Date().toISOString(),
+      });
+      await recordAuditLog(req, 'WEBSITE_LOGO_REMOVED', 'website_content', 'main', 'Cleared website logo.');
+      res.json({ ok: true });
+    })
+  );
 
-  // Upload product image or logo via base64 JSON (PNG/JPEG/WebP <= 5MB)
-  app.post('/api/admin/upload-image', (req: AdminRequest, res) => {
-    const { dataUrl, filename } = req.body as { dataUrl?: string; filename?: string };
-    if (typeof dataUrl !== 'string' || !dataUrl.startsWith('data:image/')) {
-      res.status(400).json({ error: 'Invalid image data payload.' });
-      return;
-    }
-    const match = dataUrl.match(/^data:image\/(png|jpeg|jpg|webp|svg\+xml);base64,([A-Za-z0-9+/=]+)$/);
-    if (!match) {
-      res.status(400).json({ error: 'Only PNG, JPEG, or WebP images are permitted.' });
-      return;
-    }
-    const ext = match[1] === 'jpeg' ? 'jpg' : match[1] === 'svg+xml' ? 'svg' : match[1];
-    if (ext === 'svg') {
-      res.status(400).json({ error: 'SVG uploads are disallowed; please upload PNG, JPEG, or WebP.' });
-      return;
-    }
-    const buffer = Buffer.from(match[2], 'base64');
-    if (buffer.byteLength > MAX_IMAGE_BYTES) {
-      res.status(400).json({ error: 'Image size must be 10 MB or smaller.' });
-      return;
-    }
-    try {
-      const saved = saveUploadedImageFile(filename || `asset.${ext}`, buffer, 'products');
-      const check = verifyStoredImageReadable(saved.diskPath);
-      if (!check.readable) {
-        res.status(400).json({ error: check.error || 'Image verification failed.' });
+  // Upload product image or logo via base64 JSON (PNG/JPEG/WebP <= 10MB)
+  app.post(
+    '/api/admin/upload-image',
+    asyncHandler(async (req: AdminRequest, res) => {
+      const { dataUrl, filename } = req.body as { dataUrl?: string; filename?: string };
+      if (typeof dataUrl !== 'string' || !dataUrl.startsWith('data:image/')) {
+        res.status(400).json({ error: 'Invalid image data payload.' });
         return;
       }
-      insertUploadedAsset({
-        id: saved.id,
-        filename: (filename || saved.safeFilename).slice(0, 120),
-        mimeType: `image/${saved.format}`,
-        sizeBytes: check.sizeBytes,
-        fileUrl: saved.fileUrl,
-        kind: 'product_image',
-        verified: true,
-        verificationNote: check.summary,
-        uploadedBy: req.adminUser?.email || 'admin',
-        createdAt: new Date().toISOString(),
-      });
-      recordAuditLog(req, 'IMAGE_UPLOADED', 'media', saved.safeFilename, `Uploaded ${saved.safeFilename}`);
-      res.json({ url: saved.fileUrl });
-    } catch (err) {
-      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to save image.' });
-    }
-  });
+      const match = dataUrl.match(/^data:image\/(png|jpeg|jpg|webp|svg\+xml);base64,([A-Za-z0-9+/=]+)$/);
+      if (!match) {
+        res.status(400).json({ error: 'Only PNG, JPEG, or WebP images are permitted.' });
+        return;
+      }
+      const ext = match[1] === 'jpeg' ? 'jpg' : match[1] === 'svg+xml' ? 'svg' : match[1];
+      if (ext === 'svg') {
+        res.status(400).json({ error: 'SVG uploads are disallowed; please upload PNG, JPEG, or WebP.' });
+        return;
+      }
+      const buffer = Buffer.from(match[2], 'base64');
+      if (buffer.byteLength > MAX_IMAGE_BYTES) {
+        res.status(400).json({ error: 'Image size must be 10 MB or smaller.' });
+        return;
+      }
+      try {
+        const cleanFilename = filename || `asset.${ext}`;
+        const check = verifyImageBufferReadable(buffer, cleanFilename);
+        if (!check.readable) {
+          res.status(400).json({ error: check.error || 'Image verification failed.' });
+          return;
+        }
+        const saved = await storePublicImageAssetPersistent(cleanFilename, buffer, 'products');
+        await getDataStore().insertUploadedAsset({
+          id: saved.id,
+          filename: (filename || saved.safeFilename).slice(0, 120),
+          mimeType: saved.contentType || `image/${saved.format}`,
+          sizeBytes: saved.sizeBytes,
+          fileUrl: saved.fileUrl,
+          storageKey: saved.storageKey,
+          bucketType: saved.bucketType,
+          kind: 'product_image',
+          verified: true,
+          verificationNote: check.summary,
+          uploadedBy: req.adminUser?.email || 'admin',
+          createdAt: new Date().toISOString(),
+        });
+        await recordAuditLog(req, 'IMAGE_UPLOADED', 'media', saved.safeFilename, `Uploaded ${saved.safeFilename}`);
+        res.json({ url: saved.fileUrl });
+      } catch (err) {
+        res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to save image.' });
+      }
+    })
+  );
 
   // Products CRUD
-  app.post('/api/admin/products', (req: AdminRequest, res) => {
-    const p = req.body as Product;
-    if (
-      !p?.name?.trim() ||
-      typeof p.priceInr !== 'number' ||
-      !Number.isFinite(p.priceInr) ||
-      p.priceInr < 0 ||
-      p.priceInr > 100000000
-    ) {
-      res.status(400).json({ error: 'Valid product name and finite non-negative price are required.' });
-      return;
-    }
-    const now = new Date().toISOString();
-    const id = (p.id || `ts-${Date.now()}`).replace(/[^a-zA-Z0-9_-]/g, '-');
-    const existing = getProductById(id);
+  app.post(
+    '/api/admin/products',
+    asyncHandler(async (req: AdminRequest, res) => {
+      const p = req.body as Product;
+      if (
+        !p?.name?.trim() ||
+        typeof p.priceInr !== 'number' ||
+        !Number.isFinite(p.priceInr) ||
+        p.priceInr < 0 ||
+        p.priceInr > 100000000
+      ) {
+        res.status(400).json({ error: 'Valid product name and finite non-negative price are required.' });
+        return;
+      }
+      const store = getDataStore();
+      const now = new Date().toISOString();
+      const id = (p.id || `ts-${Date.now()}`).replace(/[^a-zA-Z0-9_-]/g, '-');
+      const existing = await store.getProductById(id);
 
-    const requestedSku = (p.sku || '').trim().slice(0, 64);
-    const finalSku = requestedSku || existing?.sku || generateUniqueSku(p.categoryId);
-    if (isSkuTaken(finalSku, existing ? id : undefined)) {
-      res.status(409).json({
-        error: `Duplicate SKU "${finalSku}" is already assigned to another product.`,
-      });
-      return;
-    }
-
-    const requestedBarcode = normalizeBarcodeString(p.barcode || '');
-    // Preserve existing barcode when stock/price/details change unless admin explicitly entered a new one
-    const finalBarcode =
-      requestedBarcode ||
-      (existing?.barcode ? normalizeBarcodeString(existing.barcode) : '') ||
-      generateUniqueCode128Barcode();
-
-    if (!encodeCode128B(finalBarcode).valid) {
-      res.status(400).json({
-        error: 'Barcode contains unsupported characters. Use standard Code 128 ASCII letters, digits, or symbols.',
-      });
-      return;
-    }
-    if (isBarcodeTaken(finalBarcode, existing ? id : undefined)) {
-      res.status(409).json({
-        error: `Duplicate barcode "${finalBarcode}" is already assigned to another product.`,
-      });
-      return;
-    }
-
-    const rawStock = Number(p.stockQuantity);
-    const stock = Number.isFinite(rawStock) ? Math.max(0, Math.min(1000000, Math.floor(rawStock))) : 0;
-    const rawMrp = p.mrpInr !== undefined && p.mrpInr !== null ? Number(p.mrpInr) : undefined;
-    const boundedMrp =
-      rawMrp !== undefined && Number.isFinite(rawMrp) && rawMrp >= 0 && rawMrp <= 100000000
-        ? Math.round(rawMrp * 100) / 100
-        : undefined;
-    const availability: AvailabilityStatus =
-      p.availability === 'unconfirmed'
-        ? 'unconfirmed'
-        : stock <= 0
-        ? 'out_of_stock'
-        : stock <= 5
-        ? 'low_stock'
-        : p.availability || 'in_stock';
-    const safetyClass: SafetyClassification = ['standard', 'hazardous', 'restricted'].includes(
-      p.safetyClass
-    )
-      ? p.safetyClass
-      : 'standard';
-
-    const cleanProduct: Product = {
-      ...p,
-      id,
-      name: p.name.trim().slice(0, 180),
-      sku: finalSku,
-      barcode: finalBarcode,
-      slug: (p.slug || p.name).toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 200),
-      brand: (p.brand || 'Tharun Scientifics').trim().slice(0, 100),
-      priceInr: Math.round(p.priceInr * 100) / 100,
-      mrpInr: boundedMrp,
-      stockQuantity: stock,
-      availability,
-      safetyClass,
-      requiresDocumentation: safetyClass === 'restricted' || Boolean(p.requiresDocumentation),
-      isSampleData: Boolean(p.isSampleData),
-      images: Array.isArray(p.images) ? p.images.slice(0, 8) : [],
-      keywords: Array.isArray(p.keywords) ? p.keywords.slice(0, 30) : [],
-      createdAt: existing?.createdAt || p.createdAt || now,
-      updatedAt: now,
-    };
-
-    upsertProductRow(cleanProduct);
-    syncProductInventoryOnSave(cleanProduct, req.adminUser?.email || 'admin', 'manual');
-    recordAuditLog(
-      req,
-      'PRODUCT_SAVED',
-      'product',
-      cleanProduct.id,
-      `${cleanProduct.name} (${cleanProduct.sku} | ${cleanProduct.barcode}) ₹${cleanProduct.priceInr} Stock:${cleanProduct.stockQuantity}`
-    );
-    res.json({ ok: true, product: cleanProduct });
-  });
-
-  app.delete('/api/admin/products/:id', (req: AdminRequest, res) => {
-    const id = String(req.params.id);
-    deleteProductRow(id);
-    db.prepare('DELETE FROM inventory WHERE productId = ?').run(id);
-    recordAuditLog(req, 'PRODUCT_DELETED', 'product', id, `Deleted product ${id}`);
-    res.json({ ok: true });
-  });
-
-  // Extract & validate products from an already-uploaded & verified catalogue document on disk
-  app.post('/api/admin/import/extract', async (req: AdminRequest, res) => {
-    const { documentId, pageStart, pageEnd } = req.body as {
-      documentId?: string;
-      pageStart?: number;
-      pageEnd?: number;
-    };
-    if (!documentId) {
-      res.status(400).json({ error: 'documentId is required.' });
-      return;
-    }
-
-    const doc = getCatalogueDocumentById(documentId);
-    if (!doc) {
-      res.status(404).json({ error: 'Uploaded catalogue document not found.' });
-      return;
-    }
-
-    const diskPath = resolveSafeUploadPath(doc.fileUrl);
-    if (!diskPath || !fs.existsSync(diskPath)) {
-      res.status(404).json({ error: 'Stored catalogue file is missing on server disk.' });
-      return;
-    }
-
-    try {
-      const buffer = fs.readFileSync(diskPath);
-      const ext = path.extname(doc.filename).toLowerCase();
-      let rawRows = [];
-      let totalPages = doc.pageCount || 0;
-      let batchesProcessed = 1;
-
-      if (ext === '.pdf' || doc.mimeType === 'application/pdf') {
-        const pdfCheck = await verifyStoredPdfReadable(diskPath);
-        if (!pdfCheck.readable) {
-          res.status(400).json({ error: pdfCheck.error || 'Stored PDF could not be read.' });
-          return;
-        }
-        const pdfOut = await extractRowsFromPdfWithGemini(buffer, {
-          sourceFilename: doc.filename,
-          pagesPerBatch: 8,
-          pageStart,
-          pageEnd,
+      const requestedSku = (p.sku || '').trim().slice(0, 64);
+      const finalSku = requestedSku || existing?.sku || (await store.generateUniqueSku(p.categoryId));
+      if (await store.isSkuTaken(finalSku, existing ? id : undefined)) {
+        res.status(409).json({
+          error: `Duplicate SKU "${finalSku}" is already assigned to another product.`,
         });
-        rawRows = pdfOut.rows;
-        totalPages = pdfOut.totalPages;
-        batchesProcessed = pdfOut.batchesProcessed;
-      } else if (['.xlsx', '.xls', '.csv'].includes(ext)) {
-        const sheetCheck = verifyStoredSpreadsheetReadable(diskPath, doc.filename);
-        if (!sheetCheck.readable) {
-          res.status(400).json({ error: sheetCheck.error || 'Stored spreadsheet could not be read.' });
-          return;
-        }
-        rawRows = extractRowsFromSpreadsheet(buffer, doc.filename);
-      } else {
-        res.status(400).json({ error: 'Unsupported catalogue format.' });
         return;
       }
 
-      const previewRows = buildValidatedImportPreview(
-        rawRows,
-        listProducts(),
-        listCategories(),
-        listUploadedAssets('product_image')
-      );
-      const flaggedCount = previewRows.filter((r) => r.status === 'flagged').length;
+      const requestedBarcode = normalizeBarcodeString(p.barcode || '');
+      // Preserve existing barcode when stock/price/details change unless admin explicitly entered a new one
+      const finalBarcode =
+        requestedBarcode ||
+        (existing?.barcode ? normalizeBarcodeString(existing.barcode) : '') ||
+        (await store.generateUniqueCode128Barcode());
 
-      updateCatalogueDocumentMeta(doc.id, {
-        extractedCount: previewRows.length,
-        flaggedCount,
-        status: 'previewed',
-      });
-
-      recordAuditLog(
-        req,
-        'CATALOGUE_EXTRACTED',
-        'catalogue_document',
-        doc.id,
-        `Extracted ${previewRows.length} rows from ${doc.filename} (${flaggedCount} flagged, ${batchesProcessed} batch(es))`
-      );
-
-      const duplicateCount = previewRows.filter((r) =>
-        r.flags.some((f) => f.toLowerCase().includes('duplicate'))
-      ).length;
-      const errorCount = previewRows.filter((r) =>
-        r.flags.some(
-          (f) =>
-            f.toLowerCase().includes('missing') ||
-            f.toLowerCase().includes('unclear') ||
-            f.toLowerCase().includes('conflicting')
-        )
-      ).length;
-      const unconfirmedStockCount = previewRows.filter((r) => r.stockUnconfirmed).length;
-
-      res.json({
-        documentId: doc.id,
-        filename: doc.filename,
-        fileUrl: doc.fileUrl,
-        totalPages,
-        batchesProcessed,
-        rows: previewRows,
-        summary: {
-          totalExtracted: previewRows.length,
-          verifiedReady: previewRows.filter((r) => r.status === 'verified').length,
-          flaggedNeedsReview: flaggedCount,
-          duplicateCount,
-          errorCount,
-          unconfirmedStockCount,
-        },
-      });
-    } catch (err) {
-      const mapped = formatGeminiHttpError(err);
-      res.status(mapped.status).json({ error: mapped.message });
-    }
-  });
-
-  // Catalogue Import (PDF / Excel / CSV) -> Parse + Flag + Preview (Legacy base64 JSON fallback)
-  app.post('/api/admin/import/parse', async (req: AdminRequest, res) => {
-    const { filename, mimeType, base64Data } = req.body as {
-      filename?: string;
-      mimeType?: string;
-      base64Data?: string;
-    };
-    if (!filename || !base64Data) {
-      res.status(400).json({ error: 'Catalogue file is required.' });
-      return;
-    }
-
-    const cleanBase64 = base64Data.includes(',') ? base64Data.split(',')[1] : base64Data;
-    const buffer = Buffer.from(cleanBase64, 'base64');
-    if (buffer.byteLength === 0 || buffer.byteLength > MAX_CATALOGUE_BYTES) {
-      res.status(400).json({ error: 'File must be between 1 byte and 25 MB.' });
-      return;
-    }
-
-    try {
-      const savedDoc = saveOriginalCatalogueDocument(filename, buffer);
-      const ext = path.extname(filename).toLowerCase();
-
-      let rawRows = [];
-      let pageCount = 0;
-      let verificationSummary = '';
-      if (ext === '.pdf' || mimeType === 'application/pdf') {
-        const pdfCheck = await verifyStoredPdfReadable(savedDoc.diskPath);
-        if (!pdfCheck.readable) {
-          res.status(400).json({ error: pdfCheck.error || 'PDF could not be read.' });
-          return;
-        }
-        pageCount = pdfCheck.pageCount;
-        verificationSummary = pdfCheck.summary;
-        const pdfOut = await extractRowsFromPdfWithGemini(buffer, {
-          sourceFilename: filename,
-          pagesPerBatch: 8,
+      if (!encodeCode128B(finalBarcode).valid) {
+        res.status(400).json({
+          error: 'Barcode contains unsupported characters. Use standard Code 128 ASCII letters, digits, or symbols.',
         });
-        rawRows = pdfOut.rows;
-      } else if (['.xlsx', '.xls', '.csv'].includes(ext)) {
-        const sheetCheck = verifyStoredSpreadsheetReadable(savedDoc.diskPath, filename);
-        if (!sheetCheck.readable) {
-          res.status(400).json({ error: sheetCheck.error || 'Spreadsheet could not be read.' });
-          return;
-        }
-        pageCount = sheetCheck.sheetNames.length;
-        verificationSummary = sheetCheck.summary;
-        rawRows = extractRowsFromSpreadsheet(buffer, filename);
-      } else {
-        res.status(400).json({ error: 'Unsupported format. Please upload PDF, XLSX, XLS, or CSV.' });
+        return;
+      }
+      if (await store.isBarcodeTaken(finalBarcode, existing ? id : undefined)) {
+        res.status(409).json({
+          error: `Duplicate barcode "${finalBarcode}" is already assigned to another product.`,
+        });
         return;
       }
 
-      const previewRows = buildValidatedImportPreview(
-        rawRows,
-        listProducts(),
-        listCategories(),
-        listUploadedAssets('product_image')
-      );
-      const flaggedCount = previewRows.filter((r) => r.status === 'flagged').length;
+      const rawStock = Number(p.stockQuantity);
+      const stock = Number.isFinite(rawStock) ? Math.max(0, Math.min(1000000, Math.floor(rawStock))) : 0;
+      const rawMrp = p.mrpInr !== undefined && p.mrpInr !== null ? Number(p.mrpInr) : undefined;
+      const boundedMrp =
+        rawMrp !== undefined && Number.isFinite(rawMrp) && rawMrp >= 0 && rawMrp <= 100000000
+          ? Math.round(rawMrp * 100) / 100
+          : undefined;
+      const availability: AvailabilityStatus =
+        p.availability === 'unconfirmed'
+          ? 'unconfirmed'
+          : stock <= 0
+          ? 'out_of_stock'
+          : stock <= 5
+          ? 'low_stock'
+          : p.availability || 'in_stock';
+      const safetyClass: SafetyClassification = ['standard', 'hazardous', 'restricted'].includes(
+        p.safetyClass
+      )
+        ? p.safetyClass
+        : 'standard';
 
-      insertCatalogueDocument({
-        id: savedDoc.id,
-        filename: filename.slice(0, 160),
-        mimeType: (mimeType || ext).slice(0, 80),
-        sizeBytes: buffer.byteLength,
-        fileUrl: savedDoc.fileUrl,
-        extractedCount: previewRows.length,
-        flaggedCount,
-        pageCount,
-        importedCount: 0,
-        duplicateCount: 0,
-        failedCount: 0,
-        verificationSummary,
-        status: 'previewed',
-        uploadedBy: req.adminUser?.email || 'admin',
-        createdAt: new Date().toISOString(),
-      });
-
-      recordAuditLog(
-        req,
-        'CATALOGUE_PARSED',
-        'catalogue_document',
-        savedDoc.id,
-        `Parsed ${filename}: ${previewRows.length} rows (${flaggedCount} flagged)`
-      );
-
-      const duplicateCount = previewRows.filter((r) =>
-        r.flags.some((f) => f.toLowerCase().includes('duplicate'))
-      ).length;
-      const errorCount = previewRows.filter((r) =>
-        r.flags.some((f) => f.toLowerCase().includes('missing') || f.toLowerCase().includes('unclear') || f.toLowerCase().includes('conflicting'))
-      ).length;
-      const unconfirmedStockCount = previewRows.filter((r) => r.stockUnconfirmed).length;
-
-      res.json({
-        documentId: savedDoc.id,
-        fileUrl: savedDoc.fileUrl,
-        rows: previewRows,
-        summary: {
-          totalExtracted: previewRows.length,
-          verifiedReady: previewRows.filter((r) => r.status === 'verified').length,
-          flaggedNeedsReview: flaggedCount,
-          duplicateCount,
-          errorCount,
-          unconfirmedStockCount,
-        },
-      });
-    } catch (err) {
-      res.status(500).json({
-        error: err instanceof Error ? err.message : 'Failed to parse catalogue document.',
-      });
-    }
-  });
-
-  app.post('/api/admin/import/commit', (req: AdminRequest, res) => {
-    const {
-      documentId,
-      rows,
-      finalize = true,
-      batchIndex = 0,
-      cumulativeTotals,
-    } = req.body as {
-      documentId?: string;
-      rows?: ImportPreviewRow[];
-      finalize?: boolean;
-      batchIndex?: number;
-      cumulativeTotals?: {
-        importedCount: number;
-        duplicateCount: number;
-        failedCount: number;
-        pendingReviewCount: number;
-      };
-    };
-    if (!Array.isArray(rows) || rows.length === 0) {
-      res.status(400).json({ error: 'No rows provided for batch import.' });
-      return;
-    }
-
-    const existing = listProducts();
-    const categories = listCategories();
-    const assets = listUploadedAssets('product_image');
-    const now = new Date().toISOString();
-    const productsToUpsert: Product[] = [];
-    let importedCount = 0;
-    let unconfirmedStockPublished = 0;
-    let duplicateSkipped = 0;
-    let failedCount = 0;
-    let pendingReviewCount = 0;
-
-    for (const r of rows) {
-      const hasReviewConflictFlag = Boolean(
-        r.flags?.some(
-          (f) =>
-            f.toLowerCase().includes('across manufacturers') ||
-            f.toLowerCase().includes('conflicting')
-        )
-      );
-      const hasDuplicateFlag =
-        !hasReviewConflictFlag &&
-        Boolean(r.flags?.some((f) => f.toLowerCase().includes('duplicate')));
-      const hasMissingError =
-        !r.name?.trim() || r.name.trim().length < 3 || !r.sku?.trim() || !r.priceInr || r.priceInr <= 0;
-
-      if (!r.selected) {
-        if (hasDuplicateFlag) duplicateSkipped++;
-        else if (hasMissingError) failedCount++;
-        else pendingReviewCount++;
-        continue;
+      if (
+        p.gstRate !== undefined &&
+        p.gstRate !== null &&
+        (typeof p.gstRate !== 'number' || !Number.isFinite(p.gstRate) || p.gstRate < 0 || p.gstRate > 100)
+      ) {
+        res.status(400).json({ error: 'GST rate must be a finite percentage between 0% and 100%.' });
+        return;
+      }
+      if (
+        p.deliveryChargeInr !== undefined &&
+        p.deliveryChargeInr !== null &&
+        (typeof p.deliveryChargeInr !== 'number' ||
+          !Number.isFinite(p.deliveryChargeInr) ||
+          p.deliveryChargeInr < 0 ||
+          p.deliveryChargeInr > 1000000)
+      ) {
+        res.status(400).json({ error: 'Delivery charge must be a valid non-negative amount.' });
+        return;
       }
 
-      if (hasMissingError) {
-        failedCount++;
-        continue;
-      }
+      const cleanGstRate = normalizeGstRate(p.gstRate, existing?.gstRate ?? 18);
+      const cleanDeliveryCharge = normalizeDeliveryCharge(
+        p.deliveryChargeInr,
+        existing?.deliveryChargeInr ?? 0
+      );
+      const cleanFreeDelivery =
+        p.freeDelivery !== undefined ? Boolean(p.freeDelivery) : Boolean(existing?.freeDelivery);
 
-      const matched = existing.find((p) => p.sku.toLowerCase() === r.sku.trim().toLowerCase());
-      const cat = categories.find((c) => c.id === r.categoryId) || categories[0];
-      const isUnconfirmed = r.stockUnconfirmed || r.stockQuantity === null || r.stockQuantity === undefined;
-      const stock = isUnconfirmed ? 0 : Math.max(0, Math.floor(Number(r.stockQuantity) || 0));
-      const availability: AvailabilityStatus = isUnconfirmed
-        ? 'unconfirmed'
-        : stock <= 0
-        ? 'out_of_stock'
-        : stock <= 5
-        ? 'low_stock'
-        : 'in_stock';
-      if (isUnconfirmed) unconfirmedStockPublished++;
-
-      const rowImages = Array.isArray(r.images) && r.images.length > 0
-        ? r.images
-        : matchAssetUrlsForRow(r.sku, r.name, assets);
-      const mergedImages = Array.from(
-        new Set([...(matched?.images || []), ...rowImages])
-      ).slice(0, 8);
-
-      const specs: Record<string, string> = { ...(r.specifications || {}) };
-      if (r.sourceFile && !specs['Source File']) specs['Source File'] = r.sourceFile;
-      if (r.sourcePage && !specs['Source Reference']) specs['Source Reference'] = r.sourcePage;
-
-      const product: Product = {
-        id: matched?.id || `ts-${r.sku.replace(/[^a-zA-Z0-9_-]/g, '-')}-${crypto.randomUUID().slice(0, 4)}`,
-        name: r.name.trim().slice(0, 180),
-        slug: r.name.trim().toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 200),
-        sku: r.sku.trim().slice(0, 64),
-        barcode: matched?.barcode || undefined,
-        brand: (r.brand || 'Tharun Scientific').trim().slice(0, 100),
-        manufacturer: (r.manufacturer || r.brand || '').trim().slice(0, 100),
-        categoryId: cat?.id || r.categoryId,
-        categoryName: cat?.name || r.categoryName,
-        description: (r.description || r.name).trim().slice(0, 4000),
-        priceInr: Number(r.priceInr),
-        mrpInr: Number(r.priceInr),
-        packagingSize: (r.packagingSize || 'Standard').trim().slice(0, 80),
-        specifications: specs,
+      const cleanProduct: Product = {
+        ...p,
+        id,
+        name: p.name.trim().slice(0, 180),
+        sku: finalSku,
+        barcode: finalBarcode,
+        hsnCode: (p.hsnCode || '').trim().slice(0, 32),
+        slug: (p.slug || p.name).toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 200),
+        brand: (p.brand || 'Tharun Scientifics').trim().slice(0, 100),
+        priceInr: Math.round(p.priceInr * 100) / 100,
+        mrpInr: boundedMrp,
+        gstRate: cleanGstRate,
+        deliveryChargeInr: cleanDeliveryCharge,
+        freeDelivery: cleanFreeDelivery,
         stockQuantity: stock,
         availability,
-        safetyClass: r.safetyClass || 'standard',
-        requiresDocumentation: r.safetyClass === 'restricted',
-        isSampleData: false,
-        images: mergedImages,
-        keywords: matched?.keywords || [],
-        createdAt: matched?.createdAt || now,
+        safetyClass,
+        requiresDocumentation: safetyClass === 'restricted' || Boolean(p.requiresDocumentation),
+        isSampleData: Boolean(p.isSampleData),
+        images: Array.isArray(p.images) ? p.images.slice(0, 8) : [],
+        keywords: Array.isArray(p.keywords) ? p.keywords.slice(0, 30) : [],
+        createdAt: existing?.createdAt || p.createdAt || now,
         updatedAt: now,
       };
-      productsToUpsert.push(product);
-      importedCount++;
-    }
 
-    batchUpsertProducts(productsToUpsert);
-    ensureAllProductsHaveSkusAndBarcodes();
-    for (const prod of productsToUpsert) {
-      syncProductInventoryOnSave(prod, req.adminUser?.email || 'admin', 'catalogue_import');
-    }
+      await store.upsertProductRow(cleanProduct);
+      await syncProductInventoryOnSave(cleanProduct, req.adminUser?.email || 'admin', 'manual');
+      await recordAuditLog(
+        req,
+        'PRODUCT_SAVED',
+        'product',
+        cleanProduct.id,
+        `${cleanProduct.name} (${cleanProduct.sku} | ${cleanProduct.barcode}) ₹${cleanProduct.priceInr} GST:${cleanProduct.gstRate}% Delivery:${cleanProduct.freeDelivery ? 'Free' : `₹${cleanProduct.deliveryChargeInr}`} Stock:${cleanProduct.stockQuantity}`
+      );
+      res.json({ ok: true, product: cleanProduct });
+    })
+  );
 
-    if (documentId) {
-      const existingDoc = getCatalogueDocumentById(documentId);
-      const docTotals = cumulativeTotals
-        ? cumulativeTotals
-        : batchIndex === 0 || !existingDoc
-        ? {
-            importedCount,
-            duplicateCount: duplicateSkipped,
-            failedCount,
-            pendingReviewCount,
-          }
-        : {
-            importedCount: (existingDoc.importedCount || 0) + importedCount,
-            duplicateCount: (existingDoc.duplicateCount || 0) + duplicateSkipped,
-            failedCount: (existingDoc.failedCount || 0) + failedCount,
-            pendingReviewCount: (existingDoc.flaggedCount || 0) + pendingReviewCount,
-          };
+  app.delete(
+    '/api/admin/products/:id',
+    asyncHandler(async (req: AdminRequest, res) => {
+      const id = String(req.params.id);
+      await getDataStore().deleteProductRow(id);
+      await recordAuditLog(req, 'PRODUCT_DELETED', 'product', id, `Deleted product ${id}`);
+      res.json({ ok: true });
+    })
+  );
 
-      updateCatalogueDocumentMeta(documentId, {
-        importedCount: docTotals.importedCount,
-        duplicateCount: docTotals.duplicateCount,
-        failedCount: docTotals.failedCount,
-        flaggedCount: docTotals.pendingReviewCount,
-        status: finalize
-          ? docTotals.pendingReviewCount > 0
-            ? 'partial'
-            : 'published'
-          : 'previewed',
-      });
-    }
-
-    recordAuditLog(
-      req,
-      'CATALOGUE_BATCH_IMPORTED',
-      'catalogue_document',
-      documentId || 'manual-batch',
-      `Batch committed ${importedCount} products (${unconfirmedStockPublished} unconfirmed stock, ${duplicateSkipped} duplicates, ${failedCount} failed, ${pendingReviewCount} pending review).`
-    );
-
-    res.json({
-      ok: true,
-      publishedCount: importedCount,
-      importSummary: {
-        publishedCount: importedCount,
-        importedCount,
-        unconfirmedStockPublished,
-        duplicateSkipped,
-        duplicateCount: duplicateSkipped,
-        errorSkipped: failedCount,
-        failedCount,
-        pendingReviewCount,
-      },
-    });
-  });
-
-  // Categories CRUD
-  app.post('/api/admin/categories', (req: AdminRequest, res) => {
-    const c = req.body as Category;
-    if (!c?.name?.trim()) {
-      res.status(400).json({ error: 'Category name is required.' });
-      return;
-    }
-    const slug = (c.slug || c.name).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/(^-|-$)/g, '');
-    const rawOrder = Number(c.displayOrder);
-    const clean: Category = {
-      id: (c.id || slug || `cat-${Date.now()}`).replace(/[^a-zA-Z0-9_-]/g, '-'),
-      name: c.name.trim().slice(0, 80),
-      slug: slug.slice(0, 80),
-      description: (c.description || '').trim().slice(0, 400),
-      displayOrder: Number.isFinite(rawOrder) ? Math.max(0, Math.min(10000, Math.floor(rawOrder))) : 0,
-      isActive: c.isActive !== false,
-    };
-    upsertCategoryRow(clean);
-    recordAuditLog(req, 'CATEGORY_SAVED', 'category', clean.id, `Saved category ${clean.name}`);
-    res.json({ ok: true, category: clean });
-  });
-
-  app.delete('/api/admin/categories/:id', (req: AdminRequest, res) => {
-    const id = String(req.params.id);
-    deleteCategoryRow(id);
-    recordAuditLog(req, 'CATEGORY_DELETED', 'category', id, `Deleted category ${id}`);
-    res.json({ ok: true });
-  });
-
-  // Orders Management
-  app.post('/api/admin/orders/:id', (req: AdminRequest, res) => {
-    const id = String(req.params.id);
-    const existing = getOrderById(id);
-    if (!existing) {
-      res.status(404).json({ error: 'Order not found.' });
-      return;
-    }
-    const { status, paymentStatus, trackingNumber, carrierName, trackingUrl } = req.body as {
-      status?: OrderStatus;
-      paymentStatus?: Order['paymentStatus'];
-      trackingNumber?: string;
-      carrierName?: string;
-      trackingUrl?: string;
-    };
-    const nextStatus: OrderStatus =
-      status && ['Pending', 'Confirmed', 'Processing', 'Shipped', 'Delivered', 'Cancelled'].includes(status)
-        ? status
-        : existing.status;
-
-    db.exec('BEGIN IMMEDIATE');
-    try {
-      updateOrderAdminRow(id, {
-        status: nextStatus,
-        paymentStatus,
-        trackingNumber: trackingNumber?.trim().slice(0, 120),
-        carrierName: carrierName?.trim().slice(0, 80),
-        trackingUrl: trackingUrl?.trim().slice(0, 300),
-      });
-
-      if (existing.status !== 'Cancelled' && nextStatus === 'Cancelled') {
-        restoreInventoryForOrderInTx(
-          existing.items,
-          existing.orderNumber,
-          req.adminUser?.email || 'admin'
-        );
-      } else if (existing.status === 'Cancelled' && nextStatus !== 'Cancelled') {
-        deductInventoryForOrderInTx(
-          existing.items,
-          existing.orderNumber,
-          req.adminUser?.email || 'admin'
-        );
-      }
-
-      db.exec('COMMIT');
-    } catch (err) {
-      try {
-        db.exec('ROLLBACK');
-      } catch {
-        // ignore
-      }
-      if (err instanceof InventoryError) {
-        res.status(err.status).json({ error: err.message });
+  // Extract & validate products from an already-uploaded & verified catalogue document (R2 or disk fallback)
+  app.post(
+    '/api/admin/import/extract',
+    asyncHandler(async (req: AdminRequest, res) => {
+      const { documentId, pageStart, pageEnd } = req.body as {
+        documentId?: string;
+        pageStart?: number;
+        pageEnd?: number;
+      };
+      if (!documentId) {
+        res.status(400).json({ error: 'documentId is required.' });
         return;
       }
-      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to update order.' });
-      return;
-    }
 
-    recordAuditLog(
-      req,
-      'ORDER_UPDATED',
-      'order',
-      existing.orderNumber,
-      `Status -> ${nextStatus}${trackingNumber ? ` · Tracking: ${trackingNumber}` : ''}`
-    );
-    res.json({ ok: true, order: getOrderById(id) });
-  });
+      const store = getDataStore();
+      const doc = await store.getCatalogueDocumentById(documentId);
+      if (!doc) {
+        res.status(404).json({ error: 'Uploaded catalogue document not found.' });
+        return;
+      }
+
+      let buffer: Buffer | null = null;
+      if (doc.bucketType === 'private' && doc.storageKey) {
+        try {
+          const obj = await getR2ObjectBuffer('private', doc.storageKey);
+          buffer = obj.buffer;
+        } catch {
+          buffer = null;
+        }
+      }
+      if (!buffer) {
+        const diskPath = resolveSafeUploadPath(doc.fileUrl);
+        if (diskPath && fs.existsSync(diskPath)) {
+          buffer = fs.readFileSync(diskPath);
+        }
+      }
+      if (!buffer) {
+        res.status(404).json({ error: 'Stored catalogue file is unavailable in storage.' });
+        return;
+      }
+
+      try {
+        const ext = path.extname(doc.filename).toLowerCase();
+        let rawRows = [];
+        let totalPages = doc.pageCount || 0;
+        let batchesProcessed = 1;
+
+        if (ext === '.pdf' || doc.mimeType === 'application/pdf') {
+          const pdfCheck = await verifyPdfBufferReadable(buffer);
+          if (!pdfCheck.readable) {
+            res.status(400).json({ error: pdfCheck.error || 'Stored PDF could not be read.' });
+            return;
+          }
+          const pdfOut = await extractRowsFromPdfWithGemini(buffer, {
+            sourceFilename: doc.filename,
+            pagesPerBatch: 8,
+            pageStart,
+            pageEnd,
+          });
+          rawRows = pdfOut.rows;
+          totalPages = pdfOut.totalPages;
+          batchesProcessed = pdfOut.batchesProcessed;
+        } else if (['.xlsx', '.xls', '.csv'].includes(ext)) {
+          const sheetCheck = verifySpreadsheetBufferReadable(buffer, doc.filename);
+          if (!sheetCheck.readable) {
+            res.status(400).json({ error: sheetCheck.error || 'Stored spreadsheet could not be read.' });
+            return;
+          }
+          rawRows = extractRowsFromSpreadsheet(buffer, doc.filename);
+        } else {
+          res.status(400).json({ error: 'Unsupported catalogue format.' });
+          return;
+        }
+
+        const [existingProducts, existingCategories, productAssets] = await Promise.all([
+          store.listProducts(),
+          store.listCategories(),
+          store.listUploadedAssets('product_image'),
+        ]);
+        const previewRows = buildValidatedImportPreview(
+          rawRows,
+          existingProducts,
+          existingCategories,
+          productAssets
+        );
+        const flaggedCount = previewRows.filter((r) => r.status === 'flagged').length;
+
+        await store.updateCatalogueDocumentMeta(doc.id, {
+          extractedCount: previewRows.length,
+          flaggedCount,
+          status: 'previewed',
+        });
+
+        await recordAuditLog(
+          req,
+          'CATALOGUE_EXTRACTED',
+          'catalogue_document',
+          doc.id,
+          `Extracted ${previewRows.length} rows from ${doc.filename} (${flaggedCount} flagged, ${batchesProcessed} batch(es))`
+        );
+
+        const duplicateCount = previewRows.filter((r) =>
+          r.flags.some((f) => f.toLowerCase().includes('duplicate'))
+        ).length;
+        const errorCount = previewRows.filter((r) =>
+          r.flags.some(
+            (f) =>
+              f.toLowerCase().includes('missing') ||
+              f.toLowerCase().includes('unclear') ||
+              f.toLowerCase().includes('conflicting')
+          )
+        ).length;
+        const unconfirmedStockCount = previewRows.filter((r) => r.stockUnconfirmed).length;
+
+        res.json({
+          documentId: doc.id,
+          filename: doc.filename,
+          fileUrl: doc.fileUrl,
+          totalPages,
+          batchesProcessed,
+          rows: previewRows,
+          summary: {
+            totalExtracted: previewRows.length,
+            verifiedReady: previewRows.filter((r) => r.status === 'verified').length,
+            flaggedNeedsReview: flaggedCount,
+            duplicateCount,
+            errorCount,
+            unconfirmedStockCount,
+          },
+        });
+      } catch (err) {
+        const mapped = formatGeminiHttpError(err);
+        res.status(mapped.status).json({ error: mapped.message });
+      }
+    })
+  );
+
+  // Catalogue Import (PDF / Excel / CSV) -> Parse + Flag + Preview (Legacy base64 JSON fallback)
+  app.post(
+    '/api/admin/import/parse',
+    asyncHandler(async (req: AdminRequest, res) => {
+      const { filename, mimeType, base64Data } = req.body as {
+        filename?: string;
+        mimeType?: string;
+        base64Data?: string;
+      };
+      if (!filename || !base64Data) {
+        res.status(400).json({ error: 'Catalogue file is required.' });
+        return;
+      }
+
+      const cleanBase64 = base64Data.includes(',') ? base64Data.split(',')[1] : base64Data;
+      const buffer = Buffer.from(cleanBase64, 'base64');
+      if (buffer.byteLength === 0 || buffer.byteLength > MAX_CATALOGUE_BYTES) {
+        res.status(400).json({ error: 'File must be between 1 byte and 25 MB.' });
+        return;
+      }
+
+      try {
+        const ext = path.extname(filename).toLowerCase();
+        let rawRows = [];
+        let pageCount = 0;
+        let verificationSummary = '';
+        if (ext === '.pdf' || mimeType === 'application/pdf') {
+          const pdfCheck = await verifyPdfBufferReadable(buffer);
+          if (!pdfCheck.readable) {
+            res.status(400).json({ error: pdfCheck.error || 'PDF could not be read.' });
+            return;
+          }
+          pageCount = pdfCheck.pageCount;
+          verificationSummary = pdfCheck.summary;
+          const pdfOut = await extractRowsFromPdfWithGemini(buffer, {
+            sourceFilename: filename,
+            pagesPerBatch: 8,
+          });
+          rawRows = pdfOut.rows;
+        } else if (['.xlsx', '.xls', '.csv'].includes(ext)) {
+          const sheetCheck = verifySpreadsheetBufferReadable(buffer, filename);
+          if (!sheetCheck.readable) {
+            res.status(400).json({ error: sheetCheck.error || 'Spreadsheet could not be read.' });
+            return;
+          }
+          pageCount = sheetCheck.sheetNames.length;
+          verificationSummary = sheetCheck.summary;
+          rawRows = extractRowsFromSpreadsheet(buffer, filename);
+        } else {
+          res.status(400).json({ error: 'Unsupported format. Please upload PDF, XLSX, XLS, or CSV.' });
+          return;
+        }
+
+        const savedDoc = await storeCatalogueDocumentPersistent(
+          filename,
+          buffer,
+          (mimeType || ext).slice(0, 80)
+        );
+        const store = getDataStore();
+        const [existingProducts, existingCategories, productAssets] = await Promise.all([
+          store.listProducts(),
+          store.listCategories(),
+          store.listUploadedAssets('product_image'),
+        ]);
+
+        const previewRows = buildValidatedImportPreview(
+          rawRows,
+          existingProducts,
+          existingCategories,
+          productAssets
+        );
+        const flaggedCount = previewRows.filter((r) => r.status === 'flagged').length;
+
+        await store.insertCatalogueDocument({
+          id: savedDoc.id,
+          filename: filename.slice(0, 160),
+          mimeType: (mimeType || ext).slice(0, 80),
+          sizeBytes: buffer.byteLength,
+          fileUrl: savedDoc.fileUrl,
+          storageKey: savedDoc.storageKey,
+          bucketType: savedDoc.bucketType,
+          extractedCount: previewRows.length,
+          flaggedCount,
+          pageCount,
+          importedCount: 0,
+          duplicateCount: 0,
+          failedCount: 0,
+          verificationSummary,
+          status: 'previewed',
+          uploadedBy: req.adminUser?.email || 'admin',
+          createdAt: new Date().toISOString(),
+        });
+
+        await recordAuditLog(
+          req,
+          'CATALOGUE_PARSED',
+          'catalogue_document',
+          savedDoc.id,
+          `Parsed ${filename}: ${previewRows.length} rows (${flaggedCount} flagged)`
+        );
+
+        const duplicateCount = previewRows.filter((r) =>
+          r.flags.some((f) => f.toLowerCase().includes('duplicate'))
+        ).length;
+        const errorCount = previewRows.filter((r) =>
+          r.flags.some((f) => f.toLowerCase().includes('missing') || f.toLowerCase().includes('unclear') || f.toLowerCase().includes('conflicting'))
+        ).length;
+        const unconfirmedStockCount = previewRows.filter((r) => r.stockUnconfirmed).length;
+
+        res.json({
+          documentId: savedDoc.id,
+          fileUrl: savedDoc.fileUrl,
+          rows: previewRows,
+          summary: {
+            totalExtracted: previewRows.length,
+            verifiedReady: previewRows.filter((r) => r.status === 'verified').length,
+            flaggedNeedsReview: flaggedCount,
+            duplicateCount,
+            errorCount,
+            unconfirmedStockCount,
+          },
+        });
+      } catch (err) {
+        res.status(500).json({
+          error: err instanceof Error ? err.message : 'Failed to parse catalogue document.',
+        });
+      }
+    })
+  );
+
+  app.post(
+    '/api/admin/import/commit',
+    asyncHandler(async (req: AdminRequest, res) => {
+      const {
+        documentId,
+        rows,
+        finalize = true,
+        batchIndex = 0,
+        cumulativeTotals,
+      } = req.body as {
+        documentId?: string;
+        rows?: ImportPreviewRow[];
+        finalize?: boolean;
+        batchIndex?: number;
+        cumulativeTotals?: {
+          importedCount: number;
+          duplicateCount: number;
+          failedCount: number;
+          pendingReviewCount: number;
+        };
+      };
+      if (!Array.isArray(rows) || rows.length === 0) {
+        res.status(400).json({ error: 'No rows provided for batch import.' });
+        return;
+      }
+
+      const store = getDataStore();
+      const [existing, categories, assets] = await Promise.all([
+        store.listProducts(),
+        store.listCategories(),
+        store.listUploadedAssets('product_image'),
+      ]);
+      const now = new Date().toISOString();
+      const productsToUpsert: Product[] = [];
+      let importedCount = 0;
+      let unconfirmedStockPublished = 0;
+      let duplicateSkipped = 0;
+      let failedCount = 0;
+      let pendingReviewCount = 0;
+
+      for (const r of rows) {
+        const hasReviewConflictFlag = Boolean(
+          r.flags?.some(
+            (f) =>
+              f.toLowerCase().includes('across manufacturers') ||
+              f.toLowerCase().includes('conflicting')
+          )
+        );
+        const hasDuplicateFlag =
+          !hasReviewConflictFlag &&
+          Boolean(r.flags?.some((f) => f.toLowerCase().includes('duplicate')));
+        const hasMissingError =
+          !r.name?.trim() || r.name.trim().length < 3 || !r.sku?.trim() || !r.priceInr || r.priceInr <= 0;
+
+        if (!r.selected) {
+          if (hasDuplicateFlag) duplicateSkipped++;
+          else if (hasMissingError) failedCount++;
+          else pendingReviewCount++;
+          continue;
+        }
+
+        if (hasMissingError) {
+          failedCount++;
+          continue;
+        }
+
+        const matched = existing.find((p) => p.sku.toLowerCase() === r.sku.trim().toLowerCase());
+        const cat = categories.find((c) => c.id === r.categoryId) || categories[0];
+        const isUnconfirmed = r.stockUnconfirmed || r.stockQuantity === null || r.stockQuantity === undefined;
+        const stock = isUnconfirmed ? 0 : Math.max(0, Math.floor(Number(r.stockQuantity) || 0));
+        const availability: AvailabilityStatus = isUnconfirmed
+          ? 'unconfirmed'
+          : stock <= 0
+          ? 'out_of_stock'
+          : stock <= 5
+          ? 'low_stock'
+          : 'in_stock';
+        if (isUnconfirmed) unconfirmedStockPublished++;
+
+        const rowImages = Array.isArray(r.images) && r.images.length > 0
+          ? r.images
+          : matchAssetUrlsForRow(r.sku, r.name, assets);
+        const mergedImages = Array.from(
+          new Set([...(matched?.images || []), ...rowImages])
+        ).slice(0, 8);
+
+        const specs: Record<string, string> = { ...(r.specifications || {}) };
+        if (r.sourceFile && !specs['Source File']) specs['Source File'] = r.sourceFile;
+        if (r.sourcePage && !specs['Source Reference']) specs['Source Reference'] = r.sourcePage;
+
+        const product: Product = {
+          id: matched?.id || `ts-${r.sku.replace(/[^a-zA-Z0-9_-]/g, '-')}-${crypto.randomUUID().slice(0, 4)}`,
+          name: r.name.trim().slice(0, 180),
+          slug: r.name.trim().toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 200),
+          sku: r.sku.trim().slice(0, 64),
+          barcode: matched?.barcode || undefined,
+          brand: (r.brand || 'Tharun Scientific').trim().slice(0, 100),
+          manufacturer: (r.manufacturer || r.brand || '').trim().slice(0, 100),
+          categoryId: cat?.id || r.categoryId,
+          categoryName: cat?.name || r.categoryName,
+          description: (r.description || r.name).trim().slice(0, 4000),
+          priceInr: Number(r.priceInr),
+          mrpInr: Number(r.priceInr),
+          gstRate: normalizeGstRate(r.gstRate, matched?.gstRate ?? 18),
+          deliveryChargeInr: normalizeDeliveryCharge(
+            r.deliveryChargeInr,
+            matched?.deliveryChargeInr ?? 0
+          ),
+          freeDelivery:
+            typeof r.freeDelivery === 'boolean' ? r.freeDelivery : Boolean(matched?.freeDelivery),
+          packagingSize: (r.packagingSize || 'Standard').trim().slice(0, 80),
+          specifications: specs,
+          stockQuantity: stock,
+          availability,
+          safetyClass: r.safetyClass || 'standard',
+          requiresDocumentation: r.safetyClass === 'restricted',
+          isSampleData: false,
+          images: mergedImages,
+          keywords: matched?.keywords || [],
+          createdAt: matched?.createdAt || now,
+          updatedAt: now,
+        };
+        productsToUpsert.push(product);
+        importedCount++;
+      }
+
+      await store.batchUpsertProducts(productsToUpsert);
+      await store.ensureAllProductsHaveSkusAndBarcodes();
+      for (const prod of productsToUpsert) {
+        await syncProductInventoryOnSave(prod, req.adminUser?.email || 'admin', 'catalogue_import');
+      }
+
+      if (documentId) {
+        const existingDoc = await store.getCatalogueDocumentById(documentId);
+        const docTotals = cumulativeTotals
+          ? cumulativeTotals
+          : batchIndex === 0 || !existingDoc
+          ? {
+              importedCount,
+              duplicateCount: duplicateSkipped,
+              failedCount,
+              pendingReviewCount,
+            }
+          : {
+              importedCount: (existingDoc.importedCount || 0) + importedCount,
+              duplicateCount: (existingDoc.duplicateCount || 0) + duplicateSkipped,
+              failedCount: (existingDoc.failedCount || 0) + failedCount,
+              pendingReviewCount: (existingDoc.flaggedCount || 0) + pendingReviewCount,
+            };
+
+        await store.updateCatalogueDocumentMeta(documentId, {
+          importedCount: docTotals.importedCount,
+          duplicateCount: docTotals.duplicateCount,
+          failedCount: docTotals.failedCount,
+          flaggedCount: docTotals.pendingReviewCount,
+          status: finalize
+            ? docTotals.pendingReviewCount > 0
+              ? 'partial'
+              : 'published'
+            : 'previewed',
+        });
+      }
+
+      await recordAuditLog(
+        req,
+        'CATALOGUE_BATCH_IMPORTED',
+        'catalogue_document',
+        documentId || 'manual-batch',
+        `Batch committed ${importedCount} products (${unconfirmedStockPublished} unconfirmed stock, ${duplicateSkipped} duplicates, ${failedCount} failed, ${pendingReviewCount} pending review).`
+      );
+
+      res.json({
+        ok: true,
+        publishedCount: importedCount,
+        importSummary: {
+          publishedCount: importedCount,
+          importedCount,
+          unconfirmedStockPublished,
+          duplicateSkipped,
+          duplicateCount: duplicateSkipped,
+          errorSkipped: failedCount,
+          failedCount,
+          pendingReviewCount,
+        },
+      });
+    })
+  );
+
+  // Categories CRUD
+  app.post(
+    '/api/admin/categories',
+    asyncHandler(async (req: AdminRequest, res) => {
+      const c = req.body as Category;
+      if (!c?.name?.trim()) {
+        res.status(400).json({ error: 'Category name is required.' });
+        return;
+      }
+      const slug = (c.slug || c.name).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/(^-|-$)/g, '');
+      const rawOrder = Number(c.displayOrder);
+      const clean: Category = {
+        id: (c.id || slug || `cat-${Date.now()}`).replace(/[^a-zA-Z0-9_-]/g, '-'),
+        name: c.name.trim().slice(0, 80),
+        slug: slug.slice(0, 80),
+        description: (c.description || '').trim().slice(0, 400),
+        displayOrder: Number.isFinite(rawOrder) ? Math.max(0, Math.min(10000, Math.floor(rawOrder))) : 0,
+        isActive: c.isActive !== false,
+      };
+      await getDataStore().upsertCategoryRow(clean);
+      await recordAuditLog(req, 'CATEGORY_SAVED', 'category', clean.id, `Saved category ${clean.name}`);
+      res.json({ ok: true, category: clean });
+    })
+  );
+
+  app.delete(
+    '/api/admin/categories/:id',
+    asyncHandler(async (req: AdminRequest, res) => {
+      const id = String(req.params.id);
+      await getDataStore().deleteCategoryRow(id);
+      await recordAuditLog(req, 'CATEGORY_DELETED', 'category', id, `Deleted category ${id}`);
+      res.json({ ok: true });
+    })
+  );
+
+  // Orders Management
+  app.post(
+    '/api/admin/orders/:id',
+    asyncHandler(async (req: AdminRequest, res) => {
+      const store = getDataStore();
+      const id = String(req.params.id);
+      const existing = await store.getOrderById(id);
+      if (!existing) {
+        res.status(404).json({ error: 'Order not found.' });
+        return;
+      }
+      const { status, paymentStatus, trackingNumber, carrierName, trackingUrl } = req.body as {
+        status?: OrderStatus;
+        paymentStatus?: Order['paymentStatus'];
+        trackingNumber?: string;
+        carrierName?: string;
+        trackingUrl?: string;
+      };
+      const nextStatus: OrderStatus =
+        status && ['Pending', 'Confirmed', 'Processing', 'Shipped', 'Delivered', 'Cancelled'].includes(status)
+          ? status
+          : existing.status;
+
+      try {
+        const updatedOrder = await store.updateOrderStatusAtomic(
+          id,
+          {
+            status: nextStatus,
+            paymentStatus,
+            trackingNumber: trackingNumber?.trim().slice(0, 120),
+            carrierName: carrierName?.trim().slice(0, 80),
+            trackingUrl: trackingUrl?.trim().slice(0, 300),
+          },
+          req.adminUser?.email || 'admin'
+        );
+
+        await recordAuditLog(
+          req,
+          'ORDER_UPDATED',
+          'order',
+          existing.orderNumber,
+          `Status -> ${nextStatus}${trackingNumber ? ` · Tracking: ${trackingNumber}` : ''}`
+        );
+        res.json({ ok: true, order: updatedOrder });
+      } catch (err) {
+        if (err instanceof DataStoreError) {
+          res.status(err.status).json({ error: err.message });
+          return;
+        }
+        res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to update order.' });
+      }
+    })
+  );
 
   // Admin: View customer uploaded payment screenshot (authenticated admin only)
-  app.get('/api/admin/orders/:id/payment-proof', (req: AdminRequest, res) => {
-    const id = String(req.params.id);
-    const order = getOrderById(id);
-    if (!order) {
-      res.status(404).json({ error: 'Order not found.' });
-      return;
-    }
-    const proofFile = getOrderPaymentProofFile(id);
-    if (!proofFile) {
-      res.status(404).json({ error: 'No payment proof uploaded for this order.' });
-      return;
-    }
-    const diskPath = resolveSafePaymentProofPath(proofFile);
-    if (!diskPath || !fs.existsSync(diskPath)) {
-      res.status(404).json({ error: 'Payment proof file missing from storage.' });
-      return;
-    }
-    res.setHeader('X-Content-Type-Options', 'nosniff');
-    res.setHeader('Cache-Control', 'private, no-store');
-    res.sendFile(diskPath);
-  });
+  app.get(
+    '/api/admin/orders/:id/payment-proof',
+    asyncHandler(async (req: AdminRequest, res) => {
+      const store = getDataStore();
+      const id = String(req.params.id);
+      const order = await store.getOrderById(id);
+      if (!order) {
+        res.status(404).json({ error: 'Order not found.' });
+        return;
+      }
+      const proofFile = await store.getOrderPaymentProofFile(id);
+      if (!proofFile) {
+        res.status(404).json({ error: 'No payment proof uploaded for this order.' });
+        return;
+      }
+
+      if (proofFile.startsWith('payment-proofs/')) {
+        if (req.query.mode === 'signed_url') {
+          const signedUrl = await getPrivateR2SignedUrl(proofFile);
+          res.json({ ok: true, signedUrl, expiresInSeconds: getR2Config().signedUrlTtlSeconds });
+          return;
+        }
+        const obj = await getR2ObjectBuffer('private', proofFile);
+        res.setHeader('Content-Type', obj.contentType || 'image/png');
+        res.setHeader('X-Content-Type-Options', 'nosniff');
+        res.setHeader('Cache-Control', 'private, no-store');
+        res.send(obj.buffer);
+        return;
+      }
+
+      const diskPath = resolveSafePaymentProofPath(proofFile);
+      if (!diskPath || !fs.existsSync(diskPath)) {
+        res.status(404).json({ error: 'Payment proof file missing from storage.' });
+        return;
+      }
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Cache-Control', 'private, no-store');
+      res.sendFile(diskPath);
+    })
+  );
 
   // Admin: Manually confirm or reject payment verification (keeps order fulfillment status separate)
-  app.post('/api/admin/orders/:id/payment-status', (req: AdminRequest, res) => {
-    const id = String(req.params.id);
-    const existing = getOrderById(id);
-    if (!existing) {
-      res.status(404).json({ error: 'Order not found.' });
-      return;
-    }
+  app.post(
+    '/api/admin/orders/:id/payment-status',
+    asyncHandler(async (req: AdminRequest, res) => {
+      const store = getDataStore();
+      const id = String(req.params.id);
+      const existing = await store.getOrderById(id);
+      if (!existing) {
+        res.status(404).json({ error: 'Order not found.' });
+        return;
+      }
 
-    const { paymentStatus, paymentVerificationNote } = req.body as {
-      paymentStatus?: Order['paymentStatus'];
-      paymentVerificationNote?: string;
-    };
+      const { paymentStatus, paymentVerificationNote } = req.body as {
+        paymentStatus?: Order['paymentStatus'];
+        paymentVerificationNote?: string;
+      };
 
-    const allowedStatuses: Order['paymentStatus'][] = [
-      'payment_verification_pending',
-      'paid_verified',
-      'payment_rejected',
-      'pending_cod',
-      'quote_requested',
-    ];
-    if (!paymentStatus || !allowedStatuses.includes(paymentStatus)) {
-      res.status(400).json({ error: 'Valid payment verification status is required.' });
-      return;
-    }
+      const allowedStatuses: Order['paymentStatus'][] = [
+        'payment_verification_pending',
+        'paid_verified',
+        'payment_rejected',
+        'pending_cod',
+        'quote_requested',
+      ];
+      if (!paymentStatus || !allowedStatuses.includes(paymentStatus)) {
+        res.status(400).json({ error: 'Valid payment verification status is required.' });
+        return;
+      }
 
-    const cleanNote =
-      typeof paymentVerificationNote === 'string'
-        ? paymentVerificationNote.trim().slice(0, 400)
-        : undefined;
+      const cleanNote =
+        typeof paymentVerificationNote === 'string'
+          ? paymentVerificationNote.trim().slice(0, 400)
+          : undefined;
 
-    updateOrderPaymentStatusManual(id, {
-      paymentStatus,
-      paymentVerificationNote: cleanNote,
-    });
+      await store.updateOrderPaymentStatusManual(id, {
+        paymentStatus,
+        paymentVerificationNote: cleanNote,
+      });
 
-    const auditAction =
-      paymentStatus === 'paid_verified'
-        ? 'ORDER_PAYMENT_CONFIRMED'
-        : paymentStatus === 'payment_rejected'
-        ? 'ORDER_PAYMENT_REJECTED'
-        : 'ORDER_PAYMENT_STATUS_UPDATED';
+      const auditAction =
+        paymentStatus === 'paid_verified'
+          ? 'ORDER_PAYMENT_CONFIRMED'
+          : paymentStatus === 'payment_rejected'
+          ? 'ORDER_PAYMENT_REJECTED'
+          : 'ORDER_PAYMENT_STATUS_UPDATED';
 
-    recordAuditLog(
-      req,
-      auditAction,
-      'order',
-      existing.orderNumber,
-      `PaymentStatus -> ${paymentStatus}${cleanNote ? ` (${cleanNote})` : ''} [OrderStatus unchanged: ${existing.status}]`
-    );
+      await recordAuditLog(
+        req,
+        auditAction,
+        'order',
+        existing.orderNumber,
+        `PaymentStatus -> ${paymentStatus}${cleanNote ? ` (${cleanNote})` : ''} [OrderStatus unchanged: ${existing.status}]`
+      );
 
-    res.json({ ok: true, order: getOrderById(id) });
-  });
+      res.json({ ok: true, order: await store.getOrderById(id) });
+    })
+  );
 
-  app.get('/api/admin/orders/export', (req: AdminRequest, res) => {
-    const orders = listOrders();
-    const headers = [
-      'OrderNumber',
-      'Date',
-      'CustomerName',
-      'CustomerEmail',
-      'CustomerPhone',
-      'City',
-      'PinCode',
-      'PaymentMethod',
-      'PaymentStatus',
-      'PaymentReferenceID',
-      'PaymentVerificationNote',
-      'Status',
-      'TrackingNumber',
-      'SubtotalINR',
-      'GSTINR',
-      'DeliveryINR',
-      'TotalINR',
-    ];
-    const rows = orders.map((o) =>
-      [
-        o.orderNumber,
-        o.createdAt,
-        o.customerName,
-        o.customerEmail,
-        o.customerPhone,
-        o.shippingAddress.city,
-        o.shippingAddress.pinCode,
-        o.paymentMethod,
-        o.paymentStatus,
-        o.paymentReferenceId || '',
-        o.paymentVerificationNote || '',
-        o.status,
-        o.trackingNumber || '',
-        o.subtotalInr,
-        o.gstInr,
-        o.deliveryChargeInr,
-        o.totalInr,
-      ]
-        .map(csvEscape)
-        .join(',')
-    );
-    recordAuditLog(req, 'ORDERS_EXPORTED', 'order', 'all', `Exported ${orders.length} orders CSV.`);
-    res.setHeader('Content-Type', 'text/csv;charset=utf-8');
-    res.setHeader('Content-Disposition', 'attachment; filename="tharun-scientific-orders.csv"');
-    res.send([headers.join(','), ...rows].join('\n'));
-  });
+  // Admin: Download Two-Page A4 Tax Invoice PDF
+  app.get(
+    '/api/admin/orders/:id/invoice.pdf',
+    asyncHandler(async (req: AdminRequest, res) => {
+      const store = getDataStore();
+      const id = String(req.params.id);
+      const order = await store.getOrderById(id);
+      if (!order) {
+        res.status(404).json({ error: 'Order not found.' });
+        return;
+      }
+      try {
+        const [settings, websiteContent] = await Promise.all([
+          store.getStoreSettingsRow(),
+          store.getWebsiteContentRow(),
+        ]);
+        const pdfBytes = await buildTaxInvoicePdf(order, settings, websiteContent);
+        const safeFileInv = (order.invoiceNumber || order.orderNumber).replace(/[^a-zA-Z0-9_-]/g, '-');
+        const disposition = req.query.disposition === 'inline' ? 'inline' : 'attachment';
+
+        res.setHeader('Content-Type', 'application/pdf');
+        res.setHeader('Content-Disposition', `${disposition}; filename="Tax-Invoice-${safeFileInv}.pdf"`);
+        res.setHeader('X-Content-Type-Options', 'nosniff');
+        res.setHeader('Cache-Control', 'private, no-store');
+        res.send(Buffer.from(pdfBytes));
+      } catch (err) {
+        res.status(500).json({
+          error: err instanceof Error ? err.message : 'Unable to generate Tax Invoice PDF.',
+        });
+      }
+    })
+  );
+
+  // Admin: Get Invoice Edit Audit History
+  app.get(
+    '/api/admin/orders/:id/invoice-audit',
+    asyncHandler(async (req: AdminRequest, res) => {
+      const store = getDataStore();
+      const id = String(req.params.id);
+      const order = await store.getOrderById(id);
+      if (!order) {
+        res.status(404).json({ error: 'Order not found.' });
+        return;
+      }
+      res.json({ history: await store.listInvoiceAuditLogs(id) });
+    })
+  );
+
+  // Admin: Edit Invoice Details (Unique Invoice No., PO No./Date, Billing/Shipping, GSTIN, Place of Supply, Line Items) + Audit Log
+  app.put(
+    '/api/admin/orders/:id/invoice',
+    asyncHandler(async (req: AdminRequest, res) => {
+      const store = getDataStore();
+      const id = String(req.params.id);
+      const existing = await store.getOrderById(id);
+      if (!existing) {
+        res.status(404).json({ error: 'Order not found.' });
+        return;
+      }
+
+      const body = req.body as {
+        invoiceNumber?: string;
+        invoiceDate?: string;
+        poNumber?: string;
+        poDate?: string;
+        billingName?: string;
+        billingAddress?: Partial<Order['shippingAddress']>;
+        shippingAddress?: Partial<Order['shippingAddress']>;
+        customerGstin?: string;
+        customerState?: string;
+        placeOfSupply?: string;
+        taxMode?: 'auto' | 'intra_state' | 'inter_state';
+        receivedAmountInr?: number;
+        invoiceTerms?: string;
+        deliveryChargeInr?: number;
+        items?: Array<{
+          productId?: string;
+          sku?: string;
+          hsnCode?: string;
+          name?: string;
+          brand?: string;
+          packagingSize?: string;
+          unitPriceInr?: number;
+          mrpInr?: number;
+          quantity?: number;
+          discountPercent?: number;
+          gstRate?: number;
+          deliveryChargeInr?: number;
+          freeDelivery?: boolean;
+        }>;
+      };
+
+      const nextInvoiceNumber = String(
+        body.invoiceNumber !== undefined ? body.invoiceNumber : existing.invoiceNumber || existing.orderNumber
+      )
+        .trim()
+        .slice(0, 64);
+      if (!nextInvoiceNumber) {
+        res.status(400).json({ error: 'Invoice Number cannot be empty.' });
+        return;
+      }
+      if (await store.isInvoiceNumberTaken(nextInvoiceNumber, id)) {
+        res.status(409).json({
+          error: `Invoice Number "${nextInvoiceNumber}" is already assigned to another order. Each invoice must be unique.`,
+        });
+        return;
+      }
+
+      const nextInvoiceDate = String(body.invoiceDate || existing.invoiceDate || existing.createdAt)
+        .trim()
+        .slice(0, 40);
+      const nextPoNumber =
+        body.poNumber !== undefined ? String(body.poNumber).trim().slice(0, 64) : existing.poNumber || '';
+      const nextPoDate =
+        body.poDate !== undefined ? String(body.poDate).trim().slice(0, 40) : existing.poDate || '';
+
+      const nextTaxMode: 'auto' | 'intra_state' | 'inter_state' =
+        body.taxMode === 'intra_state' || body.taxMode === 'inter_state' || body.taxMode === 'auto'
+          ? body.taxMode
+          : existing.taxMode || 'auto';
+
+      const cleanCustomerGstin =
+        body.customerGstin !== undefined
+          ? String(body.customerGstin).trim().toUpperCase().slice(0, 25)
+          : existing.customerGstin || '';
+
+      const prevBilling = existing.billingAddress || existing.shippingAddress;
+      const nextBillingAddress: Order['shippingAddress'] = {
+        recipientName: String(
+          body.billingAddress?.recipientName ?? body.billingName ?? prevBilling.recipientName ?? existing.customerName
+        )
+          .trim()
+          .slice(0, 120),
+        phone: String(body.billingAddress?.phone ?? prevBilling.phone ?? existing.customerPhone)
+          .trim()
+          .slice(0, 24),
+        line1: String(body.billingAddress?.line1 ?? prevBilling.line1 ?? '').trim().slice(0, 200),
+        line2: String(body.billingAddress?.line2 ?? prevBilling.line2 ?? '').trim().slice(0, 200),
+        city: String(body.billingAddress?.city ?? prevBilling.city ?? '').trim().slice(0, 80),
+        state: String(body.billingAddress?.state ?? prevBilling.state ?? '').trim().slice(0, 80),
+        pinCode: String(body.billingAddress?.pinCode ?? prevBilling.pinCode ?? '').trim().slice(0, 20),
+      };
+
+      const nextShippingAddress: Order['shippingAddress'] = {
+        recipientName: String(body.shippingAddress?.recipientName ?? existing.shippingAddress.recipientName)
+          .trim()
+          .slice(0, 120),
+        phone: String(body.shippingAddress?.phone ?? existing.shippingAddress.phone)
+          .trim()
+          .slice(0, 24),
+        line1: String(body.shippingAddress?.line1 ?? existing.shippingAddress.line1).trim().slice(0, 200),
+        line2: String(body.shippingAddress?.line2 ?? existing.shippingAddress.line2 ?? '').trim().slice(0, 200),
+        city: String(body.shippingAddress?.city ?? existing.shippingAddress.city).trim().slice(0, 80),
+        state: String(body.shippingAddress?.state ?? existing.shippingAddress.state).trim().slice(0, 80),
+        pinCode: String(body.shippingAddress?.pinCode ?? existing.shippingAddress.pinCode).trim().slice(0, 20),
+      };
+
+      const nextBillingName = String(
+        body.billingName !== undefined ? body.billingName : existing.billingName || nextBillingAddress.recipientName
+      )
+        .trim()
+        .slice(0, 120);
+
+      const nextCustomerState = String(
+        body.customerState !== undefined
+          ? body.customerState
+          : existing.customerState || formatStateWithCode(nextBillingAddress.state, cleanCustomerGstin)
+      )
+        .trim()
+        .slice(0, 80);
+
+      const nextPlaceOfSupply = String(
+        body.placeOfSupply !== undefined
+          ? body.placeOfSupply
+          : existing.placeOfSupply || formatStateWithCode(nextShippingAddress.state, cleanCustomerGstin)
+      )
+        .trim()
+        .slice(0, 80);
+
+      const sourceItems =
+        Array.isArray(body.items) && body.items.length > 0
+          ? body.items
+          : existing.items;
+
+      const pricedEntries = sourceItems.map((raw, idx) => {
+        const fallback = existing.items[idx];
+        const unitPrice = Number.isFinite(Number(raw.unitPriceInr))
+          ? Math.max(0, Number(raw.unitPriceInr))
+          : fallback?.unitPriceInr || 0;
+        const mrpInr =
+          raw.mrpInr !== undefined && Number.isFinite(Number(raw.mrpInr))
+            ? Math.max(unitPrice, Number(raw.mrpInr))
+            : fallback?.mrpInr;
+        const qty = Number.isFinite(Number(raw.quantity))
+          ? Math.max(1, Math.min(9999, Math.floor(Number(raw.quantity))))
+          : fallback?.quantity || 1;
+        const discountPercent = Number.isFinite(Number(raw.discountPercent))
+          ? Math.max(0, Math.min(100, Number(raw.discountPercent)))
+          : fallback?.discountPercent || 0;
+        const gstRate = normalizeGstRate(raw.gstRate, fallback?.gstRate ?? 18);
+        const hsnCode = String(raw.hsnCode !== undefined ? raw.hsnCode : fallback?.hsnCode || '')
+          .trim()
+          .slice(0, 32);
+
+        return {
+          meta: {
+            productId: String(raw.productId || fallback?.productId || `custom-${idx + 1}`),
+            sku: String(raw.sku || fallback?.sku || '').trim().slice(0, 64),
+            hsnCode,
+            name: String(raw.name || fallback?.name || 'Item').trim().slice(0, 180),
+            brand: String(raw.brand || fallback?.brand || '-').trim().slice(0, 100),
+            packagingSize: String(raw.packagingSize || fallback?.packagingSize || '1 PK').trim().slice(0, 60),
+            safetyClass: fallback?.safetyClass || ('standard' as const),
+            requiresDocumentation: Boolean(fallback?.requiresDocumentation),
+          },
+          pricingInput: {
+            product: {
+              id: String(raw.productId || fallback?.productId || `custom-${idx + 1}`),
+              hsnCode,
+              priceInr: unitPrice,
+              mrpInr,
+              gstRate,
+              discountPercent,
+              deliveryChargeInr:
+                raw.deliveryChargeInr !== undefined
+                  ? normalizeDeliveryCharge(raw.deliveryChargeInr, 0)
+                  : fallback?.deliveryChargeInr ?? 0,
+              freeDelivery:
+                raw.freeDelivery !== undefined ? Boolean(raw.freeDelivery) : Boolean(fallback?.freeDelivery),
+            },
+            quantity: qty,
+          },
+        };
+      });
+
+      const calculated = calculateOrderPricing(pricedEntries.map((p) => p.pricingInput));
+      const overrideDelivery =
+        body.deliveryChargeInr !== undefined && Number.isFinite(Number(body.deliveryChargeInr))
+          ? normalizeDeliveryCharge(body.deliveryChargeInr, calculated.deliveryChargeInr)
+          : Array.isArray(body.items) && body.items.length > 0
+          ? calculated.deliveryChargeInr
+          : existing.deliveryChargeInr;
+
+      const rawTotal = roundCurrency(calculated.subtotalInr + calculated.gstInr + overrideDelivery);
+      const finalTotalInr = Math.round(rawTotal);
+      const roundOffInr = roundCurrency(finalTotalInr - rawTotal);
+
+      const updatedItems: OrderItem[] = pricedEntries.map((entry, idx) => {
+        const calcLine = calculated.lines[idx];
+        return {
+          ...entry.meta,
+          unitPriceInr: calcLine.unitPriceInr,
+          mrpInr: calcLine.mrpInr,
+          quantity: calcLine.quantity,
+          discountPercent: calcLine.discountPercent,
+          discountAmountInr: calcLine.discountAmountInr,
+          taxableAmountInr: calcLine.taxableAmountInr,
+          lineTotalInr: calcLine.lineTotalInr,
+          gstRate: calcLine.gstRate,
+          gstAmountInr: calcLine.gstAmountInr,
+          deliveryChargeInr: calcLine.deliveryChargeInr,
+          freeDelivery: calcLine.freeDelivery,
+        };
+      });
+
+      const nextReceivedAmountInr =
+        body.receivedAmountInr !== undefined && Number.isFinite(Number(body.receivedAmountInr))
+          ? roundCurrency(Math.max(0, Number(body.receivedAmountInr)))
+          : existing.receivedAmountInr;
+
+      const nextTerms =
+        body.invoiceTerms !== undefined
+          ? String(body.invoiceTerms).trim().slice(0, 600)
+          : existing.invoiceTerms;
+
+      const previousSnapshot = {
+        invoiceNumber: existing.invoiceNumber || existing.orderNumber,
+        invoiceDate: existing.invoiceDate || existing.createdAt,
+        poNumber: existing.poNumber || '',
+        poDate: existing.poDate || '',
+        billingName: existing.billingName || existing.customerName,
+        customerGstin: existing.customerGstin || '',
+        placeOfSupply: existing.placeOfSupply || '',
+        taxMode: existing.taxMode || 'auto',
+        subtotalInr: existing.subtotalInr,
+        gstInr: existing.gstInr,
+        deliveryChargeInr: existing.deliveryChargeInr,
+        totalInr: existing.totalInr,
+        receivedAmountInr: existing.receivedAmountInr ?? 0,
+      };
+
+      const newSnapshot = {
+        invoiceNumber: nextInvoiceNumber,
+        invoiceDate: nextInvoiceDate,
+        poNumber: nextPoNumber,
+        poDate: nextPoDate,
+        billingName: nextBillingName,
+        customerGstin: cleanCustomerGstin,
+        placeOfSupply: nextPlaceOfSupply,
+        taxMode: nextTaxMode,
+        subtotalInr: calculated.subtotalInr,
+        gstInr: calculated.gstInr,
+        deliveryChargeInr: overrideDelivery,
+        totalInr: finalTotalInr,
+        receivedAmountInr: nextReceivedAmountInr ?? 0,
+      };
+
+      const changedKeys = (Object.keys(newSnapshot) as Array<keyof typeof newSnapshot>).filter(
+        (k) => String(previousSnapshot[k] ?? '') !== String(newSnapshot[k] ?? '')
+      );
+      const summaryText =
+        changedKeys.length > 0
+          ? `Updated ${changedKeys.join(', ')}`
+          : 'Updated invoice details / line items';
+
+      const now = new Date().toISOString();
+      try {
+        const updated = await store.updateOrderInvoiceAtomic(
+          id,
+          {
+            invoiceNumber: nextInvoiceNumber,
+            invoiceDate: nextInvoiceDate,
+            poNumber: nextPoNumber,
+            poDate: nextPoDate,
+            billingName: nextBillingName,
+            billingAddress: nextBillingAddress,
+            shippingAddress: nextShippingAddress,
+            customerGstin: cleanCustomerGstin,
+            customerState: nextCustomerState,
+            placeOfSupply: nextPlaceOfSupply,
+            taxMode: nextTaxMode,
+            items: updatedItems,
+            subtotalInr: calculated.subtotalInr,
+            gstInr: calculated.gstInr,
+            gstBreakdown: calculated.gstBreakdown,
+            deliveryChargeInr: overrideDelivery,
+            roundOffInr,
+            totalInr: finalTotalInr,
+            receivedAmountInr: nextReceivedAmountInr,
+            youSavedInr: calculated.youSavedInr,
+            invoiceTerms: nextTerms,
+          },
+          {
+            id: `invaud-${Date.now()}-${crypto.randomUUID().slice(0, 5)}`,
+            orderId: id,
+            invoiceNumber: nextInvoiceNumber,
+            editedBy: req.adminUser?.email || 'admin',
+            summary: summaryText,
+            previousData: previousSnapshot,
+            newData: newSnapshot,
+            createdAt: now,
+          }
+        );
+
+        await recordAuditLog(
+          req,
+          'INVOICE_EDITED',
+          'order',
+          nextInvoiceNumber,
+          `Edited invoice #${nextInvoiceNumber} (${existing.orderNumber}): ${summaryText}`
+        );
+
+        res.json({ ok: true, order: updated });
+      } catch (err) {
+        if (err instanceof DataStoreError) {
+          res.status(err.status).json({ error: err.message });
+          return;
+        }
+        const msg = err instanceof Error ? err.message : 'Failed to update invoice.';
+        if (msg.toLowerCase().includes('unique')) {
+          res.status(409).json({
+            error: `Invoice Number "${nextInvoiceNumber}" is already assigned to another order.`,
+          });
+          return;
+        }
+        res.status(500).json({ error: msg });
+      }
+    })
+  );
+
+  app.get(
+    '/api/admin/orders/export',
+    asyncHandler(async (req: AdminRequest, res) => {
+      const orders = await getDataStore().listOrders();
+      const headers = [
+        'OrderNumber',
+        'Date',
+        'CustomerName',
+        'CustomerEmail',
+        'CustomerPhone',
+        'City',
+        'PinCode',
+        'PaymentMethod',
+        'PaymentStatus',
+        'PaymentReferenceID',
+        'PaymentVerificationNote',
+        'Status',
+        'TrackingNumber',
+        'SubtotalINR',
+        'GSTINR',
+        'DeliveryINR',
+        'TotalINR',
+      ];
+      const rows = orders.map((o) =>
+        [
+          o.orderNumber,
+          o.createdAt,
+          o.customerName,
+          o.customerEmail,
+          o.customerPhone,
+          o.shippingAddress.city,
+          o.shippingAddress.pinCode,
+          o.paymentMethod,
+          o.paymentStatus,
+          o.paymentReferenceId || '',
+          o.paymentVerificationNote || '',
+          o.status,
+          o.trackingNumber || '',
+          o.subtotalInr,
+          o.gstInr,
+          o.deliveryChargeInr,
+          o.totalInr,
+        ]
+          .map(csvEscape)
+          .join(',')
+      );
+      await recordAuditLog(req, 'ORDERS_EXPORTED', 'order', 'all', `Exported ${orders.length} orders CSV.`);
+      res.setHeader('Content-Type', 'text/csv;charset=utf-8');
+      res.setHeader('Content-Disposition', 'attachment; filename="tharun-scientific-orders.csv"');
+      res.send([headers.join(','), ...rows].join('\n'));
+    })
+  );
 
   // Customers & Enquiries Management
-  app.patch('/api/admin/customers/:uid', (req: AdminRequest, res) => {
-    const uid = String(req.params.uid);
-    const { isDisabled } = req.body as { isDisabled?: boolean };
-    setCustomerDisabled(uid, Boolean(isDisabled));
-    recordAuditLog(
-      req,
-      isDisabled ? 'CUSTOMER_DISABLED' : 'CUSTOMER_ENABLED',
-      'customer',
-      uid,
-      `Set disabled=${Boolean(isDisabled)}`
-    );
-    res.json({ ok: true });
-  });
+  app.patch(
+    '/api/admin/customers/:uid',
+    asyncHandler(async (req: AdminRequest, res) => {
+      const store = getDataStore();
+      const uid = String(req.params.uid);
+      const { isDisabled } = req.body as { isDisabled?: boolean };
+      await store.setCustomerDisabled(uid, Boolean(isDisabled));
+      await recordAuditLog(
+        req,
+        isDisabled ? 'CUSTOMER_DISABLED' : 'CUSTOMER_ENABLED',
+        'customer',
+        uid,
+        `Set disabled=${Boolean(isDisabled)}`
+      );
+      res.json({ ok: true });
+    })
+  );
 
-  app.patch('/api/admin/enquiries/:id', (req: AdminRequest, res) => {
-    const id = String(req.params.id);
-    const { status, adminNotes } = req.body as {
-      status?: 'new' | 'in_progress' | 'resolved';
-      adminNotes?: string;
-    };
-    const nextStatus = status && ['new', 'in_progress', 'resolved'].includes(status) ? status : 'in_progress';
-    updateEnquiryRow(id, nextStatus, (adminNotes || '').slice(0, 1000));
-    recordAuditLog(req, 'ENQUIRY_UPDATED', 'enquiry', id, `Status -> ${nextStatus}`);
-    res.json({ ok: true });
-  });
+  app.patch(
+    '/api/admin/enquiries/:id',
+    asyncHandler(async (req: AdminRequest, res) => {
+      const store = getDataStore();
+      const id = String(req.params.id);
+      const { status, adminNotes } = req.body as {
+        status?: 'new' | 'in_progress' | 'resolved';
+        adminNotes?: string;
+      };
+      const nextStatus =
+        status && ['new', 'in_progress', 'resolved'].includes(status) ? status : 'in_progress';
+      await store.updateEnquiryRow(id, nextStatus, (adminNotes || '').slice(0, 1000));
+      await recordAuditLog(req, 'ENQUIRY_UPDATED', 'enquiry', id, `Status -> ${nextStatus}`);
+      res.json({ ok: true });
+    })
+  );
 
   // Banners, Store Settings, Website Content, AI Management
-  app.post('/api/admin/banners', (req: AdminRequest, res) => {
-    const b = req.body as Banner;
-    if (!b?.title?.trim() || !b?.subtitle?.trim()) {
-      res.status(400).json({ error: 'Banner title and subtitle are required.' });
-      return;
-    }
-    const clean: Banner = {
-      id: (b.id || `banner-${Date.now()}`).replace(/[^a-zA-Z0-9_-]/g, '-'),
-      title: b.title.trim().slice(0, 120),
-      subtitle: b.subtitle.trim().slice(0, 240),
-      ctaLabel: (b.ctaLabel || 'Explore').trim().slice(0, 40),
-      targetCategory: b.targetCategory || '',
-      isActive: b.isActive !== false,
-      updatedAt: new Date().toISOString(),
-    };
-    upsertBannerRow(clean);
-    recordAuditLog(req, 'BANNER_SAVED', 'banner', clean.id, `Saved banner ${clean.title}`);
-    res.json({ ok: true });
-  });
+  app.post(
+    '/api/admin/banners',
+    asyncHandler(async (req: AdminRequest, res) => {
+      const store = getDataStore();
+      const b = req.body as Banner;
+      if (!b?.title?.trim() || !b?.subtitle?.trim()) {
+        res.status(400).json({ error: 'Banner title and subtitle are required.' });
+        return;
+      }
+      const clean: Banner = {
+        id: (b.id || `banner-${Date.now()}`).replace(/[^a-zA-Z0-9_-]/g, '-'),
+        title: b.title.trim().slice(0, 120),
+        subtitle: b.subtitle.trim().slice(0, 240),
+        ctaLabel: (b.ctaLabel || 'Explore').trim().slice(0, 40),
+        targetCategory: b.targetCategory || '',
+        isActive: b.isActive !== false,
+        updatedAt: new Date().toISOString(),
+      };
+      await store.upsertBannerRow(clean);
+      await recordAuditLog(req, 'BANNER_SAVED', 'banner', clean.id, `Saved banner ${clean.title}`);
+      res.json({ ok: true });
+    })
+  );
 
-  app.delete('/api/admin/banners/:id', (req: AdminRequest, res) => {
-    const id = String(req.params.id);
-    deleteBannerRow(id);
-    recordAuditLog(req, 'BANNER_DELETED', 'banner', id, `Deleted banner ${id}`);
-    res.json({ ok: true });
-  });
+  app.delete(
+    '/api/admin/banners/:id',
+    asyncHandler(async (req: AdminRequest, res) => {
+      const store = getDataStore();
+      const id = String(req.params.id);
+      await store.deleteBannerRow(id);
+      await recordAuditLog(req, 'BANNER_DELETED', 'banner', id, `Deleted banner ${id}`);
+      res.json({ ok: true });
+    })
+  );
 
-  app.post('/api/admin/settings/upi-qr', (req: AdminRequest, res) => {
-    uploadMemory.fields([
-      { name: 'qr', maxCount: 1 },
-      { name: 'file', maxCount: 1 },
-    ])(req, res, (uploadErr) => {
-      if (uploadErr) {
+  app.post(
+    '/api/admin/settings/upi-qr',
+    asyncHandler(async (req: AdminRequest, res) => {
+      try {
+        await new Promise<void>((resolve, reject) => {
+          uploadMemory.fields([
+            { name: 'qr', maxCount: 1 },
+            { name: 'file', maxCount: 1 },
+          ])(req, res, (err) => {
+            if (err) reject(err);
+            else resolve();
+          });
+        });
+      } catch (uploadErr) {
         const msg =
           uploadErr instanceof multer.MulterError && uploadErr.code === 'LIMIT_FILE_SIZE'
             ? 'UPI QR image must be 10 MB or smaller.'
@@ -2707,33 +3707,33 @@ async function startServer() {
       }
 
       try {
+        const store = getDataStore();
         const origName = path.basename(file.originalname || 'official-upi-qr.png').slice(0, 120);
-        const saved = saveUploadedImageFile(origName, file.buffer, 'brand', { allowSvg: false });
-        const check = verifyStoredImageReadable(saved.diskPath);
+        const check = verifyImageBufferReadable(file.buffer, origName);
         if (!check.readable) {
-          try {
-            fs.unlinkSync(saved.diskPath);
-          } catch {
-            // ignore
-          }
-          res.status(400).json({ error: check.error || 'UPI QR file could not be verified on disk.' });
+          res.status(400).json({ error: check.error || 'UPI QR file could not be verified.' });
           return;
         }
+        const saved = await storePublicImageAssetPersistent(origName, file.buffer, 'brand', {
+          allowSvg: false,
+        });
 
         const now = new Date().toISOString();
-        const currentSettings = getStoreSettingsRow();
-        saveStoreSettingsRow({
+        const currentSettings = await store.getStoreSettingsRow();
+        await store.saveStoreSettingsRow({
           ...currentSettings,
           upiQrUrl: saved.fileUrl,
           updatedAt: now,
         });
 
-        insertUploadedAsset({
+        await store.insertUploadedAsset({
           id: saved.id,
           filename: origName,
           mimeType: file.mimetype || `image/${saved.format}`,
           sizeBytes: check.sizeBytes,
           fileUrl: saved.fileUrl,
+          storageKey: saved.storageKey,
+          bucketType: saved.bucketType,
           kind: 'upi_qr',
           verified: true,
           verificationNote: check.summary,
@@ -2741,7 +3741,7 @@ async function startServer() {
           createdAt: now,
         });
 
-        recordAuditLog(
+        await recordAuditLog(
           req,
           'UPI_QR_UPDATED',
           'settings',
@@ -2761,437 +3761,669 @@ async function startServer() {
           error: err instanceof Error ? err.message : 'Invalid UPI QR image.',
         });
       }
-    });
-  });
+    })
+  );
 
-  app.delete('/api/admin/settings/upi-qr', (req: AdminRequest, res) => {
-    const current = getStoreSettingsRow();
-    saveStoreSettingsRow({
-      ...current,
-      upiQrUrl: '',
-      updatedAt: new Date().toISOString(),
-    });
-    recordAuditLog(req, 'UPI_QR_REMOVED', 'settings', 'store', 'Cleared official shop UPI QR code.');
-    res.json({ ok: true });
-  });
+  app.delete(
+    '/api/admin/settings/upi-qr',
+    asyncHandler(async (req: AdminRequest, res) => {
+      const store = getDataStore();
+      const current = await store.getStoreSettingsRow();
+      await store.saveStoreSettingsRow({
+        ...current,
+        upiQrUrl: '',
+        updatedAt: new Date().toISOString(),
+      });
+      await recordAuditLog(req, 'UPI_QR_REMOVED', 'settings', 'store', 'Cleared official shop UPI QR code.');
+      res.json({ ok: true });
+    })
+  );
 
-  app.put('/api/admin/settings', (req: AdminRequest, res) => {
-    const s = req.body as StoreSettings;
-    if (!s?.businessName?.trim() || !s?.address?.trim() || !s?.phone?.trim() || !s?.email?.trim()) {
-      res.status(400).json({ error: 'Business name, address, phone, and email are required.' });
-      return;
-    }
-    const existing = getStoreSettingsRow();
-    const rawQrUrl = typeof s.upiQrUrl === 'string' ? s.upiQrUrl.trim().slice(0, 500) : existing.upiQrUrl || '';
-    const cleanQrUrl =
-      rawQrUrl === '' || rawQrUrl.startsWith('/uploads/brand/') ? rawQrUrl : existing.upiQrUrl || '';
+  // Upload or remove Invoice Assets (Payment QR, Company Stamp, Authorized Signature)
+  const registerInvoiceAssetRoutes = (
+    slug: 'invoice-qr' | 'invoice-stamp' | 'invoice-signature',
+    fieldKey: 'invoiceQrUrl' | 'invoiceStampUrl' | 'invoiceSignatureUrl',
+    assetKind: UploadedMediaAsset['kind'],
+    label: string
+  ) => {
+    app.post(
+      `/api/admin/settings/${slug}`,
+      asyncHandler(async (req: AdminRequest, res) => {
+        try {
+          await new Promise<void>((resolve, reject) => {
+            uploadMemory.fields([{ name: 'file', maxCount: 1 }])(req, res, (err) => {
+              if (err) reject(err);
+              else resolve();
+            });
+          });
+        } catch (uploadErr) {
+          res.status(400).json({
+            error: uploadErr instanceof Error ? uploadErr.message : `${label} upload failed.`,
+          });
+          return;
+        }
 
-    const rawGst = Number(s.gstPercent);
-    const rawThreshold = Number(s.freeDeliveryThresholdInr);
-    const rawDelivery = Number(s.standardDeliveryFeeInr);
-    const clean: StoreSettings = {
-      businessName: s.businessName.trim().slice(0, 120),
-      contactPerson: (s.contactPerson || '').trim().slice(0, 100),
-      address: s.address.trim().slice(0, 240),
-      city: (s.city || 'Kadapa').trim().slice(0, 80),
-      state: (s.state || 'Andhra Pradesh').trim().slice(0, 80),
-      pinCode: (s.pinCode || '516001').trim().slice(0, 20),
-      phone: s.phone.trim().slice(0, 40),
-      secondaryPhone: (s.secondaryPhone || '').trim().slice(0, 40),
-      email: s.email.trim().slice(0, 120),
-      gstin: (s.gstin || '').trim().toUpperCase().slice(0, 30),
-      openingHours: (s.openingHours || 'Mon – Sat: 9:30 AM – 7:00 PM IST').trim().slice(0, 120),
-      gstPercent: Number.isFinite(rawGst) ? Math.max(0, Math.min(28, Math.round(rawGst * 100) / 100)) : existing.gstPercent,
-      freeDeliveryThresholdInr: Number.isFinite(rawThreshold)
-        ? Math.max(0, Math.min(10000000, Math.round(rawThreshold * 100) / 100))
-        : existing.freeDeliveryThresholdInr,
-      standardDeliveryFeeInr: Number.isFinite(rawDelivery)
-        ? Math.max(0, Math.min(100000, Math.round(rawDelivery * 100) / 100))
-        : existing.standardDeliveryFeeInr,
-      codEnabled: s.codEnabled !== false,
-      quoteRequestEnabled: s.quoteRequestEnabled !== false,
-      upiPaymentEnabled: s.upiPaymentEnabled !== false,
-      upiQrUrl: cleanQrUrl,
-      upiId: (s.upiId || '').trim().slice(0, 120),
-      isPlaceholderContact: false,
-      updatedAt: new Date().toISOString(),
-    };
-    saveStoreSettingsRow(clean);
-    recordAuditLog(req, 'STORE_SETTINGS_UPDATED', 'settings', 'store', 'Updated Kadapa store details, UPI QR settings & tax/delivery rules.');
-    res.json({ ok: true, settings: getStoreSettingsRow() });
-  });
+        const fileMap = (req.files as Record<string, Express.Multer.File[]> | undefined) || {};
+        const file = fileMap.file?.[0] || req.file;
+        if (!file || file.size === 0 || file.size > MAX_LOGO_BYTES) {
+          res.status(400).json({ error: `Upload a valid PNG or JPEG ${label} image (max 10 MB).` });
+          return;
+        }
 
-  app.put('/api/admin/website', (req: AdminRequest, res) => {
-    const w = req.body as WebsiteContent & { clearLogo?: boolean };
-    const existing = getWebsiteContentRow();
-    const defaultTheme: ThemeMode =
-      w.defaultTheme === 'light' || w.defaultTheme === 'dark' || w.defaultTheme === 'system'
-        ? w.defaultTheme
-        : 'system';
-    const nextLogoUrl =
-      typeof w.logoUrl === 'string' && w.logoUrl.trim()
-        ? w.logoUrl.trim().slice(0, 500)
-        : w.clearLogo
-        ? ''
-        : existing.logoUrl;
-    const clean: WebsiteContent = {
-      logoUrl: nextLogoUrl,
-      defaultTheme,
-      aboutHeading: (w.aboutHeading || 'About Tharun Scientific').trim().slice(0, 160),
-      aboutStory: (w.aboutStory || '').trim().slice(0, 4000),
-      aboutHighlights: (w.aboutHighlights || '').trim().slice(0, 2000),
-      faqs: Array.isArray(w.faqs) ? w.faqs.slice(0, 40) : [],
-      shippingPolicy: (w.shippingPolicy || '').trim().slice(0, 4000),
-      returnsPolicy: (w.returnsPolicy || '').trim().slice(0, 4000),
-      privacyPolicy: (w.privacyPolicy || '').trim().slice(0, 4000),
-      termsPolicy: (w.termsPolicy || '').trim().slice(0, 4000),
-      updatedAt: new Date().toISOString(),
-    };
-    saveWebsiteContentRow(clean);
-    recordAuditLog(req, 'WEBSITE_CONTENT_UPDATED', 'website_content', 'main', 'Updated logo, theme, About Us, FAQs, or Policies.');
-    res.json({ ok: true, websiteContent: clean });
-  });
-
-  app.put('/api/admin/ai', (req: AdminRequest, res) => {
-    const a = req.body as AiSettings;
-    const clean: AiSettings = {
-      enabled: Boolean(a.enabled),
-      customInstructions: (a.customInstructions || '').trim().slice(0, 2000),
-      strictVerifiedOnly: Boolean(a.strictVerifiedOnly),
-      updatedAt: new Date().toISOString(),
-    };
-    saveAiSettingsRow(clean);
-    recordAuditLog(
-      req,
-      'AI_SETTINGS_UPDATED',
-      'ai_settings',
-      'main',
-      `Enabled=${clean.enabled}, StrictVerifiedOnly=${clean.strictVerifiedOnly}`
+        try {
+          const store = getDataStore();
+          const origName = path.basename(file.originalname || `${slug}.png`).slice(0, 120);
+          const check = verifyImageBufferReadable(file.buffer, origName);
+          if (!check.readable) {
+            res.status(400).json({ error: check.error || `${label} file could not be verified.` });
+            return;
+          }
+          const saved = await storePublicImageAssetPersistent(origName, file.buffer, 'brand', {
+            allowSvg: false,
+          });
+          const now = new Date().toISOString();
+          const currentSettings = await store.getStoreSettingsRow();
+          await store.saveStoreSettingsRow({
+            ...currentSettings,
+            [fieldKey]: saved.fileUrl,
+            updatedAt: now,
+          });
+          await store.insertUploadedAsset({
+            id: saved.id,
+            filename: origName,
+            mimeType: file.mimetype || `image/${saved.format}`,
+            sizeBytes: check.sizeBytes,
+            fileUrl: saved.fileUrl,
+            storageKey: saved.storageKey,
+            bucketType: saved.bucketType,
+            kind: assetKind,
+            verified: true,
+            verificationNote: check.summary,
+            uploadedBy: req.adminUser?.email || 'admin',
+            createdAt: now,
+          });
+          await recordAuditLog(
+            req,
+            `${slug.toUpperCase().replace(/-/g, '_')}_UPDATED`,
+            'settings',
+            'store',
+            `Uploaded ${label} ${origName} -> ${saved.fileUrl}`
+          );
+          res.json({
+            ok: true,
+            fileUrl: saved.fileUrl,
+            filename: origName,
+            sizeBytes: check.sizeBytes,
+            verificationSummary: check.summary,
+          });
+        } catch (err) {
+          res.status(400).json({ error: err instanceof Error ? err.message : `Invalid ${label} image.` });
+        }
+      })
     );
-    res.json({ ok: true, aiSettings: clean });
-  });
 
-  app.patch('/api/admin/ai/questions/:id', (req: AdminRequest, res) => {
-    const id = String(req.params.id);
-    const { status } = req.body as { status?: 'open' | 'resolved' };
-    resolveUnansweredQuestion(id, status === 'resolved' ? 'resolved' : 'open');
-    recordAuditLog(req, 'AI_QUESTION_UPDATED', 'ai_question', id, `Status -> ${status}`);
-    res.json({ ok: true });
-  });
+    app.delete(
+      `/api/admin/settings/${slug}`,
+      asyncHandler(async (req: AdminRequest, res) => {
+        const store = getDataStore();
+        const current = await store.getStoreSettingsRow();
+        await store.saveStoreSettingsRow({
+          ...current,
+          [fieldKey]: '',
+          updatedAt: new Date().toISOString(),
+        });
+        await recordAuditLog(
+          req,
+          `${slug.toUpperCase().replace(/-/g, '_')}_REMOVED`,
+          'settings',
+          'store',
+          `Cleared ${label}.`
+        );
+        res.json({ ok: true });
+      })
+    );
+  };
+
+  registerInvoiceAssetRoutes('invoice-qr', 'invoiceQrUrl', 'upi_qr', 'Invoice Payment QR');
+  registerInvoiceAssetRoutes('invoice-stamp', 'invoiceStampUrl', 'invoice_stamp', 'Company Stamp');
+  registerInvoiceAssetRoutes(
+    'invoice-signature',
+    'invoiceSignatureUrl',
+    'invoice_signature',
+    'Authorized Signature'
+  );
+
+  app.put(
+    '/api/admin/settings',
+    asyncHandler(async (req: AdminRequest, res) => {
+      const store = getDataStore();
+      const s = req.body as StoreSettings;
+      if (!s?.businessName?.trim() || !s?.address?.trim() || !s?.phone?.trim() || !s?.email?.trim()) {
+        res.status(400).json({ error: 'Business name, address, phone, and email are required.' });
+        return;
+      }
+      const existing = await store.getStoreSettingsRow();
+      const sanitizeAssetUrl = (incoming: unknown, fallback: string) => {
+        if (typeof incoming !== 'string') return fallback;
+        const trimmed = incoming.trim().slice(0, 500);
+        if (
+          trimmed === '' ||
+          trimmed.startsWith('/uploads/brand/') ||
+          trimmed.startsWith('/assets/invoice/') ||
+          isTrustedPublicR2Url(trimmed)
+        ) {
+          return trimmed;
+        }
+        return fallback;
+      };
+
+      const cleanQrUrl = sanitizeAssetUrl(s.upiQrUrl, existing.upiQrUrl || '');
+      const cleanInvoiceQrUrl = sanitizeAssetUrl(s.invoiceQrUrl, existing.invoiceQrUrl || '');
+      const cleanInvoiceStampUrl = sanitizeAssetUrl(s.invoiceStampUrl, existing.invoiceStampUrl || '');
+      const cleanInvoiceSignatureUrl = sanitizeAssetUrl(
+        s.invoiceSignatureUrl,
+        existing.invoiceSignatureUrl || ''
+      );
+
+      const rawGst = Number(s.gstPercent);
+      const rawThreshold = Number(s.freeDeliveryThresholdInr);
+      const rawDelivery = Number(s.standardDeliveryFeeInr);
+      const clean: StoreSettings = {
+        businessName: s.businessName.trim().slice(0, 120),
+        contactPerson: (s.contactPerson || '').trim().slice(0, 100),
+        address: s.address.trim().slice(0, 240),
+        city: (s.city || 'Kadapa').trim().slice(0, 80),
+        state: (s.state || 'Andhra Pradesh').trim().slice(0, 80),
+        pinCode: (s.pinCode || '516001').trim().slice(0, 20),
+        phone: s.phone.trim().slice(0, 40),
+        secondaryPhone: (s.secondaryPhone || '').trim().slice(0, 40),
+        email: s.email.trim().slice(0, 120),
+        gstin: (s.gstin || '').trim().toUpperCase().slice(0, 30),
+        openingHours: (s.openingHours || 'Mon – Sat: 9:30 AM – 7:00 PM IST').trim().slice(0, 120),
+        gstPercent: Number.isFinite(rawGst)
+          ? Math.max(0, Math.min(28, Math.round(rawGst * 100) / 100))
+          : existing.gstPercent,
+        freeDeliveryThresholdInr: Number.isFinite(rawThreshold)
+          ? Math.max(0, Math.min(10000000, Math.round(rawThreshold * 100) / 100))
+          : existing.freeDeliveryThresholdInr,
+        standardDeliveryFeeInr: Number.isFinite(rawDelivery)
+          ? Math.max(0, Math.min(100000, Math.round(rawDelivery * 100) / 100))
+          : existing.standardDeliveryFeeInr,
+        codEnabled: s.codEnabled !== false,
+        quoteRequestEnabled: s.quoteRequestEnabled !== false,
+        upiPaymentEnabled: s.upiPaymentEnabled !== false,
+        upiQrUrl: cleanQrUrl,
+        upiId: (s.upiId || '').trim().slice(0, 120),
+        bankName: (s.bankName ?? existing.bankName ?? '').trim().slice(0, 140),
+        bankAccountNumber: (s.bankAccountNumber ?? existing.bankAccountNumber ?? '').trim().slice(0, 60),
+        bankIfsc: (s.bankIfsc ?? existing.bankIfsc ?? '').trim().toUpperCase().slice(0, 30),
+        invoiceTerms: (s.invoiceTerms ?? existing.invoiceTerms ?? 'Thanks for doing business with us!')
+          .trim()
+          .slice(0, 600),
+        invoiceQrUrl: cleanInvoiceQrUrl,
+        invoiceStampUrl: cleanInvoiceStampUrl,
+        invoiceSignatureUrl: cleanInvoiceSignatureUrl,
+        isPlaceholderContact: false,
+        updatedAt: new Date().toISOString(),
+      };
+      await store.saveStoreSettingsRow(clean);
+      await recordAuditLog(
+        req,
+        'STORE_SETTINGS_UPDATED',
+        'settings',
+        'store',
+        'Updated Kadapa store details, bank/invoice settings, UPI QR & tax/delivery rules.'
+      );
+      res.json({ ok: true, settings: await store.getStoreSettingsRow() });
+    })
+  );
+
+  app.put(
+    '/api/admin/website',
+    asyncHandler(async (req: AdminRequest, res) => {
+      const store = getDataStore();
+      const w = req.body as WebsiteContent & { clearLogo?: boolean };
+      const existing = await store.getWebsiteContentRow();
+      const defaultTheme: ThemeMode =
+        w.defaultTheme === 'light' || w.defaultTheme === 'dark' || w.defaultTheme === 'system'
+          ? w.defaultTheme
+          : 'system';
+      const nextLogoUrl =
+        typeof w.logoUrl === 'string' && w.logoUrl.trim()
+          ? w.logoUrl.trim().slice(0, 500)
+          : w.clearLogo
+          ? ''
+          : existing.logoUrl;
+      const clean: WebsiteContent = {
+        logoUrl: nextLogoUrl,
+        defaultTheme,
+        aboutHeading: (w.aboutHeading || 'About Tharun Scientific').trim().slice(0, 160),
+        aboutStory: (w.aboutStory || '').trim().slice(0, 4000),
+        aboutHighlights: (w.aboutHighlights || '').trim().slice(0, 2000),
+        faqs: Array.isArray(w.faqs) ? w.faqs.slice(0, 40) : [],
+        shippingPolicy: (w.shippingPolicy || '').trim().slice(0, 4000),
+        returnsPolicy: (w.returnsPolicy || '').trim().slice(0, 4000),
+        privacyPolicy: (w.privacyPolicy || '').trim().slice(0, 4000),
+        termsPolicy: (w.termsPolicy || '').trim().slice(0, 4000),
+        updatedAt: new Date().toISOString(),
+      };
+      await store.saveWebsiteContentRow(clean);
+      await recordAuditLog(
+        req,
+        'WEBSITE_CONTENT_UPDATED',
+        'website_content',
+        'main',
+        'Updated logo, theme, About Us, FAQs, or Policies.'
+      );
+      res.json({ ok: true, websiteContent: clean });
+    })
+  );
+
+  app.put(
+    '/api/admin/ai',
+    asyncHandler(async (req: AdminRequest, res) => {
+      const store = getDataStore();
+      const a = req.body as AiSettings;
+      const clean: AiSettings = {
+        enabled: Boolean(a.enabled),
+        customInstructions: (a.customInstructions || '').trim().slice(0, 2000),
+        strictVerifiedOnly: Boolean(a.strictVerifiedOnly),
+        updatedAt: new Date().toISOString(),
+      };
+      await store.saveAiSettingsRow(clean);
+      await recordAuditLog(
+        req,
+        'AI_SETTINGS_UPDATED',
+        'ai_settings',
+        'main',
+        `Enabled=${clean.enabled}, StrictVerifiedOnly=${clean.strictVerifiedOnly}`
+      );
+      res.json({ ok: true, aiSettings: clean });
+    })
+  );
+
+  app.patch(
+    '/api/admin/ai/questions/:id',
+    asyncHandler(async (req: AdminRequest, res) => {
+      const store = getDataStore();
+      const id = String(req.params.id);
+      const { status } = req.body as { status?: 'open' | 'resolved' };
+      await store.resolveUnansweredQuestion(id, status === 'resolved' ? 'resolved' : 'open');
+      await recordAuditLog(req, 'AI_QUESTION_UPDATED', 'ai_question', id, `Status -> ${status}`);
+      res.json({ ok: true });
+    })
+  );
 
   // ==========================================
   // ADMIN PHYSICAL INVENTORY LEDGER & STOCK IMPORT APIs
   // ==========================================
-  app.get('/api/admin/inventory', (req: AdminRequest, res) => {
-    const productId = typeof req.query.productId === 'string' ? req.query.productId.trim() : undefined;
-    const limit = typeof req.query.limit === 'string' ? Number(req.query.limit) : 200;
-    res.json({
-      inventory: listInventoryWithProducts(),
-      summary: getInventorySummary(),
-      movements: listStockMovements(Number.isFinite(limit) ? limit : 200, productId),
-      importBatches: listRecentInventoryImportBatches(),
-    });
-  });
-
-  app.post('/api/admin/inventory/adjust', (req: AdminRequest, res) => {
-    const { productId, sku, barcode, identifier: bodyIdentifier, operation, quantity, minThreshold, reason } = req.body as {
-      productId?: string;
-      sku?: string;
-      barcode?: string;
-      identifier?: string;
-      operation?: InventoryOperation;
-      quantity?: number;
-      minThreshold?: number;
-      reason?: string;
-    };
-
-    const identifier = (bodyIdentifier || productId || sku || barcode || '').trim();
-    if (!identifier) {
-      res.status(400).json({ error: 'Product ID, SKU, or barcode is required.' });
-      return;
-    }
-    if (!operation || !['stock_in', 'stock_out', 'set_quantity', 'set_threshold'].includes(operation)) {
-      res.status(400).json({ error: 'Valid operation (stock_in, stock_out, set_quantity, set_threshold) is required.' });
-      return;
-    }
-
-    try {
-      const result = applyInventoryMutation({
-        productIdOrSku: identifier,
-        operation,
-        quantity: Number(quantity),
-        minThreshold: minThreshold !== undefined ? Number(minThreshold) : undefined,
-        reason: reason || `Manual ${operation.replace('_', ' ')} update`,
-        source: 'manual',
-        performedBy: req.adminUser?.email || 'admin',
-      });
-
-      recordAuditLog(
-        req,
-        'INVENTORY_UPDATED',
-        'inventory',
-        result.item.sku,
-        `${operation}: ${result.movement.previousAvailable} -> ${result.movement.newAvailable} avail (${result.movement.reason})`
-      );
-
+  app.get(
+    '/api/admin/inventory',
+    asyncHandler(async (req: AdminRequest, res) => {
+      const productId =
+        typeof req.query.productId === 'string' ? req.query.productId.trim() : undefined;
+      const limit = typeof req.query.limit === 'string' ? Number(req.query.limit) : 200;
+      const [inventory, summary, movements, importBatches] = await Promise.all([
+        listInventoryWithProducts(),
+        getInventorySummary(),
+        listStockMovements(Number.isFinite(limit) ? limit : 200, productId),
+        listRecentInventoryImportBatches(),
+      ]);
       res.json({
-        ok: true,
-        item: result.item,
-        movement: result.movement,
-        summary: getInventorySummary(),
+        inventory,
+        summary,
+        movements,
+        importBatches,
       });
-    } catch (err) {
-      if (err instanceof InventoryError) {
-        res.status(err.status).json({ error: err.message });
+    })
+  );
+
+  app.post(
+    '/api/admin/inventory/adjust',
+    asyncHandler(async (req: AdminRequest, res) => {
+      const {
+        productId,
+        sku,
+        barcode,
+        identifier: bodyIdentifier,
+        operation,
+        quantity,
+        minThreshold,
+        reason,
+      } = req.body as {
+        productId?: string;
+        sku?: string;
+        barcode?: string;
+        identifier?: string;
+        operation?: InventoryOperation;
+        quantity?: number;
+        minThreshold?: number;
+        reason?: string;
+      };
+
+      const identifier = (bodyIdentifier || productId || sku || barcode || '').trim();
+      if (!identifier) {
+        res.status(400).json({ error: 'Product ID, SKU, or barcode is required.' });
         return;
       }
-      res.status(500).json({ error: err instanceof Error ? err.message : 'Inventory update failed.' });
-    }
-  });
+      if (!operation || !['stock_in', 'stock_out', 'set_quantity', 'set_threshold'].includes(operation)) {
+        res.status(400).json({
+          error: 'Valid operation (stock_in, stock_out, set_quantity, set_threshold) is required.',
+        });
+        return;
+      }
+
+      try {
+        const result = await applyInventoryMutation({
+          productIdOrSku: identifier,
+          operation,
+          quantity: Number(quantity),
+          minThreshold: minThreshold !== undefined ? Number(minThreshold) : undefined,
+          reason: reason || `Manual ${operation.replace('_', ' ')} update`,
+          source: 'manual',
+          performedBy: req.adminUser?.email || 'admin',
+        });
+
+        await recordAuditLog(
+          req,
+          'INVENTORY_UPDATED',
+          'inventory',
+          result.item.sku,
+          `${operation}: ${result.movement.previousAvailable} -> ${result.movement.newAvailable} avail (${result.movement.reason})`
+        );
+
+        res.json({
+          ok: true,
+          item: result.item,
+          movement: result.movement,
+          summary: await getInventorySummary(),
+        });
+      } catch (err) {
+        if (err instanceof InventoryError) {
+          res.status(err.status).json({ error: err.message });
+          return;
+        }
+        res.status(500).json({ error: err instanceof Error ? err.message : 'Inventory update failed.' });
+      }
+    })
+  );
 
   // Barcode Management System: Lookup, Generate, and Printable Code 128 Sticker PDF
-  app.get('/api/admin/barcodes/lookup/:code', (req: AdminRequest, res) => {
-    const code = decodeURIComponent(String(req.params.code || '')).trim();
-    if (!code) {
-      res.status(400).json({ error: 'Barcode or SKU code is required.' });
-      return;
-    }
-    const product = findProductByIdentifier(code);
-    const item = getInventoryByProductOrSku(code);
-    if (!product || !item) {
-      res.status(404).json({ error: `No product found matching barcode or SKU "${code}".` });
-      return;
-    }
-    res.json({ ok: true, product, item });
-  });
-
-  app.post('/api/admin/barcodes/generate', (req: AdminRequest, res) => {
-    const { productIds, forceRegenerate } = (req.body || {}) as {
-      productIds?: string[];
-      forceRegenerate?: boolean;
-    };
-
-    try {
-      const stats = ensureAllProductsHaveSkusAndBarcodes();
-      let regeneratedCount = 0;
-
-      if (forceRegenerate && Array.isArray(productIds) && productIds.length > 0) {
-        db.exec('BEGIN IMMEDIATE');
-        try {
-          const updateStmt = db.prepare('UPDATE products SET barcode = ? WHERE id = ?');
-          for (const rawId of productIds.slice(0, 200)) {
-            const existing = getProductById(String(rawId));
-            if (!existing) continue;
-            const nextBc = generateUniqueCode128Barcode();
-            updateStmt.run(nextBc, existing.id);
-            regeneratedCount += 1;
-          }
-          db.exec('COMMIT');
-        } catch (err) {
-          try {
-            db.exec('ROLLBACK');
-          } catch {
-            // ignore
-          }
-          throw err;
-        }
+  app.get(
+    '/api/admin/barcodes/lookup/:code',
+    asyncHandler(async (req: AdminRequest, res) => {
+      const store = getDataStore();
+      const code = decodeURIComponent(String(req.params.code || '')).trim();
+      if (!code) {
+        res.status(400).json({ error: 'Barcode or SKU code is required.' });
+        return;
       }
+      const [product, item] = await Promise.all([
+        store.findProductByIdentifier(code),
+        getInventoryByProductOrSku(code),
+      ]);
+      if (!product || !item) {
+        res.status(404).json({ error: `No product found matching barcode or SKU "${code}".` });
+        return;
+      }
+      res.json({ ok: true, product, item });
+    })
+  );
 
-      const totalGenerated = stats.generatedBarcodes + regeneratedCount;
-      recordAuditLog(
-        req,
-        'BARCODES_GENERATED',
-        'product',
-        'bulk',
-        `Generated ${totalGenerated} Code 128 barcode(s) and ${stats.generatedSkus} SKU(s)`
-      );
+  app.post(
+    '/api/admin/barcodes/generate',
+    asyncHandler(async (req: AdminRequest, res) => {
+      const store = getDataStore();
+      const { productIds, forceRegenerate } = (req.body || {}) as {
+        productIds?: string[];
+        forceRegenerate?: boolean;
+      };
 
-      res.json({
-        ok: true,
-        generatedBarcodes: totalGenerated,
-        generatedSkus: stats.generatedSkus,
-        products: listProducts(),
-        inventory: listInventoryWithProducts(),
-      });
-    } catch (err) {
-      res.status(500).json({
-        error: err instanceof Error ? err.message : 'Failed to generate barcodes.',
-      });
-    }
-  });
+      try {
+        const stats = await store.ensureAllProductsHaveSkusAndBarcodes();
+        let regeneratedCount = 0;
 
-  app.post('/api/admin/barcodes/print', async (req: AdminRequest, res) => {
-    const body = (req.body || {}) as {
-      items?: Array<{ productId: string; copies?: number }>;
-      layout?: BarcodeLabelLayout;
-    };
-
-    const requestedItems = Array.isArray(body.items) ? body.items : [];
-    if (requestedItems.length === 0) {
-      res.status(400).json({ error: 'Select at least one product to print barcode labels.' });
-      return;
-    }
-
-    const layout: BarcodeLabelLayout =
-      body.layout === 'single_sticker' ? 'single_sticker' : 'a4_sheet';
-
-    try {
-      ensureAllProductsHaveSkusAndBarcodes();
-      const printable: PrintableBarcodeItem[] = [];
-
-      for (const entry of requestedItems.slice(0, 200)) {
-        const prod = getProductById(String(entry.productId || ''));
-        if (!prod) continue;
-        let barcode = normalizeBarcodeString(prod.barcode || '');
-        if (!barcode) {
-          barcode = generateUniqueCode128Barcode();
-          db.prepare('UPDATE products SET barcode = ? WHERE id = ?').run(barcode, prod.id);
+        if (forceRegenerate && Array.isArray(productIds) && productIds.length > 0) {
+          regeneratedCount = await store.regenerateProductBarcodes(
+            productIds.slice(0, 200).map((id) => String(id))
+          );
         }
-        printable.push({
-          productId: prod.id,
-          name: prod.name,
-          sku: prod.sku,
-          barcode,
-          packagingSize: prod.packagingSize,
-          priceInr: prod.priceInr,
-          copies: Math.min(200, Math.max(1, Math.floor(Number(entry.copies) || 1))),
+
+        const totalGenerated = stats.generatedBarcodes + regeneratedCount;
+        await recordAuditLog(
+          req,
+          'BARCODES_GENERATED',
+          'product',
+          'bulk',
+          `Generated ${totalGenerated} Code 128 barcode(s) and ${stats.generatedSkus} SKU(s)`
+        );
+
+        const [products, inventory] = await Promise.all([
+          store.listProducts(),
+          listInventoryWithProducts(),
+        ]);
+
+        res.json({
+          ok: true,
+          generatedBarcodes: totalGenerated,
+          generatedSkus: stats.generatedSkus,
+          products,
+          inventory,
+        });
+      } catch (err) {
+        res.status(500).json({
+          error: err instanceof Error ? err.message : 'Failed to generate barcodes.',
         });
       }
+    })
+  );
 
-      if (printable.length === 0) {
-        res.status(404).json({ error: 'No matching products found to print barcode labels.' });
+  app.post(
+    '/api/admin/barcodes/print',
+    asyncHandler(async (req: AdminRequest, res) => {
+      const store = getDataStore();
+      const body = (req.body || {}) as {
+        items?: Array<{ productId: string; copies?: number }>;
+        layout?: BarcodeLabelLayout;
+      };
+
+      const requestedItems = Array.isArray(body.items) ? body.items : [];
+      if (requestedItems.length === 0) {
+        res.status(400).json({ error: 'Select at least one product to print barcode labels.' });
         return;
       }
 
-      const pdfBytes = await buildBarcodeLabelsPdf(printable, layout);
-      const totalStickers = printable.reduce((acc, item) => acc + item.copies, 0);
+      const layout: BarcodeLabelLayout =
+        body.layout === 'single_sticker' ? 'single_sticker' : 'a4_sheet';
 
-      recordAuditLog(
-        req,
-        'BARCODE_LABELS_PRINTED',
-        'product',
-        printable.length === 1 ? printable[0].sku : 'bulk',
-        `Generated ${totalStickers} Code 128 label(s) for ${printable.length} product(s) [${layout}]`
-      );
+      try {
+        await store.ensureAllProductsHaveSkusAndBarcodes();
+        const printable: PrintableBarcodeItem[] = [];
 
-      res.setHeader('Content-Type', 'application/pdf');
-      res.setHeader(
-        'Content-Disposition',
-        `inline; filename="tharun-barcodes-${layout === 'single_sticker' ? 'sticker' : 'sheet'}.pdf"`
-      );
-      res.send(Buffer.from(pdfBytes));
-    } catch (err) {
-      res.status(500).json({
-        error: err instanceof Error ? err.message : 'Unable to generate barcode label PDF.',
-      });
-    }
-  });
+        for (const entry of requestedItems.slice(0, 200)) {
+          const prod = await store.getProductById(String(entry.productId || ''));
+          if (!prod) continue;
+          let barcode = normalizeBarcodeString(prod.barcode || '');
+          if (!barcode) {
+            barcode = await store.generateUniqueCode128Barcode();
+            await store.upsertProductRow({
+              ...prod,
+              barcode,
+              updatedAt: new Date().toISOString(),
+            });
+          }
+          printable.push({
+            productId: prod.id,
+            name: prod.name,
+            sku: prod.sku,
+            barcode,
+            packagingSize: prod.packagingSize,
+            priceInr: prod.priceInr,
+            copies: Math.min(200, Math.max(1, Math.floor(Number(entry.copies) || 1))),
+          });
+        }
 
-  // Quick Offline Sale / Counter Returns & Mistake Corrections (Uses shared inventory DB)
-  app.get('/api/admin/offline-sales', (_req: AdminRequest, res) => {
-    res.json({
-      offlineSales: listOfflineSales(200),
-      summary: getInventorySummary(),
-    });
-  });
+        if (printable.length === 0) {
+          res.status(404).json({ error: 'No matching products found to print barcode labels.' });
+          return;
+        }
 
-  app.post('/api/admin/offline-sales', (req: AdminRequest, res) => {
-    const body = req.body as {
-      productId?: string;
-      sku?: string;
-      barcode?: string;
-      identifier?: string;
-      transactionType?: OfflineSaleTransactionType;
-      quantity?: number;
-      correctionDirection?: 'add' | 'deduct';
-      paymentMode?: OfflinePaymentMode;
-      reason?: string;
-      customerNote?: string;
-      relatedSaleId?: string;
-    };
+        const pdfBytes = await buildBarcodeLabelsPdf(printable, layout);
+        const totalStickers = printable.reduce((acc, item) => acc + item.copies, 0);
 
-    const identifier = (
-      body.identifier ||
-      body.productId ||
-      body.sku ||
-      body.barcode ||
-      ''
-    ).trim();
-    if (!identifier) {
-      res.status(400).json({ error: 'Select a product by name, SKU, or barcode.' });
-      return;
-    }
+        await recordAuditLog(
+          req,
+          'BARCODE_LABELS_PRINTED',
+          'product',
+          printable.length === 1 ? printable[0].sku : 'bulk',
+          `Generated ${totalStickers} Code 128 label(s) for ${printable.length} product(s) [${layout}]`
+        );
 
-    const txType: OfflineSaleTransactionType =
-      body.transactionType === 'return' || body.transactionType === 'correction'
-        ? body.transactionType
-        : 'sale';
+        res.setHeader('Content-Type', 'application/pdf');
+        res.setHeader(
+          'Content-Disposition',
+          `inline; filename="tharun-barcodes-${layout === 'single_sticker' ? 'sticker' : 'sheet'}.pdf"`
+        );
+        res.send(Buffer.from(pdfBytes));
+      } catch (err) {
+        res.status(500).json({
+          error: err instanceof Error ? err.message : 'Unable to generate barcode label PDF.',
+        });
+      }
+    })
+  );
 
-    const paymentMode: OfflinePaymentMode =
-      body.paymentMode === 'upi' || body.paymentMode === 'card' || body.paymentMode === 'adjustment'
-        ? body.paymentMode
-        : 'cash';
-
-    const claimed = getClaimedAdminAccount();
-    const adminEmail = req.adminUser?.email || 'admin';
-    const adminUsername = claimed?.username || '';
-
-    try {
-      const result = recordOfflineSaleOrAdjustmentTransaction({
-        productIdOrSkuOrBarcode: identifier,
-        transactionType: txType,
-        quantity: Number(body.quantity),
-        correctionDirection: body.correctionDirection === 'deduct' ? 'deduct' : 'add',
-        paymentMode,
-        reason: body.reason || '',
-        customerNote: body.customerNote || '',
-        relatedSaleId: body.relatedSaleId || '',
-        adminEmail,
-        adminUsername,
-      });
-
-      const actionLabel =
-        txType === 'sale'
-          ? 'OFFLINE_SALE_RECORDED'
-          : txType === 'return'
-          ? 'OFFLINE_RETURN_RECORDED'
-          : 'OFFLINE_STOCK_CORRECTION';
-
-      recordAuditLog(
-        req,
-        actionLabel,
-        'offline_sale',
-        result.saleRecord.receiptNumber,
-        `${result.saleRecord.productName} (${result.saleRecord.sku}) qty:${result.saleRecord.quantity} stock:${result.saleRecord.previousAvailable}->${result.saleRecord.newAvailable} (${result.saleRecord.reason})`
-      );
-
+  // Quick Offline Sale / Counter Returns & Mistake Corrections (Uses shared inventory ledger)
+  app.get(
+    '/api/admin/offline-sales',
+    asyncHandler(async (_req: AdminRequest, res) => {
+      const store = getDataStore();
+      const [offlineSales, summary] = await Promise.all([
+        store.listOfflineSales(200),
+        getInventorySummary(),
+      ]);
       res.json({
-        ok: true,
-        saleRecord: result.saleRecord,
-        item: result.item,
-        movement: result.movement,
-        summary: getInventorySummary(),
-        offlineSales: listOfflineSales(200),
+        offlineSales,
+        summary,
       });
-    } catch (err) {
-      if (err instanceof InventoryError) {
-        res.status(err.status).json({ error: err.message });
+    })
+  );
+
+  app.post(
+    '/api/admin/offline-sales',
+    asyncHandler(async (req: AdminRequest, res) => {
+      const store = getDataStore();
+      const body = req.body as {
+        productId?: string;
+        sku?: string;
+        barcode?: string;
+        identifier?: string;
+        transactionType?: OfflineSaleTransactionType;
+        quantity?: number;
+        correctionDirection?: 'add' | 'deduct';
+        paymentMode?: OfflinePaymentMode;
+        reason?: string;
+        customerNote?: string;
+        relatedSaleId?: string;
+      };
+
+      const identifier = (
+        body.identifier ||
+        body.productId ||
+        body.sku ||
+        body.barcode ||
+        ''
+      ).trim();
+      if (!identifier) {
+        res.status(400).json({ error: 'Select a product by name, SKU, or barcode.' });
         return;
       }
-      res.status(500).json({
-        error: err instanceof Error ? err.message : 'Unable to record offline sale transaction.',
-      });
-    }
-  });
 
-  app.post('/api/admin/inventory/import/preview', (req: AdminRequest, res) => {
-    uploadMemory.single('file')(req, res, (uploadErr) => {
-      if (uploadErr) {
+      const txType: OfflineSaleTransactionType =
+        body.transactionType === 'return' || body.transactionType === 'correction'
+          ? body.transactionType
+          : 'sale';
+
+      const paymentMode: OfflinePaymentMode =
+        body.paymentMode === 'upi' || body.paymentMode === 'card' || body.paymentMode === 'adjustment'
+          ? body.paymentMode
+          : 'cash';
+
+      const claimed = await getClaimedAdminAccount();
+      const adminEmail = req.adminUser?.email || 'admin';
+      const adminUsername = claimed?.username || '';
+
+      try {
+        const result = await recordOfflineSaleOrAdjustmentTransaction({
+          productIdOrSkuOrBarcode: identifier,
+          transactionType: txType,
+          quantity: Number(body.quantity),
+          correctionDirection: body.correctionDirection === 'deduct' ? 'deduct' : 'add',
+          paymentMode,
+          reason: body.reason || '',
+          customerNote: body.customerNote || '',
+          relatedSaleId: body.relatedSaleId || '',
+          adminEmail,
+          adminUsername,
+        });
+
+        const actionLabel =
+          txType === 'sale'
+            ? 'OFFLINE_SALE_RECORDED'
+            : txType === 'return'
+            ? 'OFFLINE_RETURN_RECORDED'
+            : 'OFFLINE_STOCK_CORRECTION';
+
+        await recordAuditLog(
+          req,
+          actionLabel,
+          'offline_sale',
+          result.saleRecord.receiptNumber,
+          `${result.saleRecord.productName} (${result.saleRecord.sku}) qty:${result.saleRecord.quantity} stock:${result.saleRecord.previousAvailable}->${result.saleRecord.newAvailable} (${result.saleRecord.reason})`
+        );
+
+        const [summary, offlineSales] = await Promise.all([
+          getInventorySummary(),
+          store.listOfflineSales(200),
+        ]);
+
+        res.json({
+          ok: true,
+          saleRecord: result.saleRecord,
+          item: result.item,
+          movement: result.movement,
+          summary,
+          offlineSales,
+        });
+      } catch (err) {
+        if (err instanceof InventoryError) {
+          res.status(err.status).json({ error: err.message });
+          return;
+        }
+        res.status(500).json({
+          error: err instanceof Error ? err.message : 'Unable to record offline sale transaction.',
+        });
+      }
+    })
+  );
+
+  app.post(
+    '/api/admin/inventory/import/preview',
+    asyncHandler(async (req: AdminRequest, res) => {
+      try {
+        await new Promise<void>((resolve, reject) => {
+          uploadMemory.single('file')(req, res, (err) => {
+            if (err) reject(err);
+            else resolve();
+          });
+        });
+      } catch (uploadErr) {
         res.status(400).json({
           error: uploadErr instanceof Error ? uploadErr.message : 'Spreadsheet upload failed.',
         });
         return;
       }
+
       const file = req.file;
       if (!file) {
         res.status(400).json({ error: 'Select a CSV or Excel (.xlsx, .xls, .csv) stock file.' });
@@ -3209,7 +4441,7 @@ async function startServer() {
         defaultOpRaw === 'stock_out' || defaultOpRaw === 'set_quantity' ? defaultOpRaw : 'stock_in';
 
       try {
-        const preview = previewStockImportSpreadsheet(file.buffer, origName, defaultOp);
+        const preview = await previewStockImportSpreadsheet(file.buffer, origName, defaultOp);
         res.json({
           ok: true,
           filename: origName,
@@ -3220,58 +4452,66 @@ async function startServer() {
           error: err instanceof Error ? err.message : 'Unable to parse stock spreadsheet.',
         });
       }
-    });
-  });
+    })
+  );
 
-  app.post('/api/admin/inventory/import/commit', (req: AdminRequest, res) => {
-    const { fileHash, filename, rows } = req.body as {
-      fileHash?: string;
-      filename?: string;
-      rows?: StockImportPreviewRow[];
-    };
-    if (!fileHash || !Array.isArray(rows) || rows.length === 0) {
-      res.status(400).json({ error: 'Import file hash and validated stock rows are required.' });
-      return;
-    }
-
-    try {
-      const committed = commitStockImportRows({
-        fileHash,
-        filename: filename || 'stock-import.csv',
-        rows,
-        performedBy: req.adminUser?.email || 'admin',
-      });
-      recordAuditLog(
-        req,
-        'INVENTORY_BATCH_IMPORTED',
-        'inventory_import',
-        committed.batchId,
-        `Imported ${committed.updatedCount} stock movements from ${filename || 'spreadsheet'}`
-      );
-      res.json({
-        ok: true,
-        ...committed,
-        summary: getInventorySummary(),
-      });
-    } catch (err) {
-      if (err instanceof InventoryError) {
-        res.status(err.status).json({ error: err.message });
+  app.post(
+    '/api/admin/inventory/import/commit',
+    asyncHandler(async (req: AdminRequest, res) => {
+      const { fileHash, filename, rows } = req.body as {
+        fileHash?: string;
+        filename?: string;
+        rows?: StockImportPreviewRow[];
+      };
+      if (!fileHash || !Array.isArray(rows) || rows.length === 0) {
+        res.status(400).json({ error: 'Import file hash and validated stock rows are required.' });
         return;
       }
-      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to commit stock import.' });
-    }
-  });
 
-  app.get('/api/admin/inventory/template', (_req: AdminRequest, res) => {
-    const items = listInventoryWithProducts().slice(0, 3);
-    const headers = ['SKU', 'Operation', 'Quantity', 'MinThreshold', 'Reason'];
-    const sampleRows = items.map((item) =>
-      [item.sku, 'stock_in', '10', String(item.minThreshold), 'Supplier restock'].map(csvEscape).join(',')
-    );
-    res.setHeader('Content-Type', 'text/csv;charset=utf-8');
-    res.setHeader('Content-Disposition', 'attachment; filename="tharun-stock-import-template.csv"');
-    res.send([headers.join(','), ...sampleRows].join('\n'));
-  });
+      try {
+        const committed = await commitStockImportRows({
+          fileHash,
+          filename: filename || 'stock-import.csv',
+          rows,
+          performedBy: req.adminUser?.email || 'admin',
+        });
+        await recordAuditLog(
+          req,
+          'INVENTORY_BATCH_IMPORTED',
+          'inventory_import',
+          committed.batchId,
+          `Imported ${committed.updatedCount} stock movements from ${filename || 'spreadsheet'}`
+        );
+        res.json({
+          ok: true,
+          ...committed,
+          summary: await getInventorySummary(),
+        });
+      } catch (err) {
+        if (err instanceof InventoryError) {
+          res.status(err.status).json({ error: err.message });
+          return;
+        }
+        res.status(500).json({
+          error: err instanceof Error ? err.message : 'Failed to commit stock import.',
+        });
+      }
+    })
+  );
+
+  app.get(
+    '/api/admin/inventory/template',
+    asyncHandler(async (_req: AdminRequest, res) => {
+      const items = (await listInventoryWithProducts()).slice(0, 3);
+      const headers = ['SKU', 'Operation', 'Quantity', 'MinThreshold', 'Reason'];
+      const sampleRows = items.map((item) =>
+        [item.sku, 'stock_in', '10', String(item.minThreshold), 'Supplier restock'].map(csvEscape).join(',')
+      );
+      res.setHeader('Content-Type', 'text/csv;charset=utf-8');
+      res.setHeader('Content-Disposition', 'attachment; filename="tharun-stock-import-template.csv"');
+      res.send([headers.join(','), ...sampleRows].join('\n'));
+    })
+  );
 
   // ==========================================
   // ADMIN-ONLY AI STOCK MANAGER APIs (Backend-authenticated)
@@ -3314,204 +4554,419 @@ async function startServer() {
     }
   });
 
-  app.post('/api/admin/ai-stock/confirm', (req: AdminRequest, res) => {
-    const { proposalId } = req.body as { proposalId?: string };
-    if (!proposalId) {
-      res.status(400).json({ error: 'proposalId is required.' });
-      return;
-    }
-    try {
-      const adminEmail = req.adminUser?.email || 'admin';
-      const result = confirmAiStockProposal(proposalId, adminEmail);
-      recordAuditLog(
-        req,
-        'AI_STOCK_CHANGE_CONFIRMED',
-        'inventory',
-        result.item.sku,
-        `${result.proposal.operation} qty=${result.proposal.quantity}: ${result.movement.previousAvailable} -> ${result.movement.newAvailable} avail (${result.proposal.reason})`
-      );
+  app.post(
+    '/api/admin/ai-stock/confirm',
+    asyncHandler(async (req: AdminRequest, res) => {
+      const { proposalId } = req.body as { proposalId?: string };
+      if (!proposalId) {
+        res.status(400).json({ error: 'proposalId is required.' });
+        return;
+      }
+      try {
+        const adminEmail = req.adminUser?.email || 'admin';
+        const result = await confirmAiStockProposal(proposalId, adminEmail);
+        await recordAuditLog(
+          req,
+          'AI_STOCK_CHANGE_CONFIRMED',
+          'inventory',
+          result.item.sku,
+          `${result.proposal.operation} qty=${result.proposal.quantity}: ${result.movement.previousAvailable} -> ${result.movement.newAvailable} avail (${result.proposal.reason})`
+        );
+        res.json({
+          ok: true,
+          ...result,
+          summary: await getInventorySummary(),
+        });
+      } catch (err) {
+        if (err instanceof InventoryError) {
+          res.status(err.status).json({ error: err.message });
+          return;
+        }
+        res.status(500).json({
+          error: err instanceof Error ? err.message : 'Unable to confirm stock change.',
+        });
+      }
+    })
+  );
+
+  app.post(
+    '/api/admin/ai-stock/cancel',
+    asyncHandler(async (req: AdminRequest, res) => {
+      const { proposalId } = req.body as { proposalId?: string };
+      if (!proposalId) {
+        res.status(400).json({ error: 'proposalId is required.' });
+        return;
+      }
+      try {
+        const proposal = await cancelAiStockProposal(proposalId);
+        res.json({ ok: true, proposal });
+      } catch (err) {
+        if (err instanceof InventoryError) {
+          res.status(err.status).json({ error: err.message });
+          return;
+        }
+        res.status(500).json({
+          error: err instanceof Error ? err.message : 'Unable to cancel proposal.',
+        });
+      }
+    })
+  );
+
+  // ==========================================
+  // ADMIN BACKUPS, R2 STORAGE & GOOGLE DRIVE RESTORE APIs
+  // ==========================================
+  app.get(
+    '/api/admin/backups/status',
+    asyncHandler(async (_req: AdminRequest, res) => {
+      const store = getDataStore();
+      const [firebase, r2, googleDrive, lockStatus, backupHistory] = await Promise.all([
+        checkFirebaseConnectivity(),
+        checkAllR2Health(),
+        getGoogleDriveConnectionSummary(),
+        store.getBackupLockStatus(),
+        store.listBackupLogs(30),
+      ]);
+      const schedInfo = getBackupSchedulerInfo();
+      const lastSuccessfulBackup =
+        backupHistory.find((b) => b.status === 'completed' || b.status === 'partial') || null;
+      const backupRunning = Boolean(lockStatus?.locked);
+
       res.json({
-        ok: true,
-        ...result,
-        summary: getInventorySummary(),
+        firebase,
+        r2,
+        googleDrive,
+        scheduler: {
+          cronSecretConfigured: schedInfo.cronSecretConfigured,
+          inProcessEnabled: schedInfo.inProcessEnabled,
+          cronTimeUtc: schedInfo.cronTimeUtc,
+          renderFreeSleepWarning: Boolean(process.env.RENDER) && schedInfo.inProcessEnabled,
+          backupRunning,
+          lockHolder: backupRunning ? lockStatus?.holder : undefined,
+          lockExpiresAt: backupRunning ? lockStatus?.expiresAt : undefined,
+        },
+        lastSuccessfulBackup,
+        backupHistory,
       });
-    } catch (err) {
-      if (err instanceof InventoryError) {
-        res.status(err.status).json({ error: err.message });
+    })
+  );
+
+  app.post(
+    '/api/admin/backups/google-drive/auth-url',
+    asyncHandler(async (req: AdminRequest, res) => {
+      try {
+        const adminEmail = req.adminUser?.email || 'admin';
+        const forwardedProto = (req.headers['x-forwarded-proto'] as string | undefined)
+          ?.split(',')[0]
+          ?.trim();
+        const proto = forwardedProto || req.protocol;
+        const host = req.get('host');
+        const reqOrigin = host ? `${proto}://${host}` : undefined;
+        const { authUrl } = await createGoogleDriveAuthUrl(adminEmail, reqOrigin);
+        res.json({
+          ok: true,
+          authUrl,
+          requiredOwnerEmail: REQUIRED_OWNER_DRIVE_EMAIL,
+        });
+      } catch (err) {
+        if (err instanceof DataStoreError) {
+          res.status(err.status).json({ error: err.message });
+          return;
+        }
+        res.status(500).json({
+          error: err instanceof Error ? err.message : 'Unable to start Google Drive OAuth flow.',
+        });
+      }
+    })
+  );
+
+  app.post(
+    '/api/admin/backups/google-drive/disconnect',
+    asyncHandler(async (req: AdminRequest, res) => {
+      await disconnectGoogleDrive();
+      await recordAuditLog(
+        req,
+        'GOOGLE_DRIVE_DISCONNECTED',
+        'backup_storage',
+        REQUIRED_OWNER_DRIVE_EMAIL,
+        'Revoked and removed encrypted Google Drive refresh token.'
+      );
+      res.json({ ok: true });
+    })
+  );
+
+  app.post(
+    '/api/admin/backups/run',
+    asyncHandler(async (req: AdminRequest, res) => {
+      try {
+        const backup = await runFullBackupToGoogleDrive({
+          trigger: 'manual',
+          triggeredBy: req.adminUser?.email || 'admin',
+        });
+        await recordAuditLog(
+          req,
+          'MANUAL_BACKUP_COMPLETED',
+          'backup_storage',
+          backup.id,
+          `Status=${backup.status}, Invoices=${backup.invoicesArchivedCount}, R2Pub=${backup.r2PublicFilesArchivedCount}, R2Priv=${backup.r2PrivateFilesArchivedCount}`
+        );
+        res.json({
+          ok: backup.status === 'completed' || backup.status === 'partial',
+          backup,
+        });
+      } catch (err) {
+        if (err instanceof DataStoreError) {
+          res.status(err.status).json({ error: err.message });
+          return;
+        }
+        res.status(500).json({
+          error: err instanceof Error ? err.message : 'Google Drive backup failed.',
+        });
+      }
+    })
+  );
+
+  app.get(
+    '/api/admin/backups/files',
+    asyncHandler(async (_req: AdminRequest, res) => {
+      try {
+        const files = await listDriveBackupFiles();
+        res.json({ ok: true, files });
+      } catch (err) {
+        if (err instanceof DataStoreError) {
+          res.status(err.status).json({ error: err.message });
+          return;
+        }
+        res.status(500).json({
+          error: err instanceof Error ? err.message : 'Unable to list Google Drive backup files.',
+        });
+      }
+    })
+  );
+
+  app.post(
+    '/api/admin/backups/restore/verify',
+    asyncHandler(async (req: AdminRequest, res) => {
+      const fileId = String(req.body?.fileId || '').trim();
+      if (!fileId) {
+        res.status(400).json({ error: 'fileId is required.' });
         return;
       }
-      res.status(500).json({ error: err instanceof Error ? err.message : 'Unable to confirm stock change.' });
-    }
-  });
+      try {
+        const verified = await verifyAndPrepareDriveRestore(fileId);
+        res.json({
+          ok: true,
+          fileId: verified.fileId,
+          filename: verified.filename,
+          gzipSha256: verified.gzipSha256,
+          rawJsonSha256: verified.rawJsonSha256,
+          expectedSha256Matched: verified.expectedSha256Matched,
+          exportedAt: verified.exportedAt,
+          projectId: verified.projectId,
+          databaseId: verified.databaseId,
+          counts: verified.counts,
+        });
+      } catch (err) {
+        if (err instanceof DataStoreError) {
+          res.status(err.status).json({ error: err.message });
+          return;
+        }
+        res.status(500).json({
+          error: err instanceof Error ? err.message : 'Failed to verify Google Drive backup archive.',
+        });
+      }
+    })
+  );
 
-  app.post('/api/admin/ai-stock/cancel', (req: AdminRequest, res) => {
-    const { proposalId } = req.body as { proposalId?: string };
-    if (!proposalId) {
-      res.status(400).json({ error: 'proposalId is required.' });
-      return;
-    }
-    try {
-      const proposal = cancelAiStockProposal(proposalId);
-      res.json({ ok: true, proposal });
-    } catch (err) {
-      if (err instanceof InventoryError) {
-        res.status(err.status).json({ error: err.message });
+  app.post(
+    '/api/admin/backups/restore/execute',
+    asyncHandler(async (req: AdminRequest, res) => {
+      const fileId = String(req.body?.fileId || '').trim();
+      const includeAdminAccounts = Boolean(req.body?.includeAdminAccounts);
+      if (!fileId) {
+        res.status(400).json({ error: 'fileId is required.' });
         return;
       }
-      res.status(500).json({ error: err instanceof Error ? err.message : 'Unable to cancel proposal.' });
-    }
-  });
+      try {
+        const result = await executeDriveRestore(fileId, { includeAdminAccounts });
+        await recordAuditLog(
+          req,
+          'FIRESTORE_RESTORE_EXECUTED',
+          'backup_storage',
+          fileId,
+          `Restored snapshot ${result.filename} (exported ${result.exportedAt}, sha256=${result.gzipSha256.slice(0, 12)})`
+        );
+        res.json({
+          ok: true,
+          ...result,
+        });
+      } catch (err) {
+        if (err instanceof DataStoreError) {
+          res.status(err.status).json({ error: err.message });
+          return;
+        }
+        res.status(500).json({
+          error: err instanceof Error ? err.message : 'Restore from Google Drive backup failed.',
+        });
+      }
+    })
+  );
 
   // ==========================================
-  // THARUN AI ASSISTANT (Grounded in Live SQLite DB + Admin Controls)
+  // THARUN AI ASSISTANT (Grounded in Live Firestore/DataStore + Admin Controls)
   // ==========================================
-  app.post('/api/ai/chat', aiRateLimit, async (req, res) => {
-    const aiSettings = getAiSettingsRow();
-    if (!aiSettings.enabled) {
-      res.status(503).json({
-        error: 'Tharun AI Assistant is currently disabled by the store administrator.',
-      });
-      return;
-    }
+  app.post(
+    '/api/ai/chat',
+    aiRateLimit,
+    asyncHandler(async (req, res) => {
+      const store = getDataStore();
+      const aiSettings = await store.getAiSettingsRow();
+      if (!aiSettings.enabled) {
+        res.status(503).json({
+          error: 'Tharun AI Assistant is currently disabled by the store administrator.',
+        });
+        return;
+      }
 
-    if (!process.env.GEMINI_API_KEY) {
-      res.status(503).json({
-        error: 'Gemini API key is not configured on the server. Please configure GEMINI_API_KEY in Settings > Secrets.',
-      });
-      return;
-    }
+      if (!process.env.GEMINI_API_KEY) {
+        res.status(503).json({
+          error: 'Gemini API key is not configured on the server. Please configure GEMINI_API_KEY in Settings > Secrets.',
+        });
+        return;
+      }
 
-    const { message, history } = req.body as {
-      message?: string;
-      history?: Array<{ role: 'user' | 'assistant'; text: string; isError?: boolean }>;
-    };
-
-    if (typeof message !== 'string' || !message.trim() || message.length > 2000) {
-      res.status(400).json({ error: 'Please enter a valid question under 2,000 characters.' });
-      return;
-    }
-
-    try {
-      const allProducts = listProducts();
-      const eligibleProducts = aiSettings.strictVerifiedOnly
-        ? allProducts.filter((p) => !p.isSampleData)
-        : allProducts;
-      const categories = listCategories();
-      const settings = getStoreSettingsRow();
-      const mentionedProducts = new Map<string, ReturnType<typeof sanitizeProductForAi>>();
-
-      const executeTool = (name: string, args: Record<string, unknown>) => {
-        if (name === 'search_catalog') {
-          const q = String(args.query || '').trim();
-          const catFilter = String(args.category || '').toLowerCase().trim();
-          const onlyInStock = Boolean(args.onlyInStock);
-
-          const basePool = eligibleProducts.filter((p) => {
-            if (onlyInStock && (p.availability === 'out_of_stock' || p.availability === 'unconfirmed')) return false;
-            if (
-              catFilter &&
-              !p.categoryId.toLowerCase().includes(catFilter) &&
-              !p.categoryName.toLowerCase().includes(catFilter)
-            ) {
-              return false;
-            }
-            return true;
-          });
-
-          const isBroadOverview =
-            !q || ['all', '*', 'products', 'product', 'catalogue', 'catalog', 'items', 'inventory'].includes(q.toLowerCase());
-          const matches = isBroadOverview ? basePool : searchProducts(basePool, q);
-
-          const limited = matches.slice(0, 8).map(sanitizeProductForAi);
-          limited.forEach((item) => mentionedProducts.set(item.id, item));
-          return {
-            totalFound: matches.length,
-            strictVerifiedOnly: aiSettings.strictVerifiedOnly,
-            products: limited,
-          };
-        }
-
-        if (name === 'get_product_details') {
-          const needle = String(args.productIdOrSku || '').toLowerCase().trim();
-          const found = eligibleProducts.find(
-            (p) => p.id.toLowerCase() === needle || p.sku.toLowerCase() === needle
-          );
-          if (!found) {
-            return { found: false, message: 'No matching verified product found in the catalogue.' };
-          }
-          const sanitized = sanitizeProductForAi(found);
-          mentionedProducts.set(sanitized.id, sanitized);
-          return { found: true, product: sanitized };
-        }
-
-        if (name === 'compare_products') {
-          const ids = Array.isArray(args.identifiers) ? args.identifiers.map((x) => String(x).toLowerCase()) : [];
-          const found = eligibleProducts
-            .filter((p) => ids.includes(p.id.toLowerCase()) || ids.includes(p.sku.toLowerCase()))
-            .map(sanitizeProductForAi);
-          found.forEach((item) => mentionedProducts.set(item.id, item));
-          return { count: found.length, products: found };
-        }
-
-        if (name === 'get_store_info') {
-          return {
-            businessName: settings.businessName,
-            contactPerson: settings.contactPerson || 'V. Sreenivas',
-            location: `${settings.city || 'Kadapa'}, ${settings.state || 'Andhra Pradesh'}`,
-            address: settings.address,
-            pinCode: settings.pinCode || '516001',
-            phone: settings.phone,
-            secondaryPhone: settings.secondaryPhone || undefined,
-            email: settings.email,
-            gstin: settings.gstin || undefined,
-            openingHours: settings.openingHours,
-            isPlaceholderContact: Boolean(settings.isPlaceholderContact),
-            categories: categories.filter((c) => c.isActive).map((c) => c.name),
-            gstPercent: settings.gstPercent,
-            freeDeliveryThresholdInr: settings.freeDeliveryThresholdInr,
-            standardDeliveryFeeInr: settings.standardDeliveryFeeInr,
-            paymentMethods: {
-              upiQrPayment: settings.upiPaymentEnabled !== false && Boolean(settings.upiQrUrl || settings.upiId),
-              cashOnDelivery: settings.codEnabled,
-              requestAQuote: settings.quoteRequestEnabled,
-            },
-          };
-        }
-
-        if (name === 'log_unanswered_question') {
-          insertUnansweredQuestion({
-            id: `aiq-${Date.now()}-${crypto.randomUUID().slice(0, 5)}`,
-            question: String(args.question || message).slice(0, 500),
-            status: 'open',
-            createdAt: new Date().toISOString(),
-          });
-          return { logged: true };
-        }
-
-        return { error: 'Unknown tool.' };
+      const { message, history } = req.body as {
+        message?: string;
+        history?: Array<{ role: 'user' | 'assistant'; text: string; isError?: boolean }>;
       };
 
-      const ai = getServerGeminiClient();
+      if (typeof message !== 'string' || !message.trim() || message.length > 2000) {
+        res.status(400).json({ error: 'Please enter a valid question under 2,000 characters.' });
+        return;
+      }
 
-      const activeCategoryNames = categories.filter((c) => c.isActive).map((c) => c.name);
-      const isGeneralQuery = ['hours', 'open', 'location', 'address', 'kadapa', 'contact', 'delivery', 'shipping', 'payment', 'cod', 'quote', 'gst', 'gstin', 'restricted', 'chemical'].some((kw) =>
-        message.toLowerCase().includes(kw)
-      );
-      const matchedSnapshot = searchProducts(eligibleProducts, message).slice(0, 12);
-      const snapshotPool =
-        matchedSnapshot.length > 0
-          ? matchedSnapshot
-          : eligibleProducts.filter((p) => p.availability !== 'out_of_stock').slice(0, 10);
-      const preMatchedSanitized = snapshotPool.map(sanitizeProductForAi);
+      try {
+        const [allProducts, categories, settings] = await Promise.all([
+          store.listProducts(),
+          store.listCategories(),
+          store.getStoreSettingsRow(),
+        ]);
+        const eligibleProducts = aiSettings.strictVerifiedOnly
+          ? allProducts.filter((p) => !p.isSampleData)
+          : allProducts;
+        const mentionedProducts = new Map<string, ReturnType<typeof sanitizeProductForAi>>();
 
-      const snapshotText = preMatchedSanitized
-        .map(
-          (p) =>
-            `- ${p.sku} | ${p.name} | Brand:${p.brand || 'Tharun'} | INR:${p.priceInr} | Status:${p.availability} | Safety:${p.safetyClass}${p.isSampleData ? ' | SampleDemo' : ''}`
-        )
-        .join('\n');
+        const executeTool = async (name: string, args: Record<string, unknown>) => {
+          if (name === 'search_catalog') {
+            const q = String(args.query || '').trim();
+            const catFilter = String(args.category || '').toLowerCase().trim();
+            const onlyInStock = Boolean(args.onlyInStock);
 
-      const systemInstruction = `You are "Tharun AI Assistant", the official shopping & catalogue assistant for ${settings.businessName} in Kadapa, Andhra Pradesh, India.
+            const basePool = eligibleProducts.filter((p) => {
+              if (onlyInStock && (p.availability === 'out_of_stock' || p.availability === 'unconfirmed')) return false;
+              if (
+                catFilter &&
+                !p.categoryId.toLowerCase().includes(catFilter) &&
+                !p.categoryName.toLowerCase().includes(catFilter)
+              ) {
+                return false;
+              }
+              return true;
+            });
+
+            const isBroadOverview =
+              !q || ['all', '*', 'products', 'product', 'catalogue', 'catalog', 'items', 'inventory'].includes(q.toLowerCase());
+            const matches = isBroadOverview ? basePool : searchProducts(basePool, q);
+
+            const limited = matches.slice(0, 8).map(sanitizeProductForAi);
+            limited.forEach((item) => mentionedProducts.set(item.id, item));
+            return {
+              totalFound: matches.length,
+              strictVerifiedOnly: aiSettings.strictVerifiedOnly,
+              products: limited,
+            };
+          }
+
+          if (name === 'get_product_details') {
+            const needle = String(args.productIdOrSku || '').toLowerCase().trim();
+            const found = eligibleProducts.find(
+              (p) => p.id.toLowerCase() === needle || p.sku.toLowerCase() === needle
+            );
+            if (!found) {
+              return { found: false, message: 'No matching verified product found in the catalogue.' };
+            }
+            const sanitized = sanitizeProductForAi(found);
+            mentionedProducts.set(sanitized.id, sanitized);
+            return { found: true, product: sanitized };
+          }
+
+          if (name === 'compare_products') {
+            const ids = Array.isArray(args.identifiers) ? args.identifiers.map((x) => String(x).toLowerCase()) : [];
+            const found = eligibleProducts
+              .filter((p) => ids.includes(p.id.toLowerCase()) || ids.includes(p.sku.toLowerCase()))
+              .map(sanitizeProductForAi);
+            found.forEach((item) => mentionedProducts.set(item.id, item));
+            return { count: found.length, products: found };
+          }
+
+          if (name === 'get_store_info') {
+            return {
+              businessName: settings.businessName,
+              contactPerson: settings.contactPerson || 'V. Sreenivas',
+              location: `${settings.city || 'Kadapa'}, ${settings.state || 'Andhra Pradesh'}`,
+              address: settings.address,
+              pinCode: settings.pinCode || '516001',
+              phone: settings.phone,
+              secondaryPhone: settings.secondaryPhone || undefined,
+              email: settings.email,
+              gstin: settings.gstin || undefined,
+              openingHours: settings.openingHours,
+              isPlaceholderContact: Boolean(settings.isPlaceholderContact),
+              categories: categories.filter((c) => c.isActive).map((c) => c.name),
+              gstPercent: settings.gstPercent,
+              freeDeliveryThresholdInr: settings.freeDeliveryThresholdInr,
+              standardDeliveryFeeInr: settings.standardDeliveryFeeInr,
+              paymentMethods: {
+                upiQrPayment: settings.upiPaymentEnabled !== false && Boolean(settings.upiQrUrl || settings.upiId),
+                cashOnDelivery: settings.codEnabled,
+                requestAQuote: settings.quoteRequestEnabled,
+              },
+            };
+          }
+
+          if (name === 'log_unanswered_question') {
+            await store.insertUnansweredQuestion({
+              id: `aiq-${Date.now()}-${crypto.randomUUID().slice(0, 5)}`,
+              question: String(args.question || message).slice(0, 500),
+              status: 'open',
+              createdAt: new Date().toISOString(),
+            });
+            return { logged: true };
+          }
+
+          return { error: 'Unknown tool.' };
+        };
+
+        const ai = getServerGeminiClient();
+
+        const activeCategoryNames = categories.filter((c) => c.isActive).map((c) => c.name);
+        const isGeneralQuery = ['hours', 'open', 'location', 'address', 'kadapa', 'contact', 'delivery', 'shipping', 'payment', 'cod', 'quote', 'gst', 'gstin', 'restricted', 'chemical'].some((kw) =>
+          message.toLowerCase().includes(kw)
+        );
+        const matchedSnapshot = searchProducts(eligibleProducts, message).slice(0, 12);
+        const snapshotPool =
+          matchedSnapshot.length > 0
+            ? matchedSnapshot
+            : eligibleProducts.filter((p) => p.availability !== 'out_of_stock').slice(0, 10);
+        const preMatchedSanitized = snapshotPool.map(sanitizeProductForAi);
+
+        const snapshotText = preMatchedSanitized
+          .map(
+            (p) =>
+              `- ${p.sku} | ${p.name} | Brand:${p.brand || 'Tharun'} | INR:${p.priceInr} | Status:${p.availability} | Safety:${p.safetyClass}${p.isSampleData ? ' | SampleDemo' : ''}`
+          )
+          .join('\n');
+
+        const systemInstruction = `You are "Tharun AI Assistant", the official shopping & catalogue assistant for ${settings.businessName} in Kadapa, Andhra Pradesh, India.
 Admin custom instructions: ${aiSettings.customInstructions}
 
 LIVE STORE & CATALOGUE SNAPSHOT (READ RIGHT NOW):
@@ -3531,100 +4986,116 @@ STRICT GROUNDING & SAFETY RULES:
 5. NEVER claim an order has been placed or payment received.
 6. NEVER provide unsafe chemical handling instructions or help bypass restricted chemical documentation requirements.`;
 
-      const recentHistory = normalizeChatHistory(history, message, 6);
+        const recentHistory = normalizeChatHistory(history, message, 6);
 
-      const contents: Array<{ role: 'user' | 'model'; parts: Array<Record<string, unknown>> }> = [
-        ...recentHistory,
-        { role: 'user', parts: [{ text: message.trim() }] },
-      ];
+        const contents: Array<{ role: 'user' | 'model'; parts: Array<Record<string, unknown>> }> = [
+          ...recentHistory,
+          { role: 'user', parts: [{ text: message.trim() }] },
+        ];
 
-      const tools = [
-        {
-          functionDeclarations: [
-            searchCatalogTool,
-            getProductDetailsTool,
-            compareProductsTool,
-            getStoreInfoTool,
-            logUnansweredQuestionTool,
-          ],
-        },
-      ];
+        const tools = [
+          {
+            functionDeclarations: [
+              searchCatalogTool,
+              getProductDetailsTool,
+              compareProductsTool,
+              getStoreInfoTool,
+              logUnansweredQuestionTool,
+            ],
+          },
+        ];
 
-      let finalReply = '';
-      for (let step = 0; step < 4; step++) {
-        const response: GenerateContentResponse = await generateContentWithFallback(ai, (model) => ({
-          model,
-          contents,
-          config: { systemInstruction, tools },
-        }));
+        let finalReply = '';
+        for (let step = 0; step < 4; step++) {
+          const response: GenerateContentResponse = await generateContentWithFallback(ai, (model) => ({
+            model,
+            contents,
+            config: { systemInstruction, tools },
+          }));
 
-        const calls = response.functionCalls;
-        if (!calls || calls.length === 0) {
-          finalReply = (response.text || '').trim();
-          break;
-        }
+          const calls = response.functionCalls;
+          if (!calls || calls.length === 0) {
+            finalReply = (response.text || '').trim();
+            break;
+          }
 
-        const modelContent = response.candidates?.[0]?.content;
-        if (modelContent) {
+          const modelContent = response.candidates?.[0]?.content;
+          if (modelContent) {
+            contents.push({
+              role: 'model',
+              parts: (modelContent.parts || []) as Array<Record<string, unknown>>,
+            });
+          }
+
+          const toolParts = await Promise.all(
+            calls.map(async (call) => ({
+              functionResponse: {
+                id: call.id,
+                name: call.name,
+                response: await executeTool(call.name || '', (call.args || {}) as Record<string, unknown>),
+              },
+            }))
+          );
+
           contents.push({
-            role: 'model',
-            parts: (modelContent.parts || []) as Array<Record<string, unknown>>,
+            role: 'user',
+            parts: toolParts,
           });
         }
 
-        contents.push({
-          role: 'user',
-          parts: calls.map((call) => ({
-            functionResponse: {
-              id: call.id,
-              name: call.name,
-              response: executeTool(call.name || '', (call.args || {}) as Record<string, unknown>),
-            },
-          })),
-        });
-      }
+        if (!finalReply) {
+          const synthesis: GenerateContentResponse = await generateContentWithFallback(ai, (model) => ({
+            model,
+            contents,
+            config: { systemInstruction },
+          }));
+          finalReply = (synthesis.text || '').trim() || 'Unable to generate a response right now.';
+        }
 
-      if (!finalReply) {
-        const synthesis: GenerateContentResponse = await generateContentWithFallback(ai, (model) => ({
-          model,
-          contents,
-          config: { systemInstruction },
-        }));
-        finalReply = (synthesis.text || '').trim() || 'Unable to generate a response right now.';
-      }
-
-      if (mentionedProducts.size < 4 && finalReply) {
-        const lowerReply = finalReply.toLowerCase();
-        for (const item of preMatchedSanitized) {
-          if (mentionedProducts.size >= 4) break;
-          if (
-            lowerReply.includes(item.sku.toLowerCase()) ||
-            lowerReply.includes(item.name.toLowerCase())
-          ) {
-            mentionedProducts.set(item.id, item);
+        if (mentionedProducts.size < 4 && finalReply) {
+          const lowerReply = finalReply.toLowerCase();
+          for (const item of preMatchedSanitized) {
+            if (mentionedProducts.size >= 4) break;
+            if (
+              lowerReply.includes(item.sku.toLowerCase()) ||
+              lowerReply.includes(item.name.toLowerCase())
+            ) {
+              mentionedProducts.set(item.id, item);
+            }
           }
         }
-      }
 
-      res.json({
-        reply: finalReply,
-        recommendedProducts: Array.from(mentionedProducts.values()).slice(0, 4),
-      });
-    } catch (error) {
-      const mapped = formatGeminiHttpError(error);
-      console.error('Tharun AI Assistant error:', mapped.message);
-      if (mapped.retryAfterSeconds) {
-        res.setHeader('Retry-After', String(mapped.retryAfterSeconds));
+        res.json({
+          reply: finalReply,
+          recommendedProducts: Array.from(mentionedProducts.values()).slice(0, 4),
+        });
+      } catch (error) {
+        const mapped = formatGeminiHttpError(error);
+        console.error('Tharun AI Assistant error:', mapped.message);
+        if (mapped.retryAfterSeconds) {
+          res.setHeader('Retry-After', String(mapped.retryAfterSeconds));
+        }
+        res.status(mapped.status).json({
+          error: mapped.message,
+          retryAfterSeconds: mapped.retryAfterSeconds,
+        });
       }
-      res.status(mapped.status).json({
-        error: mapped.message,
-        retryAfterSeconds: mapped.retryAfterSeconds,
-      });
-    }
-  });
+    })
+  );
 
   app.use('/api', (_req, res) => {
     res.status(404).json({ error: 'API endpoint not found.' });
+  });
+
+  app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
+    if (res.headersSent) return;
+    if (err instanceof DataStoreError) {
+      res.status(err.status).json({ error: err.message });
+      return;
+    }
+    const message = err instanceof Error ? err.message : 'Internal server error.';
+    console.error('Unhandled API error:', message);
+    res.status(500).json({ error: message });
   });
 
   if (process.env.NODE_ENV === 'production') {
@@ -3641,18 +5112,20 @@ STRICT GROUNDING & SAFETY RULES:
     app.use(vite.middlewares);
   }
 
-  const HOST = process.env.HOST || '0.0.0.0';
+  const HOST = CLI_HOST || process.env.HOST || '0.0.0.0';
   const server = app.listen(PORT, HOST, () => {
     console.log(`Tharun Scientific server listening on http://${HOST}:${PORT}`);
   });
+  server.on('error', (err) => {
+    console.error(`HTTP server listen error on ${HOST}:${PORT}:`, err);
+    process.exit(1);
+  });
+
+  const stopBackupScheduler = startInProcessBackupScheduler();
 
   const shutdown = () => {
+    stopBackupScheduler();
     server.close(() => {
-      try {
-        db.close();
-      } catch {
-        // ignore close errors
-      }
       process.exit(0);
     });
   };

@@ -12,6 +12,15 @@ import type {
   SafetyClassification,
   UploadedMediaAsset,
 } from '../src/types/store.ts';
+import {
+  normalizeDeliveryCharge,
+  normalizeGstRate,
+} from '../src/utils/pricing.ts';
+import {
+  isR2Configured,
+  uploadPrivateFileToR2,
+  uploadPublicAssetToR2,
+} from './r2Storage.ts';
 
 const DATA_ROOT_DIR = process.env.DATA_DIR
   ? path.resolve(process.env.DATA_DIR)
@@ -37,6 +46,9 @@ export interface RawExtractedRow {
   manufacturer?: string;
   category?: string;
   priceInr?: number | null;
+  gstRate?: number | null;
+  deliveryChargeInr?: number | null;
+  freeDelivery?: boolean;
   packagingSize?: string;
   description?: string;
   specifications?: Record<string, string>;
@@ -228,7 +240,223 @@ export function savePaymentProofImage(
   };
 }
 
-export async function verifyStoredPdfReadable(diskPath: string): Promise<{
+export function imageFormatToMime(format: SupportedImageFormat): string {
+  switch (format) {
+    case 'png':
+      return 'image/png';
+    case 'jpg':
+      return 'image/jpeg';
+    case 'webp':
+      return 'image/webp';
+    case 'gif':
+      return 'image/gif';
+    case 'bmp':
+      return 'image/bmp';
+    case 'ico':
+      return 'image/x-icon';
+    case 'svg':
+      return 'image/svg+xml';
+  }
+}
+
+export async function storeCatalogueDocumentPersistent(
+  filename: string,
+  buffer: Buffer,
+  mimeType: string
+): Promise<{
+  id: string;
+  safeFilename: string;
+  fileUrl: string;
+  storageKey?: string;
+  bucketType: 'private' | 'local';
+  diskPath?: string;
+}> {
+  const docId = `catdoc-${Date.now()}-${crypto.randomUUID().slice(0, 6)}`;
+  const ext = path.extname(filename).replace(/[^a-zA-Z0-9.]/g, '').slice(0, 10) || '.bin';
+  const base =
+    path
+      .basename(filename, ext)
+      .replace(/[^a-zA-Z0-9_-]/g, '-')
+      .replace(/-+/g, '-')
+      .slice(0, 48) || 'catalogue';
+  const safeFilename = `${docId}-${base}${ext}`;
+
+  if (isR2Configured()) {
+    const storageKey = `catalogues/${safeFilename}`;
+    await uploadPrivateFileToR2({
+      storageKey,
+      buffer,
+      contentType: mimeType || 'application/octet-stream',
+    });
+    return {
+      id: docId,
+      safeFilename,
+      fileUrl: `/api/admin/catalogue-documents/${docId}/file`,
+      storageKey,
+      bucketType: 'private',
+    };
+  }
+
+  if (process.env.NODE_ENV === 'production') {
+    throw new Error('Cloudflare R2 private storage must be configured in production to store catalogue documents.');
+  }
+
+  const resolved = path.resolve(CATALOGUE_DOCS_DIR, safeFilename);
+  if (!resolved.startsWith(CATALOGUE_DOCS_DIR + path.sep)) {
+    throw new Error('Invalid catalogue document path.');
+  }
+  fs.writeFileSync(resolved, buffer);
+  return {
+    id: docId,
+    safeFilename,
+    fileUrl: `/uploads/catalogues/${safeFilename}`,
+    bucketType: 'local',
+    diskPath: resolved,
+  };
+}
+
+export async function storePublicImageAssetPersistent(
+  filename: string,
+  buffer: Buffer,
+  target: 'products' | 'brand',
+  options?: { allowSvg?: boolean }
+): Promise<{
+  id: string;
+  safeFilename: string;
+  fileUrl: string;
+  storageKey?: string;
+  bucketType: 'public' | 'local';
+  diskPath?: string;
+  format: SupportedImageFormat;
+  contentType: string;
+  sizeBytes: number;
+}> {
+  let finalBuffer = buffer;
+  let format: SupportedImageFormat | null = detectImageMagicFormat(buffer);
+
+  if (!format && options?.allowSvg) {
+    const cleanSvg = validateAndSanitizeSvg(buffer);
+    if (cleanSvg) {
+      format = 'svg';
+      finalBuffer = cleanSvg;
+    }
+  }
+
+  if (!format) {
+    throw new Error(
+      options?.allowSvg
+        ? 'Invalid image file content. Upload a valid PNG, JPEG, WebP, GIF, BMP, ICO, or static SVG image.'
+        : 'Invalid image file content. Upload a valid PNG, JPEG, WebP, GIF, BMP, or ICO image.'
+    );
+  }
+
+  const assetId = `${target === 'brand' ? 'logo' : 'img'}-${Date.now()}-${crypto.randomUUID().slice(0, 6)}`;
+  const rawBase = path.basename(filename, path.extname(filename));
+  const safeBase = rawBase.replace(/[^a-zA-Z0-9_-]/g, '-').replace(/-+/g, '-').slice(0, 48) || target;
+  const safeFilename = `${assetId}-${safeBase}.${format}`;
+  const contentType = imageFormatToMime(format);
+
+  if (isR2Configured()) {
+    const storageKey = `${target}/${safeFilename}`;
+    const uploaded = await uploadPublicAssetToR2({
+      storageKey,
+      buffer: finalBuffer,
+      contentType,
+    });
+    return {
+      id: assetId,
+      safeFilename,
+      fileUrl: uploaded.fileUrl,
+      storageKey: uploaded.storageKey,
+      bucketType: 'public',
+      format,
+      contentType,
+      sizeBytes: finalBuffer.byteLength,
+    };
+  }
+
+  if (process.env.NODE_ENV === 'production') {
+    throw new Error('Cloudflare R2 public storage must be configured in production to store image assets.');
+  }
+
+  const dir = target === 'brand' ? BRAND_ASSETS_DIR : PRODUCT_IMAGES_DIR;
+  const resolved = path.resolve(dir, safeFilename);
+  if (!resolved.startsWith(dir + path.sep)) {
+    throw new Error('Invalid image destination path.');
+  }
+  fs.writeFileSync(resolved, finalBuffer);
+  return {
+    id: assetId,
+    safeFilename,
+    fileUrl: `/uploads/${target}/${safeFilename}`,
+    bucketType: 'local',
+    diskPath: resolved,
+    format,
+    contentType,
+    sizeBytes: finalBuffer.byteLength,
+  };
+}
+
+export async function storePaymentProofPersistent(
+  orderId: string,
+  filename: string,
+  buffer: Buffer
+): Promise<{
+  safeFilename: string;
+  storageKey?: string;
+  bucketType: 'private' | 'local';
+  diskPath?: string;
+  format: Exclude<SupportedImageFormat, 'svg'>;
+  contentType: string;
+  sizeBytes: number;
+}> {
+  const format = detectImageMagicFormat(buffer);
+  if (!format || format === 'ico') {
+    throw new Error('Invalid screenshot image. Please upload a valid PNG, JPEG, WebP, GIF, or BMP payment screenshot.');
+  }
+  const safeOrderId = orderId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 40) || 'order';
+  const rawBase = path.basename(filename || 'payment-proof', path.extname(filename || ''));
+  const safeBase = rawBase.replace(/[^a-zA-Z0-9_-]/g, '-').replace(/-+/g, '-').slice(0, 32) || 'proof';
+  const safeFilename = `proof-${safeOrderId}-${Date.now()}-${crypto.randomUUID().slice(0, 6)}-${safeBase}.${format}`;
+  const contentType = imageFormatToMime(format);
+
+  if (isR2Configured()) {
+    const storageKey = `payment-proofs/${safeFilename}`;
+    await uploadPrivateFileToR2({
+      storageKey,
+      buffer,
+      contentType,
+    });
+    return {
+      safeFilename,
+      storageKey,
+      bucketType: 'private',
+      format,
+      contentType,
+      sizeBytes: buffer.byteLength,
+    };
+  }
+
+  if (process.env.NODE_ENV === 'production') {
+    throw new Error('Cloudflare R2 private storage must be configured in production to store payment proofs.');
+  }
+
+  const resolved = path.resolve(PAYMENT_PROOFS_DIR, safeFilename);
+  if (!resolved.startsWith(PAYMENT_PROOFS_DIR + path.sep)) {
+    throw new Error('Invalid payment proof storage path.');
+  }
+  fs.writeFileSync(resolved, buffer);
+  return {
+    safeFilename,
+    bucketType: 'local',
+    diskPath: resolved,
+    format,
+    contentType,
+    sizeBytes: buffer.byteLength,
+  };
+}
+
+export async function verifyPdfBufferReadable(diskBuffer: Buffer): Promise<{
   readable: boolean;
   pageCount: number;
   isEncrypted: boolean;
@@ -236,7 +464,6 @@ export async function verifyStoredPdfReadable(diskPath: string): Promise<{
   error?: string;
 }> {
   try {
-    const diskBuffer = fs.readFileSync(diskPath);
     if (diskBuffer.byteLength < 8 || !diskBuffer.subarray(0, 5).toString('ascii').startsWith('%PDF-')) {
       return {
         readable: false,
@@ -274,8 +501,28 @@ export async function verifyStoredPdfReadable(diskPath: string): Promise<{
   }
 }
 
-export function verifyStoredSpreadsheetReadable(
-  diskPath: string,
+export async function verifyStoredPdfReadable(diskPath: string): Promise<{
+  readable: boolean;
+  pageCount: number;
+  isEncrypted: boolean;
+  summary: string;
+  error?: string;
+}> {
+  try {
+    return await verifyPdfBufferReadable(fs.readFileSync(diskPath));
+  } catch (err) {
+    return {
+      readable: false,
+      pageCount: 0,
+      isEncrypted: false,
+      summary: 'Unreadable or corrupted PDF',
+      error: err instanceof Error ? err.message : 'Unable to parse PDF structure.',
+    };
+  }
+}
+
+export function verifySpreadsheetBufferReadable(
+  diskBuffer: Buffer,
   originalFilename: string
 ): {
   readable: boolean;
@@ -285,7 +532,6 @@ export function verifyStoredSpreadsheetReadable(
   error?: string;
 } {
   try {
-    const diskBuffer = fs.readFileSync(diskPath);
     if (diskBuffer.byteLength === 0) {
       return {
         readable: false,
@@ -337,7 +583,33 @@ export function verifyStoredSpreadsheetReadable(
   }
 }
 
-export function verifyStoredImageReadable(diskPath: string): {
+export function verifyStoredSpreadsheetReadable(
+  diskPath: string,
+  originalFilename: string
+): {
+  readable: boolean;
+  sheetNames: string[];
+  estimatedRows: number;
+  summary: string;
+  error?: string;
+} {
+  try {
+    return verifySpreadsheetBufferReadable(fs.readFileSync(diskPath), originalFilename);
+  } catch (err) {
+    return {
+      readable: false,
+      sheetNames: [],
+      estimatedRows: 0,
+      summary: 'Unreadable spreadsheet file',
+      error: err instanceof Error ? err.message : 'Unable to parse workbook.',
+    };
+  }
+}
+
+export function verifyImageBufferReadable(
+  diskBuffer: Buffer,
+  filenameHint = ''
+): {
   readable: boolean;
   format?: SupportedImageFormat;
   sizeBytes: number;
@@ -345,9 +617,8 @@ export function verifyStoredImageReadable(diskPath: string): {
   error?: string;
 } {
   try {
-    const diskBuffer = fs.readFileSync(diskPath);
     let fmt: SupportedImageFormat | null = detectImageMagicFormat(diskBuffer);
-    if (!fmt && path.extname(diskPath).toLowerCase() === '.svg') {
+    if (!fmt && path.extname(filenameHint).toLowerCase() === '.svg') {
       const sanitized = validateAndSanitizeSvg(diskBuffer);
       if (sanitized) fmt = 'svg';
     }
@@ -366,6 +637,25 @@ export function verifyStoredImageReadable(diskPath: string): {
       sizeBytes: diskBuffer.byteLength,
       summary: `Verified readable ${fmt.toUpperCase()} image (${kb} KB)`,
     };
+  } catch (err) {
+    return {
+      readable: false,
+      sizeBytes: 0,
+      summary: 'Unable to read stored image',
+      error: err instanceof Error ? err.message : 'Image read failed.',
+    };
+  }
+}
+
+export function verifyStoredImageReadable(diskPath: string): {
+  readable: boolean;
+  format?: SupportedImageFormat;
+  sizeBytes: number;
+  summary: string;
+  error?: string;
+} {
+  try {
+    return verifyImageBufferReadable(fs.readFileSync(diskPath), diskPath);
   } catch (err) {
     return {
       readable: false,
@@ -449,6 +739,12 @@ export function extractRowsFromSpreadsheet(
       );
       const description = pick(['description', 'desc', 'notes', 'remarks'], ['descript']);
       const safetyClass = pick(['safety', 'safetyclass', 'safety class', 'hazard', 'classification'], ['safety', 'hazard']);
+      const rawGst = pick(['gst', 'gstrate', 'gst rate', 'gst percent', 'tax'], ['gst']);
+      const parsedGst = rawGst ? Number(rawGst.replace(/[^0-9.]/g, '')) : NaN;
+      const rawDelivery = pick(['delivery', 'deliverycharge', 'delivery charge', 'deliverychargeinr', 'shipping'], ['delivery', 'shipping']);
+      const parsedDelivery = rawDelivery ? Number(rawDelivery.replace(/[^0-9.]/g, '')) : NaN;
+      const rawFreeDelivery = pick(['freedelivery', 'free delivery', 'free shipping'], ['free delivery', 'free shipping']);
+      const parsedFreeDelivery = /^(true|yes|1|y)$/i.test(rawFreeDelivery);
 
       if (!name && !sku && !rawPrice) return;
 
@@ -459,6 +755,9 @@ export function extractRowsFromSpreadsheet(
         manufacturer: manufacturer || brand,
         category: category || (sheetName !== 'Sheet1' ? sheetName : ''),
         priceInr: Number.isFinite(parsedPrice) && parsedPrice > 0 ? parsedPrice : null,
+        gstRate: Number.isFinite(parsedGst) ? normalizeGstRate(parsedGst, 18) : null,
+        deliveryChargeInr: Number.isFinite(parsedDelivery) ? normalizeDeliveryCharge(parsedDelivery, 0) : null,
+        freeDelivery: parsedFreeDelivery,
         packagingSize,
         description,
         specifications: specs,
@@ -793,6 +1092,12 @@ export function buildValidatedImportPreview(
       categoryId,
       categoryName,
       priceInr,
+      gstRate: raw.gstRate !== null && raw.gstRate !== undefined ? normalizeGstRate(raw.gstRate, 18) : undefined,
+      deliveryChargeInr:
+        raw.deliveryChargeInr !== null && raw.deliveryChargeInr !== undefined
+          ? normalizeDeliveryCharge(raw.deliveryChargeInr, 0)
+          : undefined,
+      freeDelivery: typeof raw.freeDelivery === 'boolean' ? raw.freeDelivery : undefined,
       packagingSize: packagingSize || 'Standard',
       description: description || name,
       specifications: specs,

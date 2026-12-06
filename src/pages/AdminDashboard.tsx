@@ -8,6 +8,7 @@ import {
   FileSpreadsheet,
   FileText,
   Globe,
+  HardDrive,
   Image as ImageIcon,
   KeyRound,
   Layers,
@@ -38,14 +39,23 @@ import * as XLSX from 'xlsx';
 import { AdminAiStockManager } from '../components/admin/AdminAiStockManager';
 import { AdminBarcodeManager } from '../components/admin/AdminBarcodeManager';
 import { AdminInventoryPanel } from '../components/admin/AdminInventoryPanel';
+import { BackupsTab } from '../components/admin/BackupsTab';
 import { BarcodeScanActionModal } from '../components/admin/BarcodeScanActionModal';
 import { Code128Barcode } from '../components/admin/Code128Barcode';
+import { InvoiceEditorModal } from '../components/admin/InvoiceEditorModal';
 import { QuickOfflineSaleModal } from '../components/admin/QuickOfflineSaleModal';
 import { formatInr } from '../components/ProductCard';
 import { ProductImage } from '../components/ProductImage';
+import { TaxInvoiceDocument } from '../components/TaxInvoiceDocument';
 import { ThemeToggle } from '../components/ThemeToggle';
 import { useStore } from '../context/StoreContext';
 import { formatPaymentMethodLabel, formatPaymentStatusLabel } from '../utils/payments';
+import {
+  isStandardGstRate,
+  normalizeDeliveryCharge,
+  normalizeGstRate,
+  STANDARD_GST_RATES,
+} from '../utils/pricing';
 import type {
   AiSettings,
   AuditLogEntry,
@@ -84,6 +94,7 @@ type AdminTab =
   | 'website'
   | 'customers'
   | 'ai'
+  | 'backups'
   | 'security';
 
 interface DashboardMetrics {
@@ -169,11 +180,21 @@ export function AdminDashboard() {
   const [productQuery, setProductQuery] = useState('');
   const [productCatFilter, setProductCatFilter] = useState('all');
   const [editingProduct, setEditingProduct] = useState<Product | null>(null);
+  const [customGstMode, setCustomGstMode] = useState(false);
   const [specDraftKey, setSpecDraftKey] = useState('');
   const [specDraftVal, setSpecDraftVal] = useState('');
   const [imageUrlDraft, setImageUrlDraft] = useState('');
   const [uploadingImages, setUploadingImages] = useState(false);
   const [savingProduct, setSavingProduct] = useState(false);
+
+  useEffect(() => {
+    if (!editingProduct) {
+      setCustomGstMode(false);
+      return;
+    }
+    const rate = normalizeGstRate(editingProduct.gstRate, 18);
+    setCustomGstMode(!isStandardGstRate(rate));
+  }, [editingProduct?.id]);
 
   // Catalogue import & multi-file upload state
   const [uploadingFiles, setUploadingFiles] = useState(false);
@@ -221,6 +242,11 @@ export function AdminDashboard() {
   const [trackingUrlDraft, setTrackingUrlDraft] = useState('');
   const [savingOrder, setSavingOrder] = useState(false);
   const [printingOrder, setPrintingOrder] = useState<Order | null>(null);
+  const [editingInvoiceOrder, setEditingInvoiceOrder] = useState<Order | null>(null);
+  const [downloadingInvoicePdfId, setDownloadingInvoicePdfId] = useState<string | null>(null);
+  const [invoiceAssetUploading, setInvoiceAssetUploading] = useState<
+    'invoice-qr' | 'invoice-stamp' | 'invoice-signature' | null
+  >(null);
   const [orderProofBlobUrl, setOrderProofBlobUrl] = useState<string | null>(null);
   const [orderProofLoading, setOrderProofLoading] = useState(false);
   const [orderProofError, setOrderProofError] = useState<string | null>(null);
@@ -345,6 +371,46 @@ export function AdminDashboard() {
       loadDashboard();
     }
   }, [adminAuth.authenticated, loadDashboard]);
+
+  useEffect(() => {
+    const hash = window.location.hash || '';
+    const qIdx = hash.indexOf('?');
+    if (qIdx === -1) return;
+    const params = new URLSearchParams(hash.slice(qIdx + 1));
+    if (params.get('tab') === 'backups') {
+      setTab('backups');
+      if (params.get('drive') === 'connected') {
+        showToast('Google Drive backup destination verified and connected.', 'success');
+      }
+    }
+  }, [showToast]);
+
+  const handleOpenCatalogueDocument = async (doc: CatalogueDocumentRecord) => {
+    if (!doc.fileUrl.startsWith('/api/admin/')) {
+      const a = document.createElement('a');
+      a.href = doc.fileUrl;
+      a.target = '_blank';
+      a.rel = 'noopener noreferrer';
+      a.click();
+      return;
+    }
+    try {
+      const res = await adminFetch(doc.fileUrl);
+      if (!res.ok) {
+        const errBody = (await res.json().catch(() => ({}))) as { error?: string };
+        throw new Error(errBody.error || 'Unable to download catalogue document.');
+      }
+      const blob = await res.blob();
+      const objUrl = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = objUrl;
+      a.download = doc.filename || 'catalogue-document';
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(objUrl), 5000);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Unable to open document.', 'error');
+    }
+  };
 
   const openOrderModal = (order: Order) => {
     setSelectedOrder(order);
@@ -530,6 +596,7 @@ export function AdminDashboard() {
       name: prefillName,
       slug: '',
       sku: `TS-${String(Date.now()).slice(-6)}`,
+      hsnCode: '',
       brand: '',
       manufacturer: '',
       categoryId: firstCat?.id || 'lab-glassware',
@@ -537,6 +604,9 @@ export function AdminDashboard() {
       description: '',
       priceInr: 0,
       mrpInr: 0,
+      gstRate: 18,
+      deliveryChargeInr: 0,
+      freeDelivery: false,
       packagingSize: '1 Unit',
       specifications: {},
       stockQuantity: 10,
@@ -603,6 +673,9 @@ export function AdminDashboard() {
       const payload: Product = {
         ...editingProduct,
         categoryName: cat?.name || editingProduct.categoryName,
+        gstRate: normalizeGstRate(editingProduct.gstRate, 18),
+        deliveryChargeInr: normalizeDeliveryCharge(editingProduct.deliveryChargeInr, 0),
+        freeDelivery: Boolean(editingProduct.freeDelivery),
       };
       const res = await adminFetch('/api/admin/products', {
         method: 'POST',
@@ -644,6 +717,9 @@ export function AdminDashboard() {
       Packaging: p.packagingSize || '',
       PriceINR: p.priceInr,
       MRPINR: p.mrpInr || p.priceInr,
+      GSTRate: normalizeGstRate(p.gstRate, 18),
+      DeliveryChargeINR: normalizeDeliveryCharge(p.deliveryChargeInr, 0),
+      FreeDelivery: p.freeDelivery ? 'Yes' : 'No',
       Stock: p.stockQuantity,
       Availability: p.availability,
       SafetyClass: p.safetyClass,
@@ -1165,6 +1241,89 @@ export function AdminDashboard() {
     }
   };
 
+  const handleInvoiceAssetUpload = async (
+    slug: 'invoice-qr' | 'invoice-stamp' | 'invoice-signature',
+    fieldKey: 'invoiceQrUrl' | 'invoiceStampUrl' | 'invoiceSignatureUrl',
+    label: string,
+    file: File | undefined
+  ) => {
+    if (!file) return;
+    if (file.size === 0 || file.size > 10 * 1024 * 1024) {
+      showToast(`${label} image must be under 10 MB.`, 'error');
+      return;
+    }
+    setInvoiceAssetUploading(slug);
+    try {
+      const formData = new FormData();
+      formData.append('file', file, file.name);
+      const resp = await adminUploadFormData<{ ok?: boolean; fileUrl?: string; error?: string }>(
+        `/api/admin/settings/${slug}`,
+        formData
+      );
+      if (resp.status === 401) {
+        await refreshAdminAuth();
+        throw new Error('Administrator session expired. Please sign in again.');
+      }
+      if (!resp.ok || !resp.data.fileUrl) {
+        throw new Error(resp.data.error || `${label} upload failed.`);
+      }
+      setSettingsForm((prev) => (prev ? { ...prev, [fieldKey]: resp.data.fileUrl! } : prev));
+      await Promise.all([loadDashboard(), refreshCatalogue()]);
+      showToast(`${label} uploaded and saved.`, 'success');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : `${label} upload failed.`, 'error');
+    } finally {
+      setInvoiceAssetUploading(null);
+    }
+  };
+
+  const handleRemoveInvoiceAsset = async (
+    slug: 'invoice-qr' | 'invoice-stamp' | 'invoice-signature',
+    fieldKey: 'invoiceQrUrl' | 'invoiceStampUrl' | 'invoiceSignatureUrl',
+    label: string
+  ) => {
+    try {
+      const res = await adminFetch(`/api/admin/settings/${slug}`, { method: 'DELETE' });
+      if (!res.ok) throw new Error(`Failed to clear ${label}.`);
+      setSettingsForm((prev) => (prev ? { ...prev, [fieldKey]: '' } : prev));
+      await Promise.all([loadDashboard(), refreshCatalogue()]);
+      showToast(`${label} cleared from invoice template.`, 'info');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : `Could not clear ${label}.`, 'error');
+    }
+  };
+
+  const handleDownloadAdminInvoicePdf = async (order: Order) => {
+    setDownloadingInvoicePdfId(order.id);
+    try {
+      const res = await adminFetch(`/api/admin/orders/${encodeURIComponent(order.id)}/invoice.pdf`);
+      if (!res.ok) {
+        let msg = `Failed to generate PDF (HTTP ${res.status}).`;
+        try {
+          const payload = (await res.json()) as { error?: string };
+          if (payload.error) msg = payload.error;
+        } catch {
+          // ignore
+        }
+        throw new Error(msg);
+      }
+      const blob = await res.blob();
+      const blobUrl = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      const safeInv = (order.invoiceNumber || order.orderNumber).replace(/[^a-zA-Z0-9_-]/g, '-');
+      a.href = blobUrl;
+      a.download = `Tax-Invoice-${safeInv}.pdf`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(blobUrl), 10000);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'PDF download failed.', 'error');
+    } finally {
+      setDownloadingInvoicePdfId(null);
+    }
+  };
+
   const handleSaveBanner = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!bannerDraft) return;
@@ -1375,6 +1534,7 @@ export function AdminDashboard() {
             { id: 'website', label: 'Website & Settings', icon: Globe },
             { id: 'customers', label: 'Customers & Enquiries', icon: Users },
             { id: 'ai', label: 'Storefront AI Settings', icon: Bot },
+            { id: 'backups', label: 'Backups & Storage', icon: HardDrive },
             { id: 'security', label: 'Account Settings', icon: Shield },
           ] as const
         ).map((item) => {
@@ -1659,6 +1819,7 @@ export function AdminDashboard() {
                         <th className="py-3 px-3">Brand</th>
                         <th className="py-3 px-3">Category</th>
                         <th className="py-3 px-3">Price</th>
+                        <th className="py-3 px-3">GST &amp; Delivery</th>
                         <th className="py-3 px-3">Stock</th>
                         <th className="py-3 px-3">Safety</th>
                         <th className="py-3 px-4 text-right">Actions</th>
@@ -1692,6 +1853,22 @@ export function AdminDashboard() {
                           <td className="py-3 px-3 text-slate-600 dark:text-slate-400">{p.categoryName}</td>
                           <td className="py-3 px-3 font-mono tabular-nums font-semibold text-slate-900 dark:text-slate-100">
                             {formatInr(p.priceInr)}
+                          </td>
+                          <td className="py-3 px-3 text-[11px] font-mono text-slate-600 dark:text-slate-300 whitespace-nowrap">
+                            <div>GST {normalizeGstRate(p.gstRate, 18)}%</div>
+                            <div
+                              className={
+                                p.freeDelivery || normalizeDeliveryCharge(p.deliveryChargeInr, 0) === 0
+                                  ? 'text-emerald-700 dark:text-emerald-400 font-semibold font-sans'
+                                  : 'text-slate-500 dark:text-slate-400'
+                              }
+                            >
+                              {p.freeDelivery
+                                ? 'Free Delivery'
+                                : normalizeDeliveryCharge(p.deliveryChargeInr, 0) === 0
+                                ? 'Free Delivery'
+                                : `Del: ${formatInr(normalizeDeliveryCharge(p.deliveryChargeInr, 0))}`}
+                            </div>
                           </td>
                           <td className="py-3 px-3">
                             <span
@@ -2520,15 +2697,14 @@ export function AdminDashboard() {
                               >
                                 {extractingDocId === d.id ? 'Extracting...' : 'Extract'}
                               </button>
-                              <a
-                                href={d.fileUrl}
-                                target="_blank"
-                                rel="noreferrer"
-                                className="inline-flex items-center gap-1 text-slate-600 dark:text-slate-300 font-medium hover:underline"
+                              <button
+                                type="button"
+                                onClick={() => handleOpenCatalogueDocument(d)}
+                                className="inline-flex items-center gap-1 text-slate-600 dark:text-slate-300 font-medium hover:underline cursor-pointer"
                               >
                                 Open
                                 <ExternalLink className="w-3 h-3" />
-                              </a>
+                              </button>
                             </td>
                           </tr>
                         ))}
@@ -2703,6 +2879,15 @@ export function AdminDashboard() {
                               >
                                 <Printer className="w-3 h-3" />
                                 Invoice
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handleDownloadAdminInvoicePdf(o)}
+                                disabled={downloadingInvoicePdfId === o.id}
+                                className="inline-flex items-center gap-1 px-2.5 py-1 border border-[#0891B2] dark:border-cyan-500 text-[#0891B2] dark:text-cyan-300 rounded-md hover:bg-cyan-50 dark:hover:bg-cyan-950/30 cursor-pointer disabled:opacity-50"
+                              >
+                                <Download className="w-3 h-3" />
+                                {downloadingInvoicePdfId === o.id ? '...' : 'PDF'}
                               </button>
                             </td>
                           </tr>
@@ -2880,6 +3065,9 @@ export function AdminDashboard() {
                     />
                   </div>
                 </div>
+                <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                  Checkout calculates GST separately per product (configured in Add/Edit Product) and applies the highest non-free product delivery charge once per order.
+                </p>
 
                 <div className="flex flex-wrap gap-5 pt-2 text-xs text-slate-700 dark:text-slate-300">
                   <label className="inline-flex items-center gap-2 font-medium">
@@ -2984,7 +3172,7 @@ export function AdminDashboard() {
 
                   <div className="max-w-sm">
                     <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                      Official UPI ID (Optional)
+                      Official UPI ID (Optional — enables Dynamic Order-Amount QR)
                     </label>
                     <input
                       type="text"
@@ -2992,9 +3180,264 @@ export function AdminDashboard() {
                       onChange={(e) =>
                         setSettingsForm({ ...settingsForm, upiId: e.target.value })
                       }
-                      placeholder="Leave blank if using QR image only"
+                      placeholder="e.g. tharunscientifics@sbi (optional)"
                       className="w-full px-3 py-2 font-mono border border-slate-300 dark:border-slate-700 rounded-lg bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 placeholder:text-slate-400"
                     />
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-1">
+                      {settingsForm.upiPaymentEnabled === false
+                        ? 'Online QR Payment is currently disabled at Checkout.'
+                        : settingsForm.upiId?.includes('@')
+                        ? 'Dynamic exact-amount QR + Shop QR image are both active at Checkout.'
+                        : settingsForm.upiQrUrl
+                        ? 'Official static Shop QR image is active at Checkout.'
+                        : 'Warning: No UPI QR image or UPI ID is configured — Checkout will show a QR unavailable alert.'}
+                    </p>
+                  </div>
+                </div>
+
+                {/* Tax Invoice Page 2: Bank Details, Payment QR, Company Stamp & Signature */}
+                <div className="p-4 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/50 text-xs space-y-4">
+                  <div>
+                    <div className="font-semibold text-sm text-[#0F2547] dark:text-slate-100">
+                      Tax Invoice Bank Details, Terms &amp; Page 2 Signatory Assets
+                    </div>
+                    <p className="text-slate-600 dark:text-slate-400 mt-0.5">
+                      Printed on every Two-Page A4 Tax Invoice PDF. Already issued order amounts stay preserved.
+                    </p>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                    <div>
+                      <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                        Bank Name &amp; Branch
+                      </label>
+                      <input
+                        type="text"
+                        value={settingsForm.bankName || ''}
+                        onChange={(e) =>
+                          setSettingsForm({ ...settingsForm, bankName: e.target.value })
+                        }
+                        placeholder="UNION BANK OF INDIA, VIJAYAWADA"
+                        className="w-full px-3 py-2 border border-slate-300 dark:border-slate-700 rounded-lg bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100"
+                      />
+                    </div>
+                    <div>
+                      <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                        Bank Account Number
+                      </label>
+                      <input
+                        type="text"
+                        value={settingsForm.bankAccountNumber || ''}
+                        onChange={(e) =>
+                          setSettingsForm({ ...settingsForm, bankAccountNumber: e.target.value })
+                        }
+                        placeholder="407505080000106"
+                        className="w-full px-3 py-2 font-mono border border-slate-300 dark:border-slate-700 rounded-lg bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100"
+                      />
+                    </div>
+                    <div>
+                      <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                        IFSC Code
+                      </label>
+                      <input
+                        type="text"
+                        value={settingsForm.bankIfsc || ''}
+                        onChange={(e) =>
+                          setSettingsForm({
+                            ...settingsForm,
+                            bankIfsc: e.target.value.toUpperCase(),
+                          })
+                        }
+                        placeholder="UBIN0540757"
+                        className="w-full px-3 py-2 font-mono border border-slate-300 dark:border-slate-700 rounded-lg bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100"
+                      />
+                    </div>
+                  </div>
+
+                  <div>
+                    <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                      Default Invoice Terms &amp; Conditions
+                    </label>
+                    <textarea
+                      rows={2}
+                      value={settingsForm.invoiceTerms ?? ''}
+                      onChange={(e) =>
+                        setSettingsForm({ ...settingsForm, invoiceTerms: e.target.value })
+                      }
+                      placeholder="Thanks for doing business with us!"
+                      className="w-full px-3 py-2 border border-slate-300 dark:border-slate-700 rounded-lg bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100"
+                    />
+                  </div>
+
+                  <div className="grid grid-cols-1 md:grid-cols-3 gap-4 pt-1">
+                    {/* Invoice Payment QR */}
+                    <div className="p-3 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 space-y-2">
+                      <div className="font-semibold text-slate-800 dark:text-slate-200">
+                        Invoice Payment QR (Page 2)
+                      </div>
+                      {settingsForm.invoiceQrUrl ? (
+                        <img
+                          src={settingsForm.invoiceQrUrl}
+                          alt="Invoice QR"
+                          className="w-20 h-20 object-contain border border-slate-200 rounded bg-white p-1"
+                        />
+                      ) : (
+                        <div className="w-20 h-20 border border-dashed border-slate-300 rounded flex items-center justify-center text-[11px] text-slate-400">
+                          Cleared
+                        </div>
+                      )}
+                      <div className="flex flex-wrap gap-2">
+                        <label className="inline-flex items-center gap-1 px-2.5 py-1.5 bg-[#0F2547] dark:bg-cyan-600 text-white rounded-md font-semibold cursor-pointer">
+                          <Upload className="w-3 h-3" />
+                          {invoiceAssetUploading === 'invoice-qr' ? 'Uploading...' : 'Upload PNG/JPG'}
+                          <input
+                            type="file"
+                            accept="image/png,image/jpeg"
+                            disabled={invoiceAssetUploading === 'invoice-qr'}
+                            onChange={(e) => {
+                              const f = e.target.files?.[0];
+                              e.target.value = '';
+                              handleInvoiceAssetUpload(
+                                'invoice-qr',
+                                'invoiceQrUrl',
+                                'Invoice Payment QR',
+                                f
+                              );
+                            }}
+                            className="hidden"
+                          />
+                        </label>
+                        {settingsForm.invoiceQrUrl && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              handleRemoveInvoiceAsset(
+                                'invoice-qr',
+                                'invoiceQrUrl',
+                                'Invoice Payment QR'
+                              )
+                            }
+                            className="px-2.5 py-1.5 border border-rose-300 text-rose-700 dark:text-rose-400 rounded-md font-semibold cursor-pointer"
+                          >
+                            Clear
+                          </button>
+                        )}
+                      </div>
+                    </div>
+
+                    {/* Company Stamp */}
+                    <div className="p-3 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 space-y-2">
+                      <div className="font-semibold text-slate-800 dark:text-slate-200">
+                        Company Stamp (Page 2)
+                      </div>
+                      {settingsForm.invoiceStampUrl ? (
+                        <img
+                          src={settingsForm.invoiceStampUrl}
+                          alt="Company Stamp"
+                          className="w-24 h-20 object-contain border border-slate-200 rounded bg-white p-1"
+                        />
+                      ) : (
+                        <div className="w-24 h-20 border border-dashed border-slate-300 rounded flex items-center justify-center text-[11px] text-slate-400">
+                          No Stamp
+                        </div>
+                      )}
+                      <div className="flex flex-wrap gap-2">
+                        <label className="inline-flex items-center gap-1 px-2.5 py-1.5 bg-[#0F2547] dark:bg-cyan-600 text-white rounded-md font-semibold cursor-pointer">
+                          <Upload className="w-3 h-3" />
+                          {invoiceAssetUploading === 'invoice-stamp'
+                            ? 'Uploading...'
+                            : 'Upload PNG/JPG'}
+                          <input
+                            type="file"
+                            accept="image/png,image/jpeg"
+                            disabled={invoiceAssetUploading === 'invoice-stamp'}
+                            onChange={(e) => {
+                              const f = e.target.files?.[0];
+                              e.target.value = '';
+                              handleInvoiceAssetUpload(
+                                'invoice-stamp',
+                                'invoiceStampUrl',
+                                'Company Stamp',
+                                f
+                              );
+                            }}
+                            className="hidden"
+                          />
+                        </label>
+                        {settingsForm.invoiceStampUrl && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              handleRemoveInvoiceAsset(
+                                'invoice-stamp',
+                                'invoiceStampUrl',
+                                'Company Stamp'
+                              )
+                            }
+                            className="px-2.5 py-1.5 border border-rose-300 text-rose-700 dark:text-rose-400 rounded-md font-semibold cursor-pointer"
+                          >
+                            Clear
+                          </button>
+                        )}
+                      </div>
+                    </div>
+
+                    {/* Authorized Signature */}
+                    <div className="p-3 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 space-y-2">
+                      <div className="font-semibold text-slate-800 dark:text-slate-200">
+                        Separate Signature Image (Optional)
+                      </div>
+                      {settingsForm.invoiceSignatureUrl ? (
+                        <img
+                          src={settingsForm.invoiceSignatureUrl}
+                          alt="Authorized Signature"
+                          className="w-24 h-20 object-contain border border-slate-200 rounded bg-white p-1"
+                        />
+                      ) : (
+                        <div className="w-24 h-20 border border-dashed border-slate-300 rounded flex items-center justify-center text-[11px] text-slate-400 text-center px-1">
+                          Included in Stamp / None
+                        </div>
+                      )}
+                      <div className="flex flex-wrap gap-2">
+                        <label className="inline-flex items-center gap-1 px-2.5 py-1.5 bg-[#0F2547] dark:bg-cyan-600 text-white rounded-md font-semibold cursor-pointer">
+                          <Upload className="w-3 h-3" />
+                          {invoiceAssetUploading === 'invoice-signature'
+                            ? 'Uploading...'
+                            : 'Upload PNG/JPG'}
+                          <input
+                            type="file"
+                            accept="image/png,image/jpeg"
+                            disabled={invoiceAssetUploading === 'invoice-signature'}
+                            onChange={(e) => {
+                              const f = e.target.files?.[0];
+                              e.target.value = '';
+                              handleInvoiceAssetUpload(
+                                'invoice-signature',
+                                'invoiceSignatureUrl',
+                                'Authorized Signature',
+                                f
+                              );
+                            }}
+                            className="hidden"
+                          />
+                        </label>
+                        {settingsForm.invoiceSignatureUrl && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              handleRemoveInvoiceAsset(
+                                'invoice-signature',
+                                'invoiceSignatureUrl',
+                                'Authorized Signature'
+                              )
+                            }
+                            className="px-2.5 py-1.5 border border-rose-300 text-rose-700 dark:text-rose-400 rounded-md font-semibold cursor-pointer"
+                          >
+                            Clear
+                          </button>
+                        )}
+                      </div>
+                    </div>
                   </div>
                 </div>
 
@@ -3750,6 +4193,18 @@ export function AdminDashboard() {
             </div>
           )}
 
+          {/* ======================== BACKUPS & CLOUD STORAGE TAB ======================== */}
+          {tab === 'backups' && (
+            <BackupsTab
+              adminFetch={adminFetch}
+              showToast={showToast}
+              onRestored={async () => {
+                await loadDashboard();
+                await refreshCatalogue();
+              }}
+            />
+          )}
+
           {/* ======================== SECURITY & AUDIT LOGS TAB ======================== */}
           {tab === 'security' && (
             <div className="no-print space-y-6">
@@ -3973,6 +4428,19 @@ export function AdminDashboard() {
                 />
               </div>
               <div>
+                <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                  HSN / SAC Code (For GST Invoice)
+                </label>
+                <input
+                  value={editingProduct.hsnCode || ''}
+                  onChange={(e) =>
+                    setEditingProduct({ ...editingProduct, hsnCode: e.target.value })
+                  }
+                  placeholder="e.g. 90279090 or 70179090"
+                  className="w-full px-3 py-2 font-mono border border-slate-300 dark:border-slate-700 rounded-lg bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 placeholder:text-slate-400"
+                />
+              </div>
+              <div>
                 <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">Category</label>
                 <select
                   value={editingProduct.categoryId}
@@ -3989,17 +4457,109 @@ export function AdminDashboard() {
                 </select>
               </div>
               <div>
-                <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">Price (INR)</label>
+                <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">Price (INR, Excl. GST)</label>
                 <input
                   required
                   type="number"
                   min={0}
+                  step="0.01"
                   value={editingProduct.priceInr}
                   onChange={(e) =>
                     setEditingProduct({ ...editingProduct, priceInr: Number(e.target.value) || 0 })
                   }
                   className="w-full px-3 py-2 font-mono border border-slate-300 dark:border-slate-700 rounded-lg bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100"
                 />
+              </div>
+              <div>
+                <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                  GST Rate (%)
+                </label>
+                <div className="flex gap-2">
+                  <select
+                    value={
+                      customGstMode || !isStandardGstRate(normalizeGstRate(editingProduct.gstRate, 18))
+                        ? 'custom'
+                        : String(normalizeGstRate(editingProduct.gstRate, 18))
+                    }
+                    onChange={(e) => {
+                      if (e.target.value === 'custom') {
+                        setCustomGstMode(true);
+                      } else {
+                        setCustomGstMode(false);
+                        setEditingProduct({
+                          ...editingProduct,
+                          gstRate: Number(e.target.value),
+                        });
+                      }
+                    }}
+                    className="flex-1 px-3 py-2 border border-slate-300 dark:border-slate-700 rounded-lg bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100"
+                  >
+                    {STANDARD_GST_RATES.map((rate) => (
+                      <option key={rate} value={String(rate)}>
+                        {rate}% GST
+                      </option>
+                    ))}
+                    <option value="custom">Custom (%)</option>
+                  </select>
+                  {(customGstMode || !isStandardGstRate(normalizeGstRate(editingProduct.gstRate, 18))) && (
+                    <input
+                      type="number"
+                      min={0}
+                      max={100}
+                      step="0.01"
+                      placeholder="%"
+                      value={editingProduct.gstRate ?? 18}
+                      onChange={(e) =>
+                        setEditingProduct({
+                          ...editingProduct,
+                          gstRate: Math.max(0, Math.min(100, Number(e.target.value) || 0)),
+                        })
+                      }
+                      className="w-24 px-2.5 py-2 font-mono border border-slate-300 dark:border-slate-700 rounded-lg bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100"
+                    />
+                  )}
+                </div>
+              </div>
+              <div>
+                <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                  Delivery Charge (₹)
+                </label>
+                <input
+                  type="number"
+                  min={0}
+                  step="0.01"
+                  value={editingProduct.deliveryChargeInr ?? 0}
+                  onChange={(e) =>
+                    setEditingProduct({
+                      ...editingProduct,
+                      deliveryChargeInr: Math.max(0, Number(e.target.value) || 0),
+                    })
+                  }
+                  disabled={Boolean(editingProduct.freeDelivery)}
+                  className="w-full px-3 py-2 font-mono border border-slate-300 dark:border-slate-700 rounded-lg bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 disabled:opacity-50"
+                />
+                {editingProduct.freeDelivery && (
+                  <p className="text-[11px] text-emerald-700 dark:text-emerald-400 mt-1">
+                    Free Delivery enabled — contributes ₹0 to order delivery.
+                  </p>
+                )}
+              </div>
+              <div className="flex items-center sm:pt-5">
+                <label className="inline-flex items-center gap-2.5 px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/60 cursor-pointer w-full">
+                  <input
+                    type="checkbox"
+                    checked={Boolean(editingProduct.freeDelivery)}
+                    onChange={(e) =>
+                      setEditingProduct({
+                        ...editingProduct,
+                        freeDelivery: e.target.checked,
+                      })
+                    }
+                  />
+                  <span className="font-semibold text-slate-800 dark:text-slate-200">
+                    Free Delivery (₹0 charge)
+                  </span>
+                </label>
               </div>
               <div>
                 <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">Stock Quantity</label>
@@ -4320,7 +4880,8 @@ export function AdminDashboard() {
                   <tr>
                     <th className="p-2.5">Item</th>
                     <th className="p-2.5">Qty</th>
-                    <th className="p-2.5 text-right">Amount</th>
+                    <th className="p-2.5 text-right">GST</th>
+                    <th className="p-2.5 text-right">Taxable</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
@@ -4331,17 +4892,40 @@ export function AdminDashboard() {
                         <div className="font-mono text-[11px] text-slate-500 dark:text-slate-400">{item.sku}</div>
                       </td>
                       <td className="p-2.5 font-mono text-slate-700 dark:text-slate-300">{item.quantity}</td>
+                      <td className="p-2.5 text-right font-mono text-[11px] text-slate-600 dark:text-slate-400">
+                        {typeof item.gstRate === 'number'
+                          ? `${item.gstRate}% (${formatInr(item.gstAmountInr ?? 0)})`
+                          : '—'}
+                      </td>
                       <td className="p-2.5 text-right font-mono text-slate-900 dark:text-slate-100">{formatInr(item.lineTotalInr)}</td>
                     </tr>
                   ))}
                 </tbody>
               </table>
               <div className="p-3 bg-slate-50 dark:bg-slate-800/60 border-t border-slate-200 dark:border-slate-800 space-y-1 text-right font-mono text-slate-700 dark:text-slate-300">
-                <div>Subtotal: {formatInr(selectedOrder.subtotalInr)}</div>
-                <div>GST: {formatInr(selectedOrder.gstInr)}</div>
-                <div>Delivery: {formatInr(selectedOrder.deliveryChargeInr)}</div>
+                <div>Product Subtotal: {formatInr(selectedOrder.subtotalInr)}</div>
+                <div>Product-wise GST: {formatInr(selectedOrder.gstInr)}</div>
+                {selectedOrder.gstBreakdown && selectedOrder.gstBreakdown.length > 0 && (
+                  <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                    {selectedOrder.gstBreakdown.map((slab) => (
+                      <div key={slab.gstRate}>
+                        GST @ {slab.gstRate}%: {formatInr(slab.gstAmountInr)}
+                      </div>
+                    ))}
+                  </div>
+                )}
+                <div>
+                  Delivery Charges:{' '}
+                  {selectedOrder.deliveryChargeInr === 0 ? 'Free Delivery' : formatInr(selectedOrder.deliveryChargeInr)}
+                </div>
+                {typeof selectedOrder.roundOffInr === 'number' && selectedOrder.roundOffInr !== 0 && (
+                  <div>
+                    Round Off: {selectedOrder.roundOffInr > 0 ? '+' : '-'}
+                    {formatInr(Math.abs(selectedOrder.roundOffInr))}
+                  </div>
+                )}
                 <div className="font-bold text-sm text-[#0F2547] dark:text-slate-100">
-                  Total: {formatInr(selectedOrder.totalInr)}
+                  Final Grand Total: {formatInr(selectedOrder.totalInr)}
                 </div>
               </div>
             </div>
@@ -4539,13 +5123,33 @@ export function AdminDashboard() {
                 <button
                   type="button"
                   onClick={() => {
+                    setEditingInvoiceOrder(selectedOrder);
+                    setSelectedOrder(null);
+                  }}
+                  className="inline-flex items-center gap-1.5 px-3 py-2 border border-[#0891B2] dark:border-cyan-500 text-[#0891B2] dark:text-cyan-300 rounded-lg font-semibold cursor-pointer"
+                >
+                  <Pencil className="w-3.5 h-3.5" />
+                  Edit Invoice Details
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
                     setPrintingOrder(selectedOrder);
                     setSelectedOrder(null);
                   }}
                   className="inline-flex items-center gap-1.5 px-3 py-2 border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200 rounded-lg font-semibold cursor-pointer"
                 >
                   <Printer className="w-3.5 h-3.5" />
-                  Print GST Invoice
+                  Tax Invoice
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleDownloadAdminInvoicePdf(selectedOrder)}
+                  disabled={downloadingInvoicePdfId === selectedOrder.id}
+                  className="inline-flex items-center gap-1.5 px-3 py-2 bg-[#0891B2] hover:bg-cyan-700 text-white rounded-lg font-semibold cursor-pointer disabled:opacity-50"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  {downloadingInvoicePdfId === selectedOrder.id ? 'Generating...' : 'Download 2-Page PDF'}
                 </button>
               </div>
 
@@ -4731,22 +5335,44 @@ export function AdminDashboard() {
         </div>
       )}
 
-      {/* ======================== PRINTABLE GST INVOICE MODAL ======================== */}
+      {/* ======================== PRINTABLE TWO-PAGE GST INVOICE MODAL ======================== */}
       {printingOrder && data && (
         <div className="fixed inset-0 z-50 bg-slate-900/60 dark:bg-slate-950/80 flex items-center justify-center p-4 overflow-y-auto">
-          <div className="bg-white rounded-2xl max-w-3xl w-full p-6 space-y-5 shadow-2xl">
-            <div className="no-print flex items-center justify-between border-b border-slate-200 pb-3">
+          <div className="bg-white rounded-2xl max-w-4xl w-full p-5 sm:p-6 space-y-4 shadow-2xl max-h-[94vh] overflow-y-auto">
+            <div className="no-print flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 pb-3">
               <span className="font-display font-bold text-[#0F2547]">
-                Tax Invoice Preview — #{printingOrder.orderNumber}
+                Tax Invoice Preview — #{printingOrder.invoiceNumber || printingOrder.orderNumber}
               </span>
-              <div className="flex gap-2">
+              <div className="flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setEditingInvoiceOrder(printingOrder);
+                    setPrintingOrder(null);
+                  }}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold border border-slate-300 text-slate-700 rounded-lg hover:bg-slate-100 cursor-pointer"
+                >
+                  <Pencil className="w-3.5 h-3.5" />
+                  Edit Invoice
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleDownloadAdminInvoicePdf(printingOrder)}
+                  disabled={downloadingInvoicePdfId === printingOrder.id}
+                  className="inline-flex items-center gap-1.5 px-4 py-1.5 text-xs font-semibold bg-[#0891B2] hover:bg-cyan-700 text-white rounded-lg cursor-pointer disabled:opacity-50"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  {downloadingInvoicePdfId === printingOrder.id
+                    ? 'Generating PDF...'
+                    : 'Download Two-Page PDF'}
+                </button>
                 <button
                   type="button"
                   onClick={() => window.print()}
                   className="inline-flex items-center gap-1.5 px-4 py-1.5 text-xs font-semibold bg-[#0F2547] text-white rounded-lg cursor-pointer"
                 >
                   <Printer className="w-3.5 h-3.5" />
-                  Print / Save PDF
+                  Print
                 </button>
                 <button
                   type="button"
@@ -4758,127 +5384,28 @@ export function AdminDashboard() {
               </div>
             </div>
 
-            <div id="printable-invoice" className="space-y-6 text-xs text-slate-800 p-2">
-              <div className="flex justify-between items-start border-b border-slate-300 pb-4">
-                <div>
-                  <div className="font-display text-xl font-bold text-[#0F2547]">
-                    {data.settings.businessName}
-                  </div>
-                  {data.settings.contactPerson && (
-                    <div className="text-slate-700 font-medium mt-0.5">
-                      Contact Person: {data.settings.contactPerson}
-                    </div>
-                  )}
-                  <div className="mt-1 text-slate-600">
-                    {data.settings.address}, {data.settings.city} – {data.settings.pinCode}, {data.settings.state}, India
-                  </div>
-                  <div className="text-slate-600">
-                    Mobile: {data.settings.phone}
-                    {data.settings.secondaryPhone ? `, ${data.settings.secondaryPhone}` : ''} · Email: {data.settings.email}
-                  </div>
-                  {data.settings.gstin && (
-                    <div className="font-mono text-[11px] font-semibold text-[#0F2547] mt-0.5">
-                      GSTIN: {data.settings.gstin}
-                    </div>
-                  )}
-                </div>
-                <div className="text-right">
-                  <div className="text-sm font-bold uppercase tracking-wider text-[#0F2547]">
-                    Tax Invoice / Order Slip
-                  </div>
-                  <div className="font-mono font-bold mt-1">#{printingOrder.orderNumber}</div>
-                  <div className="text-slate-500">
-                    Date: {new Date(printingOrder.createdAt).toLocaleDateString('en-IN')}
-                  </div>
-                </div>
-              </div>
-
-              <div className="grid grid-cols-2 gap-4">
-                <div>
-                  <div className="font-bold text-[#0F2547] mb-1">Billed &amp; Shipped To:</div>
-                  <div className="font-semibold">{printingOrder.customerName}</div>
-                  <div>{printingOrder.shippingAddress.line1}</div>
-                  <div>
-                    {printingOrder.shippingAddress.city}, {printingOrder.shippingAddress.state} -{' '}
-                    {printingOrder.shippingAddress.pinCode}
-                  </div>
-                  <div>Phone: {printingOrder.customerPhone}</div>
-                </div>
-                <div className="text-right">
-                  <div>
-                    <span className="font-semibold">Payment Mode:</span>{' '}
-                    {formatPaymentMethodLabel(printingOrder.paymentMethod)} ({formatPaymentStatusLabel(printingOrder.paymentStatus)})
-                  </div>
-                  {printingOrder.paymentReferenceId && (
-                    <div className="font-mono text-[11px]">
-                      <span className="font-semibold">UPI Ref / UTR:</span> {printingOrder.paymentReferenceId}
-                    </div>
-                  )}
-                  <div>
-                    <span className="font-semibold">Order Status:</span> {printingOrder.status}
-                  </div>
-                  {printingOrder.trackingNumber && (
-                    <div>
-                      <span className="font-semibold">Tracking:</span> {printingOrder.trackingNumber}
-                    </div>
-                  )}
-                </div>
-              </div>
-
-              <table className="w-full border-collapse border border-slate-300">
-                <thead className="bg-slate-100">
-                  <tr>
-                    <th className="border border-slate-300 p-2 text-left">SKU</th>
-                    <th className="border border-slate-300 p-2 text-left">Product Description</th>
-                    <th className="border border-slate-300 p-2 text-right">Qty</th>
-                    <th className="border border-slate-300 p-2 text-right">Unit Price</th>
-                    <th className="border border-slate-300 p-2 text-right">Total</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {printingOrder.items.map((item, idx) => (
-                    <tr key={idx}>
-                      <td className="border border-slate-300 p-2 font-mono">{item.sku}</td>
-                      <td className="border border-slate-300 p-2">
-                        {item.name} ({item.packagingSize})
-                      </td>
-                      <td className="border border-slate-300 p-2 text-right font-mono">
-                        {item.quantity}
-                      </td>
-                      <td className="border border-slate-300 p-2 text-right font-mono">
-                        {formatInr(item.unitPriceInr)}
-                      </td>
-                      <td className="border border-slate-300 p-2 text-right font-mono">
-                        {formatInr(item.lineTotalInr)}
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-
-              <div className="flex justify-end">
-                <div className="w-64 space-y-1.5 font-mono">
-                  <div className="flex justify-between">
-                    <span>Subtotal:</span>
-                    <span>{formatInr(printingOrder.subtotalInr)}</span>
-                  </div>
-                  <div className="flex justify-between">
-                    <span>GST ({data.settings.gstPercent}%):</span>
-                    <span>{formatInr(printingOrder.gstInr)}</span>
-                  </div>
-                  <div className="flex justify-between">
-                    <span>Delivery:</span>
-                    <span>{formatInr(printingOrder.deliveryChargeInr)}</span>
-                  </div>
-                  <div className="flex justify-between font-bold text-sm border-t border-slate-300 pt-1.5 text-[#0F2547]">
-                    <span>Grand Total:</span>
-                    <span>{formatInr(printingOrder.totalInr)}</span>
-                  </div>
-                </div>
-              </div>
-            </div>
+            <TaxInvoiceDocument
+              order={printingOrder}
+              settings={data.settings}
+              websiteContent={data.websiteContent}
+            />
           </div>
         </div>
+      )}
+
+      {/* ======================== EDIT INVOICE MODAL ======================== */}
+      {editingInvoiceOrder && data && (
+        <InvoiceEditorModal
+          order={editingInvoiceOrder}
+          settings={data.settings}
+          adminFetch={adminFetch}
+          onClose={() => setEditingInvoiceOrder(null)}
+          onSaved={async (updatedOrder) => {
+            await loadDashboard();
+            setPrintingOrder(updatedOrder);
+          }}
+          showToast={showToast}
+        />
       )}
 
       {/* ======================== QUICK OFFLINE SALE MODAL ======================== */}

@@ -3,7 +3,10 @@ rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
 
-    // 1. Global Safety Net (Default Deny)
+    // 1. Global Safety Net (Default Deny — locks server-only collections such as
+    // admin_accounts, admin_sessions, audit_logs, backup_logs, backup_oauth_states,
+    // inventory, stock_movements, offline_sales, ai_stock_proposals, uploaded_assets,
+    // catalogue_documents, sku_index, barcode_index, invoice_number_index)
     match /{document=**} {
       allow read, write: if false;
     }
@@ -40,7 +43,7 @@ service cloud.firestore {
 
     function isAdmin() {
       return isVerifiedUser() && (
-        request.auth.token.email == 'pathanadil2004@gmail.com' ||
+        request.auth.token.email == 'vadlacharan2000@gmail.com' ||
         exists(/databases/$(database)/documents/admins/$(request.auth.uid))
       );
     }
@@ -53,8 +56,9 @@ service cloud.firestore {
           'requiresDocumentation', 'isSampleData', 'createdAt', 'updatedAt'
         ]) &&
         data.keys().hasOnly([
-          'id', 'name', 'slug', 'sku', 'brand', 'manufacturer',
+          'id', 'name', 'slug', 'sku', 'barcode', 'hsnCode', 'brand', 'manufacturer',
           'categoryId', 'categoryName', 'description', 'priceInr', 'mrpInr',
+          'gstRate', 'deliveryChargeInr', 'freeDelivery',
           'packagingSize', 'specifications', 'stockQuantity', 'availability',
           'safetyClass', 'restrictionNotice', 'requiresDocumentation',
           'isSampleData', 'isFeatured', 'isBestSeller', 'isNewArrival',
@@ -65,6 +69,8 @@ service cloud.firestore {
         data.name is string && data.name.size() >= 2 && data.name.size() <= 180 &&
         (!('slug' in data) || (data.slug is string && data.slug.size() <= 200)) &&
         data.sku is string && data.sku.size() >= 2 && data.sku.size() <= 64 &&
+        (!('barcode' in data) || (data.barcode is string && data.barcode.size() <= 64)) &&
+        (!('hsnCode' in data) || (data.hsnCode is string && data.hsnCode.size() <= 32)) &&
         data.brand is string && data.brand.size() >= 1 && data.brand.size() <= 100 &&
         (!('manufacturer' in data) || (data.manufacturer is string && data.manufacturer.size() <= 120)) &&
         isValidId(data.categoryId) &&
@@ -72,10 +78,13 @@ service cloud.firestore {
         (!('description' in data) || (data.description is string && data.description.size() <= 4000)) &&
         data.priceInr is number && data.priceInr >= 0 && data.priceInr <= 100000000 &&
         (!('mrpInr' in data) || (data.mrpInr is number && data.mrpInr >= 0 && data.mrpInr <= 100000000)) &&
+        (!('gstRate' in data) || (data.gstRate is number && data.gstRate >= 0 && data.gstRate <= 100)) &&
+        (!('deliveryChargeInr' in data) || (data.deliveryChargeInr is number && data.deliveryChargeInr >= 0 && data.deliveryChargeInr <= 1000000)) &&
+        (!('freeDelivery' in data) || data.freeDelivery is bool) &&
         (!('packagingSize' in data) || (data.packagingSize is string && data.packagingSize.size() <= 80)) &&
         (!('specifications' in data) || data.specifications is map) &&
         data.stockQuantity is int && data.stockQuantity >= 0 && data.stockQuantity <= 1000000 &&
-        data.availability in ['in_stock', 'low_stock', 'out_of_stock'] &&
+        data.availability in ['in_stock', 'low_stock', 'out_of_stock', 'unconfirmed'] &&
         data.safetyClass in ['standard', 'hazardous', 'restricted'] &&
         (!('restrictionNotice' in data) || (data.restrictionNotice is string && data.restrictionNotice.size() <= 500)) &&
         data.requiresDocumentation is bool &&
@@ -105,13 +114,14 @@ service cloud.firestore {
 
     function isValidUserProfile(data, userId) {
       return data.keys().hasAll(['uid', 'displayName', 'email', 'createdAt', 'updatedAt']) &&
-        data.keys().hasOnly(['uid', 'displayName', 'email', 'phone', 'institutionName', 'gstNumber', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['uid', 'displayName', 'email', 'phone', 'institutionName', 'gstNumber', 'isDisabled', 'createdAt', 'updatedAt']) &&
         data.uid == userId &&
         data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 120 &&
         data.email is string && data.email.size() >= 3 && data.email.size() <= 180 &&
         (!('phone' in data) || (data.phone is string && data.phone.size() <= 24)) &&
         (!('institutionName' in data) || (data.institutionName is string && data.institutionName.size() <= 160)) &&
         (!('gstNumber' in data) || (data.gstNumber is string && data.gstNumber.size() <= 32)) &&
+        (!('isDisabled' in data) || data.isDisabled is bool) &&
         data.createdAt is string && data.createdAt.size() <= 40 &&
         data.updatedAt is string && data.updatedAt.size() <= 40;
     }
@@ -148,13 +158,6 @@ service cloud.firestore {
           'gstInr', 'deliveryChargeInr', 'totalInr', 'paymentMethod',
           'paymentStatus', 'status', 'createdAt', 'updatedAt'
         ]) &&
-        data.keys().hasOnly([
-          'id', 'orderNumber', 'userId', 'customerName', 'customerEmail',
-          'customerPhone', 'shippingAddress', 'items', 'subtotalInr',
-          'gstInr', 'deliveryChargeInr', 'totalInr', 'paymentMethod',
-          'paymentStatus', 'status', 'complianceDocumentRef', 'notes',
-          'createdAt', 'updatedAt'
-        ]) &&
         isValidId(data.id) &&
         data.orderNumber is string && data.orderNumber.size() >= 4 && data.orderNumber.size() <= 40 &&
         isValidId(data.userId) &&
@@ -167,8 +170,8 @@ service cloud.firestore {
         data.gstInr is number && data.gstInr >= 0 &&
         data.deliveryChargeInr is number && data.deliveryChargeInr >= 0 &&
         data.totalInr is number && data.totalInr >= 0 &&
-        data.paymentMethod in ['cod', 'quote_request'] &&
-        data.paymentStatus in ['pending_cod', 'quote_requested', 'paid_verified'] &&
+        data.paymentMethod in ['upi_qr', 'cod', 'quote_request'] &&
+        data.paymentStatus in ['payment_verification_pending', 'paid_verified', 'payment_rejected', 'pending_cod', 'quote_requested'] &&
         data.status in ['Pending', 'Confirmed', 'Processing', 'Shipped', 'Delivered', 'Cancelled'] &&
         (!('complianceDocumentRef' in data) || (data.complianceDocumentRef is string && data.complianceDocumentRef.size() <= 300)) &&
         (!('notes' in data) || (data.notes is string && data.notes.size() <= 500)) &&
@@ -206,19 +209,10 @@ service cloud.firestore {
       return data.keys().hasAll([
           'businessName', 'address', 'phone', 'email', 'openingHours',
           'gstPercent', 'freeDeliveryThresholdInr', 'standardDeliveryFeeInr',
-          'codEnabled', 'quoteRequestEnabled', 'onlinePaymentGatewayConfigured', 'updatedAt'
-        ]) &&
-        data.keys().hasOnly([
-          'businessName', 'address', 'city', 'state', 'pinCode', 'phone', 'email',
-          'openingHours', 'gstPercent', 'freeDeliveryThresholdInr', 'standardDeliveryFeeInr',
-          'codEnabled', 'quoteRequestEnabled', 'onlinePaymentGatewayConfigured',
-          'isPlaceholderContact', 'updatedAt'
+          'codEnabled', 'quoteRequestEnabled', 'updatedAt'
         ]) &&
         data.businessName is string && data.businessName.size() >= 2 && data.businessName.size() <= 120 &&
         data.address is string && data.address.size() >= 4 && data.address.size() <= 300 &&
-        (!('city' in data) || (data.city is string && data.city.size() <= 80)) &&
-        (!('state' in data) || (data.state is string && data.state.size() <= 80)) &&
-        (!('pinCode' in data) || (data.pinCode is string && data.pinCode.size() <= 12)) &&
         data.phone is string && data.phone.size() >= 4 && data.phone.size() <= 40 &&
         data.email is string && data.email.size() >= 4 && data.email.size() <= 120 &&
         data.openingHours is string && data.openingHours.size() >= 4 && data.openingHours.size() <= 160 &&
@@ -227,8 +221,6 @@ service cloud.firestore {
         data.standardDeliveryFeeInr is number && data.standardDeliveryFeeInr >= 0 &&
         data.codEnabled is bool &&
         data.quoteRequestEnabled is bool &&
-        data.onlinePaymentGatewayConfigured is bool &&
-        (!('isPlaceholderContact' in data) || data.isPlaceholderContact is bool) &&
         data.updatedAt is string && data.updatedAt.size() <= 40;
     }
 
@@ -265,7 +257,9 @@ service cloud.firestore {
     match /users/{userId} {
       allow list: if isAdmin();
       allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
-      allow create: if isVerifiedUser() && isValidId(userId) && isOwner(userId) && isValidUserProfile(incoming(), userId);
+      allow create: if isVerifiedUser() && isValidId(userId) && isOwner(userId) &&
+        isValidUserProfile(incoming(), userId) &&
+        (!('isDisabled' in incoming()) || incoming().isDisabled == false);
       allow update: if isVerifiedUser() && isValidId(userId) && (isOwner(userId) || isAdmin()) &&
         isValidUserProfile(incoming(), userId) &&
         incoming().uid == existing().uid &&
@@ -298,7 +292,7 @@ service cloud.firestore {
       }
     }
 
-    // Orders (Secure Query Enforcer + Terminal State Lock)
+    // Orders (Secure Query Enforcer + Terminal State Lock; backend Admin SDK handles inventory & payment proofs)
     match /orders/{orderId} {
       allow list: if isAdmin() || (isSignedIn() && resource.data.userId == request.auth.uid);
       allow get: if isValidId(orderId) && (isAdmin() || (isSignedIn() && existing().userId == request.auth.uid));
@@ -306,7 +300,7 @@ service cloud.firestore {
         incoming().id == orderId &&
         incoming().userId == request.auth.uid &&
         incoming().status == 'Pending' &&
-        incoming().paymentStatus in ['pending_cod', 'quote_requested'];
+        incoming().paymentStatus in ['pending_cod', 'quote_requested', 'payment_verification_pending'];
       allow update: if isSignedIn() && isValidId(orderId) && isValidOrder(incoming()) &&
         incoming().id == existing().id &&
         incoming().orderNumber == existing().orderNumber &&
@@ -342,11 +336,11 @@ service cloud.firestore {
       allow delete: if isAdmin() && isValidId(bannerId);
     }
 
-    // Store Settings
+    // Settings (Only 'store' and 'website' are publicly readable; google_drive_auth, server_config, backup_lock are Admin-SDK-only!)
     match /settings/{settingId} {
-      allow list: if true;
-      allow get: if isValidId(settingId);
-      allow create, update: if isAdmin() && isValidId(settingId) && isValidStoreSettings(incoming());
+      allow list: if isAdmin();
+      allow get: if isValidId(settingId) && (settingId in ['store', 'website'] || isAdmin());
+      allow create, update: if isAdmin() && settingId == 'store' && isValidStoreSettings(incoming());
       allow delete: if isAdmin() && isValidId(settingId);
     }
 

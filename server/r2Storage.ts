@@ -1,0 +1,422 @@
+import crypto from 'crypto';
+import {
+  DeleteObjectCommand,
+  GetObjectCommand,
+  HeadBucketCommand,
+  HeadObjectCommand,
+  ListObjectsV2Command,
+  PutObjectCommand,
+  S3Client,
+} from '@aws-sdk/client-s3';
+import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
+import type { StorageBucketStats } from '../src/types/store.ts';
+
+export interface R2Config {
+  accountId: string;
+  accessKeyId: string;
+  secretAccessKey: string;
+  publicBucket: string;
+  publicBaseUrl: string;
+  privateBucket: string;
+  signedUrlTtlSeconds: number;
+}
+
+export interface R2ObjectSummary {
+  key: string;
+  sizeBytes: number;
+  lastModified: string;
+  etag?: string;
+}
+
+export interface R2TransportClient {
+  send(command: unknown): Promise<unknown>;
+}
+
+export function getR2Config(): R2Config {
+  const rawBaseUrl = (process.env.R2_PUBLIC_BASE_URL || '').trim().replace(/\/+$/, '');
+  const rawTtl = Number(process.env.R2_SIGNED_URL_TTL_SECONDS || 300);
+  const signedUrlTtlSeconds = Number.isFinite(rawTtl)
+    ? Math.max(60, Math.min(3600, Math.floor(rawTtl)))
+    : 300;
+
+  return {
+    accountId: (process.env.R2_ACCOUNT_ID || '').trim(),
+    accessKeyId: (process.env.R2_ACCESS_KEY_ID || '').trim(),
+    secretAccessKey: (process.env.R2_SECRET_ACCESS_KEY || '').trim(),
+    publicBucket: (process.env.R2_PUBLIC_BUCKET || '').trim(),
+    publicBaseUrl: rawBaseUrl,
+    privateBucket: (process.env.R2_PRIVATE_BUCKET || '').trim(),
+    signedUrlTtlSeconds,
+  };
+}
+
+export function isR2Configured(): boolean {
+  const cfg = getR2Config();
+  return Boolean(
+    cfg.accountId &&
+      cfg.accessKeyId &&
+      cfg.secretAccessKey &&
+      cfg.publicBucket &&
+      cfg.publicBaseUrl &&
+      cfg.privateBucket
+  );
+}
+
+let cachedS3Client: R2TransportClient | null = null;
+let cachedEndpointKey = '';
+let testTransportOverride: R2TransportClient | null = null;
+let testSignedUrlGeneratorOverride:
+  | ((bucket: string, key: string, expiresIn: number) => Promise<string>)
+  | null = null;
+
+export function setR2TestTransport(
+  transport: R2TransportClient | null,
+  signedUrlGen?: ((bucket: string, key: string, expiresIn: number) => Promise<string>) | null
+) {
+  testTransportOverride = transport;
+  testSignedUrlGeneratorOverride = signedUrlGen ?? null;
+  cachedS3Client = null;
+  cachedEndpointKey = '';
+}
+
+function getS3Client(): R2TransportClient {
+  if (testTransportOverride) return testTransportOverride;
+  const cfg = getR2Config();
+  if (!cfg.accountId || !cfg.accessKeyId || !cfg.secretAccessKey) {
+    throw new Error(
+      'Cloudflare R2 credentials are not configured (R2_ACCOUNT_ID, R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY).'
+    );
+  }
+  const cacheKey = `${cfg.accountId}:${cfg.accessKeyId}`;
+  if (!cachedS3Client || cachedEndpointKey !== cacheKey) {
+    cachedS3Client = new S3Client({
+      region: 'auto',
+      endpoint: `https://${cfg.accountId}.r2.cloudflarestorage.com`,
+      credentials: {
+        accessKeyId: cfg.accessKeyId,
+        secretAccessKey: cfg.secretAccessKey,
+      },
+      forcePathStyle: true,
+    });
+    cachedEndpointKey = cacheKey;
+  }
+  return cachedS3Client;
+}
+
+export function sanitizeStorageKey(key: string): string {
+  const clean = key
+    .replace(/\\/g, '/')
+    .replace(/^\/+/, '')
+    .split('/')
+    .filter((seg) => seg && seg !== '.' && seg !== '..')
+    .join('/');
+  if (!clean) throw new Error('Invalid R2 storage key.');
+  return clean;
+}
+
+export function resolvePublicR2UrlToStorageKey(assetUrl: string): string | null {
+  const cfg = getR2Config();
+  const clean = String(assetUrl || '').trim();
+  if (!clean || !cfg.publicBaseUrl) return null;
+  const prefix = `${cfg.publicBaseUrl}/`;
+  if (!clean.startsWith(prefix)) return null;
+  const rawKey = clean.slice(prefix.length).split('?')[0].split('#')[0];
+  try {
+    return sanitizeStorageKey(decodeURIComponent(rawKey));
+  } catch {
+    return null;
+  }
+}
+
+export function isTrustedPublicR2Url(assetUrl: string): boolean {
+  return resolvePublicR2UrlToStorageKey(assetUrl) !== null;
+}
+
+export async function uploadPublicAssetToR2(params: {
+  storageKey: string;
+  buffer: Buffer;
+  contentType: string;
+}): Promise<{
+  bucket: string;
+  bucketType: 'public';
+  storageKey: string;
+  fileUrl: string;
+  sha256: string;
+}> {
+  const cfg = getR2Config();
+  if (!cfg.publicBucket || !cfg.publicBaseUrl) {
+    throw new Error('R2_PUBLIC_BUCKET and R2_PUBLIC_BASE_URL must be configured.');
+  }
+  const key = sanitizeStorageKey(params.storageKey);
+  const sha256 = crypto.createHash('sha256').update(params.buffer).digest('hex');
+  const client = getS3Client();
+  await client.send(
+    new PutObjectCommand({
+      Bucket: cfg.publicBucket,
+      Key: key,
+      Body: params.buffer,
+      ContentType: params.contentType || 'application/octet-stream',
+      CacheControl: 'public, max-age=31536000, immutable',
+      Metadata: { sha256 },
+    })
+  );
+  return {
+    bucket: cfg.publicBucket,
+    bucketType: 'public',
+    storageKey: key,
+    fileUrl: `${cfg.publicBaseUrl}/${key}`,
+    sha256,
+  };
+}
+
+export async function uploadPrivateFileToR2(params: {
+  storageKey: string;
+  buffer: Buffer;
+  contentType: string;
+}): Promise<{
+  bucket: string;
+  bucketType: 'private';
+  storageKey: string;
+  sha256: string;
+}> {
+  const cfg = getR2Config();
+  if (!cfg.privateBucket) {
+    throw new Error('R2_PRIVATE_BUCKET must be configured.');
+  }
+  const key = sanitizeStorageKey(params.storageKey);
+  const sha256 = crypto.createHash('sha256').update(params.buffer).digest('hex');
+  const client = getS3Client();
+  await client.send(
+    new PutObjectCommand({
+      Bucket: cfg.privateBucket,
+      Key: key,
+      Body: params.buffer,
+      ContentType: params.contentType || 'application/octet-stream',
+      CacheControl: 'private, no-store',
+      Metadata: { sha256 },
+    })
+  );
+  return {
+    bucket: cfg.privateBucket,
+    bucketType: 'private',
+    storageKey: key,
+    sha256,
+  };
+}
+
+export async function getPrivateR2SignedUrl(
+  storageKey: string,
+  expiresInSeconds?: number
+): Promise<string> {
+  const cfg = getR2Config();
+  if (!cfg.privateBucket) {
+    throw new Error('R2_PRIVATE_BUCKET is not configured.');
+  }
+  const key = sanitizeStorageKey(storageKey);
+  const ttl = expiresInSeconds
+    ? Math.max(60, Math.min(3600, Math.floor(expiresInSeconds)))
+    : cfg.signedUrlTtlSeconds;
+
+  if (testSignedUrlGeneratorOverride) {
+    return testSignedUrlGeneratorOverride(cfg.privateBucket, key, ttl);
+  }
+
+  const client = getS3Client();
+  const cmd = new GetObjectCommand({
+    Bucket: cfg.privateBucket,
+    Key: key,
+    ResponseCacheControl: 'private, no-store',
+  });
+  return getSignedUrl(client as unknown as S3Client, cmd, { expiresIn: ttl });
+}
+
+async function bodyToBuffer(body: unknown): Promise<Buffer> {
+  if (!body) return Buffer.alloc(0);
+  if (Buffer.isBuffer(body)) return body;
+  if (body instanceof Uint8Array) return Buffer.from(body);
+  if (typeof (body as { transformToByteArray?: () => Promise<Uint8Array> }).transformToByteArray === 'function') {
+    const arr = await (body as { transformToByteArray: () => Promise<Uint8Array> }).transformToByteArray();
+    return Buffer.from(arr);
+  }
+  if (typeof (body as AsyncIterable<Uint8Array>)[Symbol.asyncIterator] === 'function') {
+    const chunks: Buffer[] = [];
+    for await (const chunk of body as AsyncIterable<Uint8Array>) {
+      chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+    }
+    return Buffer.concat(chunks);
+  }
+  return Buffer.alloc(0);
+}
+
+export async function getR2ObjectBuffer(
+  bucketType: 'public' | 'private',
+  storageKey: string
+): Promise<{ buffer: Buffer; contentType: string; etag?: string }> {
+  const cfg = getR2Config();
+  const bucket = bucketType === 'public' ? cfg.publicBucket : cfg.privateBucket;
+  if (!bucket) {
+    throw new Error(`R2 ${bucketType} bucket is not configured.`);
+  }
+  const key = sanitizeStorageKey(storageKey);
+  const client = getS3Client();
+  const resp = (await client.send(
+    new GetObjectCommand({ Bucket: bucket, Key: key })
+  )) as {
+    Body?: unknown;
+    ContentType?: string;
+    ETag?: string;
+  };
+  const buffer = await bodyToBuffer(resp.Body);
+  return {
+    buffer,
+    contentType: resp.ContentType || 'application/octet-stream',
+    etag: resp.ETag,
+  };
+}
+
+export async function r2ObjectExists(
+  bucketType: 'public' | 'private',
+  storageKey: string
+): Promise<boolean> {
+  const cfg = getR2Config();
+  const bucket = bucketType === 'public' ? cfg.publicBucket : cfg.privateBucket;
+  if (!bucket) return false;
+  try {
+    const key = sanitizeStorageKey(storageKey);
+    await getS3Client().send(new HeadObjectCommand({ Bucket: bucket, Key: key }));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export async function deleteR2Object(
+  bucketType: 'public' | 'private',
+  storageKey: string
+): Promise<void> {
+  const cfg = getR2Config();
+  const bucket = bucketType === 'public' ? cfg.publicBucket : cfg.privateBucket;
+  if (!bucket) return;
+  const key = sanitizeStorageKey(storageKey);
+  await getS3Client().send(new DeleteObjectCommand({ Bucket: bucket, Key: key }));
+}
+
+export async function listR2BucketObjects(
+  bucketType: 'public' | 'private',
+  prefix?: string
+): Promise<R2ObjectSummary[]> {
+  const cfg = getR2Config();
+  const bucket = bucketType === 'public' ? cfg.publicBucket : cfg.privateBucket;
+  if (!bucket) return [];
+
+  const client = getS3Client();
+  const items: R2ObjectSummary[] = [];
+  let continuationToken: string | undefined;
+
+  do {
+    const resp = (await client.send(
+      new ListObjectsV2Command({
+        Bucket: bucket,
+        Prefix: prefix,
+        ContinuationToken: continuationToken,
+        MaxKeys: 1000,
+      })
+    )) as {
+      Contents?: Array<{
+        Key?: string;
+        Size?: number;
+        LastModified?: Date | string;
+        ETag?: string;
+      }>;
+      IsTruncated?: boolean;
+      NextContinuationToken?: string;
+    };
+
+    for (const obj of resp.Contents || []) {
+      if (!obj.Key) continue;
+      items.push({
+        key: obj.Key,
+        sizeBytes: Number(obj.Size || 0),
+        lastModified: obj.LastModified
+          ? new Date(obj.LastModified).toISOString()
+          : new Date(0).toISOString(),
+        etag: obj.ETag ? obj.ETag.replace(/"/g, '') : undefined,
+      });
+    }
+    continuationToken = resp.IsTruncated ? resp.NextContinuationToken : undefined;
+  } while (continuationToken);
+
+  return items;
+}
+
+export async function checkR2BucketHealth(
+  bucketType: 'public' | 'private'
+): Promise<StorageBucketStats> {
+  const cfg = getR2Config();
+  const bucketName = bucketType === 'public' ? cfg.publicBucket : cfg.privateBucket;
+  const baseConfigured = Boolean(
+    cfg.accountId && cfg.accessKeyId && cfg.secretAccessKey && bucketName &&
+      (bucketType === 'private' || cfg.publicBaseUrl)
+  );
+
+  if (!baseConfigured) {
+    return {
+      bucketName: bucketName || '(not configured)',
+      configured: false,
+      accessible: false,
+      objectCount: 0,
+      totalBytes: 0,
+      error: `Cloudflare R2 ${bucketType} bucket environment variables are not configured.`,
+    };
+  }
+
+  try {
+    const client = getS3Client();
+    await Promise.race([
+      client.send(new HeadBucketCommand({ Bucket: bucketName })),
+      new Promise<never>((_, reject) =>
+        setTimeout(() => reject(new Error('R2 HeadBucket probe timed out after 5s')), 5000)
+      ),
+    ]);
+
+    const objects = await listR2BucketObjects(bucketType);
+    const totalBytes = objects.reduce((acc, o) => acc + o.sizeBytes, 0);
+    return {
+      bucketName,
+      configured: true,
+      accessible: true,
+      objectCount: objects.length,
+      totalBytes,
+    };
+  } catch (err) {
+    return {
+      bucketName,
+      configured: true,
+      accessible: false,
+      objectCount: 0,
+      totalBytes: 0,
+      error: err instanceof Error ? err.message : `Unable to access R2 ${bucketType} bucket.`,
+    };
+  }
+}
+
+export async function checkAllR2Health(): Promise<{
+  configured: boolean;
+  publicBaseUrl?: string;
+  signedUrlTtlSeconds: number;
+  publicBucket: StorageBucketStats;
+  privateBucket: StorageBucketStats;
+}> {
+  const cfg = getR2Config();
+  const [publicBucket, privateBucket] = await Promise.all([
+    checkR2BucketHealth('public'),
+    checkR2BucketHealth('private'),
+  ]);
+  return {
+    configured: isR2Configured(),
+    publicBaseUrl: cfg.publicBaseUrl || undefined,
+    signedUrlTtlSeconds: cfg.signedUrlTtlSeconds,
+    publicBucket,
+    privateBucket,
+  };
+}

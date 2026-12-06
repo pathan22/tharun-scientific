@@ -8,8 +8,15 @@ import {
   updateDoc,
   writeBatch,
 } from 'firebase/firestore';
-import { db, handleFirestoreError, OperationType } from './firebase';
+import { db, handleFirestoreError, isClientFirebaseConfigured, OperationType } from './firebase';
 import type { CartItem, SavedAddress, UserProfile } from '../types/store';
+
+function requireDb() {
+  if (!isClientFirebaseConfigured || !db) {
+    throw new Error('Firebase client SDK is not configured. Set VITE_FIREBASE_* environment variables.');
+  }
+  return db;
+}
 
 // Customer Profile & Addresses
 export async function ensureUserProfile(
@@ -17,7 +24,8 @@ export async function ensureUserProfile(
   displayName: string,
   email: string
 ): Promise<UserProfile> {
-  const ref = doc(db, 'users', uid);
+  const firestore = requireDb();
+  const ref = doc(firestore, 'users', uid);
   try {
     const snap = await getDoc(ref);
     if (snap.exists()) {
@@ -42,8 +50,9 @@ export async function updateUserProfile(
   uid: string,
   updates: Pick<UserProfile, 'displayName' | 'phone' | 'institutionName' | 'gstNumber'>
 ): Promise<void> {
+  const firestore = requireDb();
   try {
-    await updateDoc(doc(db, 'users', uid), {
+    await updateDoc(doc(firestore, 'users', uid), {
       ...updates,
       updatedAt: new Date().toISOString(),
     });
@@ -53,6 +62,7 @@ export async function updateUserProfile(
 }
 
 export async function fetchUserAddresses(uid: string): Promise<SavedAddress[]> {
+  if (!isClientFirebaseConfigured || !db) return [];
   try {
     const snap = await getDocs(collection(db, 'users', uid, 'addresses'));
     return snap.docs.map((d) => d.data() as SavedAddress);
@@ -62,9 +72,10 @@ export async function fetchUserAddresses(uid: string): Promise<SavedAddress[]> {
 }
 
 export async function saveUserAddress(uid: string, address: SavedAddress): Promise<void> {
+  const firestore = requireDb();
   const cleanId = address.id.replace(/[^a-zA-Z0-9_-]/g, '-');
   try {
-    await setDoc(doc(db, 'users', uid, 'addresses', cleanId), {
+    await setDoc(doc(firestore, 'users', uid, 'addresses', cleanId), {
       ...address,
       id: cleanId,
       userId: uid,
@@ -75,8 +86,9 @@ export async function saveUserAddress(uid: string, address: SavedAddress): Promi
 }
 
 export async function deleteUserAddress(uid: string, addressId: string): Promise<void> {
+  const firestore = requireDb();
   try {
-    await deleteDoc(doc(db, 'users', uid, 'addresses', addressId));
+    await deleteDoc(doc(firestore, 'users', uid, 'addresses', addressId));
   } catch (err) {
     handleFirestoreError(err, OperationType.DELETE, `users/${uid}/addresses/${addressId}`);
   }
@@ -84,6 +96,7 @@ export async function deleteUserAddress(uid: string, addressId: string): Promise
 
 // Persistent Cart
 export async function fetchUserCart(uid: string): Promise<CartItem[]> {
+  if (!isClientFirebaseConfigured || !db) return [];
   try {
     const snap = await getDocs(collection(db, 'users', uid, 'cart'));
     return snap.docs.map((d) => d.data() as CartItem);
@@ -93,6 +106,7 @@ export async function fetchUserCart(uid: string): Promise<CartItem[]> {
 }
 
 export async function setUserCartItem(uid: string, productId: string, quantity: number): Promise<void> {
+  if (!isClientFirebaseConfigured || !db) return;
   try {
     if (quantity <= 0) {
       await deleteDoc(doc(db, 'users', uid, 'cart', productId));
@@ -109,6 +123,7 @@ export async function setUserCartItem(uid: string, productId: string, quantity: 
 }
 
 export async function clearUserCart(uid: string): Promise<void> {
+  if (!isClientFirebaseConfigured || !db) return;
   try {
     const snap = await getDocs(collection(db, 'users', uid, 'cart'));
     const batch = writeBatch(db);

@@ -24,6 +24,7 @@ export interface Product {
   slug: string;
   sku: string;
   barcode?: string;
+  hsnCode?: string;
   brand: string;
   manufacturer?: string;
   categoryId: string;
@@ -31,6 +32,9 @@ export interface Product {
   description: string;
   priceInr: number;
   mrpInr?: number;
+  gstRate?: number;
+  deliveryChargeInr?: number;
+  freeDelivery?: boolean;
   packagingSize?: string;
   specifications?: Record<string, string>;
   stockQuantity: number;
@@ -96,14 +100,42 @@ export interface CartItem {
 export interface OrderItem {
   productId: string;
   sku: string;
+  hsnCode?: string;
   name: string;
   brand: string;
   packagingSize: string;
   safetyClass: SafetyClassification;
   requiresDocumentation: boolean;
   unitPriceInr: number;
+  mrpInr?: number;
   quantity: number;
+  discountPercent?: number;
+  discountAmountInr?: number;
+  taxableAmountInr?: number;
   lineTotalInr: number;
+  gstRate?: number;
+  gstAmountInr?: number;
+  cgstRate?: number;
+  cgstAmountInr?: number;
+  sgstRate?: number;
+  sgstAmountInr?: number;
+  igstRate?: number;
+  igstAmountInr?: number;
+  deliveryChargeInr?: number;
+  freeDelivery?: boolean;
+}
+
+export interface OrderGstBreakdownItem {
+  hsnCode?: string;
+  gstRate: number;
+  taxableAmountInr: number;
+  gstAmountInr: number;
+  cgstRate?: number;
+  cgstAmountInr?: number;
+  sgstRate?: number;
+  sgstAmountInr?: number;
+  igstRate?: number;
+  igstAmountInr?: number;
 }
 
 export interface ShippingAddressSnapshot {
@@ -116,19 +148,45 @@ export interface ShippingAddressSnapshot {
   pinCode: string;
 }
 
+export interface InvoiceAuditEntry {
+  id: string;
+  orderId: string;
+  invoiceNumber: string;
+  editedBy: string;
+  summary: string;
+  previousData: Record<string, unknown>;
+  newData: Record<string, unknown>;
+  createdAt: string;
+}
+
 export interface Order {
   id: string;
   orderNumber: string;
+  invoiceNumber?: string;
+  invoiceDate?: string;
+  poNumber?: string;
+  poDate?: string;
   userId: string;
   customerName: string;
   customerEmail: string;
   customerPhone: string;
+  billingName?: string;
+  billingAddress?: ShippingAddressSnapshot;
   shippingAddress: ShippingAddressSnapshot;
+  customerGstin?: string;
+  customerState?: string;
+  placeOfSupply?: string;
+  taxMode?: 'auto' | 'intra_state' | 'inter_state';
   items: OrderItem[];
   subtotalInr: number;
   gstInr: number;
+  gstBreakdown?: OrderGstBreakdownItem[];
   deliveryChargeInr: number;
+  roundOffInr?: number;
   totalInr: number;
+  receivedAmountInr?: number;
+  youSavedInr?: number;
+  invoiceTerms?: string;
   paymentMethod: PaymentMethod;
   paymentStatus: PaymentStatus;
   paymentReferenceId?: string;
@@ -141,6 +199,7 @@ export interface Order {
   trackingUrl?: string;
   complianceDocumentRef?: string;
   notes?: string;
+  invoiceAuditHistory?: InvoiceAuditEntry[];
   createdAt: string;
   updatedAt: string;
 }
@@ -187,6 +246,13 @@ export interface StoreSettings {
   upiPaymentEnabled?: boolean;
   upiQrUrl?: string;
   upiId?: string;
+  bankName?: string;
+  bankAccountNumber?: string;
+  bankIfsc?: string;
+  invoiceTerms?: string;
+  invoiceQrUrl?: string;
+  invoiceStampUrl?: string;
+  invoiceSignatureUrl?: string;
   isPlaceholderContact?: boolean;
   updatedAt: string;
 }
@@ -265,7 +331,7 @@ export interface UploadedMediaAsset {
   mimeType: string;
   sizeBytes: number;
   fileUrl: string;
-  kind: 'product_image' | 'brand_logo' | 'upi_qr';
+  kind: 'product_image' | 'brand_logo' | 'upi_qr' | 'invoice_stamp' | 'invoice_signature';
   verified: boolean;
   verificationNote: string;
   uploadedBy: string;
@@ -297,6 +363,9 @@ export interface ImportPreviewRow {
   categoryName: string;
   categoryId: string;
   priceInr: number | null;
+  gstRate?: number;
+  deliveryChargeInr?: number;
+  freeDelivery?: boolean;
   packagingSize: string;
   description: string;
   specifications: Record<string, string>;
@@ -475,3 +544,100 @@ export type AppRoute =
   | 'returns'
   | 'privacy'
   | 'terms';
+
+export interface StorageBucketStats {
+  bucketName: string;
+  configured: boolean;
+  accessible: boolean;
+  objectCount: number;
+  totalBytes: number;
+  error?: string;
+}
+
+export interface BackupLogEntry {
+  id: string;
+  trigger: 'manual' | 'scheduled';
+  triggeredBy: string;
+  status: 'running' | 'completed' | 'partial' | 'failed';
+  startedAt: string;
+  completedAt?: string;
+  durationMs?: number;
+  ownerEmail?: string;
+  driveRootFolderId?: string;
+  driveRootFolderUrl?: string;
+  firestoreExportFilename?: string;
+  firestoreExportFileId?: string;
+  firestoreExportSha256?: string;
+  firestoreExportBytes?: number;
+  firestoreCollectionCounts?: Record<string, number>;
+  invoicesArchivedCount: number;
+  invoicesSkippedCount: number;
+  cataloguesArchivedCount: number;
+  r2PublicFilesArchivedCount: number;
+  r2PrivateFilesArchivedCount: number;
+  r2SkippedUnchangedCount: number;
+  businessDocsArchivedCount: number;
+  totalUploadedBytes: number;
+  errors: string[];
+}
+
+export interface GoogleDriveBackupFileEntry {
+  id: string;
+  name: string;
+  mimeType: string;
+  sizeBytes: number;
+  createdTime: string;
+  modifiedTime: string;
+  sha256?: string;
+  folderName: string;
+  webViewLink?: string;
+}
+
+export interface BackupStorageStatus {
+  firebase: {
+    configured: boolean;
+    connected: boolean;
+    projectId: string;
+    databaseId: string;
+    credentialSource: string;
+    mode: 'firestore' | 'sqlite_preview_fallback' | 'misconfigured_production';
+    error?: string;
+  };
+  r2: {
+    configured: boolean;
+    publicBaseUrl?: string;
+    signedUrlTtlSeconds: number;
+    publicBucket: StorageBucketStats;
+    privateBucket: StorageBucketStats;
+  };
+  googleDrive: {
+    oauthConfigured: boolean;
+    encryptionKeyConfigured: boolean;
+    connected: boolean;
+    tokenSource: 'encrypted_firestore' | 'env_refresh_token' | 'none';
+    requiredOwnerEmail: string;
+    connectedEmail?: string;
+    authorizedAt?: string;
+    connectedByAdmin?: string;
+    rootFolderId?: string;
+    rootFolderUrl?: string;
+    storageQuota?: {
+      limitBytes: number;
+      usageBytes: number;
+      usageInDriveBytes: number;
+    };
+    error?: string;
+  };
+  scheduler: {
+    cronSecretConfigured: boolean;
+    inProcessEnabled: boolean;
+    cronTimeUtc: string;
+    renderFreeSleepWarning: boolean;
+    backupRunning: boolean;
+    lockHolder?: string;
+    lockExpiresAt?: string;
+  };
+  lastSuccessfulBackup: BackupLogEntry | null;
+  backupHistory: BackupLogEntry[];
+}
+

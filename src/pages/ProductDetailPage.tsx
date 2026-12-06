@@ -11,6 +11,7 @@ import { useEffect, useMemo, useState } from 'react';
 import { formatInr, ProductCard } from '../components/ProductCard';
 import { ProductImage } from '../components/ProductImage';
 import { useStore } from '../context/StoreContext';
+import { normalizeDeliveryCharge, normalizeGstRate } from '../utils/pricing';
 
 export function ProductDetailPage({ productId }: { productId?: string }) {
   const { products, navigate, addToCart, showToast } = useStore();
@@ -152,8 +153,18 @@ export function ProductDetailPage({ productId }: { productId?: string }) {
           </div>
 
           <div className="flex flex-wrap items-baseline gap-4 pb-5 border-b border-slate-100 dark:border-slate-800">
-            <div className="font-mono tabular-nums text-3xl font-bold text-[#0F2547] dark:text-slate-100">
-              {formatInr(product.priceInr)}
+            <div>
+              <div className="font-mono tabular-nums text-3xl font-bold text-[#0F2547] dark:text-slate-100">
+                {formatInr(product.priceInr)}
+              </div>
+              <div className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+                Excl. {normalizeGstRate(product.gstRate, 18)}% GST ·{' '}
+                {product.freeDelivery || normalizeDeliveryCharge(product.deliveryChargeInr, 0) === 0 ? (
+                  <span className="font-semibold text-emerald-700 dark:text-emerald-400">Free Delivery</span>
+                ) : (
+                  <span>Delivery: {formatInr(normalizeDeliveryCharge(product.deliveryChargeInr, 0))} (max once per order)</span>
+                )}
+              </div>
             </div>
             {product.mrpInr && product.mrpInr > product.priceInr && (
               <div className="font-mono tabular-nums text-sm text-slate-400 dark:text-slate-500 line-through">
@@ -216,6 +227,22 @@ export function ProductDetailPage({ productId }: { productId?: string }) {
               <dt className="text-xs text-slate-500 dark:text-slate-400">Safety Classification</dt>
               <dd className="font-medium text-slate-900 dark:text-slate-100 mt-0.5 capitalize">
                 {product.safetyClass}
+              </dd>
+            </div>
+            <div>
+              <dt className="text-xs text-slate-500 dark:text-slate-400">Applicable GST</dt>
+              <dd className="font-mono font-medium text-slate-900 dark:text-slate-100 mt-0.5">
+                {normalizeGstRate(product.gstRate, 18)}%
+              </dd>
+            </div>
+            <div>
+              <dt className="text-xs text-slate-500 dark:text-slate-400">Order Delivery Charge</dt>
+              <dd className="font-medium text-slate-900 dark:text-slate-100 mt-0.5">
+                {product.freeDelivery || normalizeDeliveryCharge(product.deliveryChargeInr, 0) === 0 ? (
+                  <span className="text-emerald-700 dark:text-emerald-400 font-semibold">Free Delivery</span>
+                ) : (
+                  <span className="font-mono">{formatInr(normalizeDeliveryCharge(product.deliveryChargeInr, 0))}</span>
+                )}
               </dd>
             </div>
           </dl>

@@ -1,28 +1,40 @@
 import {
+  AlertTriangle,
   CheckCircle2,
+  Download,
   Eye,
+  FileText,
   LogOut,
   MapPin,
   MessageCircle,
   Package,
   Phone,
   Plus,
+  Printer,
+  RefreshCw,
   Star,
   Trash2,
   Truck,
   Upload,
   User as UserIcon,
+  X,
 } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import { formatInr } from '../components/ProductCard';
+import { TaxInvoiceDocument } from '../components/TaxInvoiceDocument';
 import { useStore } from '../context/StoreContext';
-import { auth, sendEmailVerification } from '../lib/firebase';
+import {
+  auth,
+  formatFirebaseAuthError,
+  isClientFirebaseConfigured,
+  sendEmailVerification,
+} from '../lib/firebase';
 import {
   deleteUserAddress,
   saveUserAddress,
   updateUserProfile,
 } from '../lib/firestoreService';
-import type { OrderStatus } from '../types/store';
+import type { Order, OrderStatus } from '../types/store';
 import { formatPaymentMethodLabel, formatPaymentStatusLabel } from '../utils/payments';
 
 type AuthMode = 'login' | 'register' | 'reset';
@@ -39,12 +51,14 @@ function normalizeIndianWhatsAppNumber(rawPhone?: string): string {
 
 export function AccountPage() {
   const {
+    routeState,
     user,
     authReady,
     profile,
     addresses,
     orders,
     settings,
+    websiteContent,
     loginWithGoogle,
     loginWithEmail,
     registerWithEmail,
@@ -56,11 +70,28 @@ export function AccountPage() {
     showToast,
   } = useStore();
 
-  const [authMode, setAuthMode] = useState<AuthMode>('login');
+  const initialMode: AuthMode =
+    routeState.mode === 'register' || routeState.mode === 'reset' ? routeState.mode : 'login';
+  const [authMode, setAuthMode] = useState<AuthMode>(initialMode);
   const [authName, setAuthName] = useState('');
   const [authEmail, setAuthEmail] = useState('');
   const [authPassword, setAuthPassword] = useState('');
   const [authBusy, setAuthBusy] = useState(false);
+  const [authError, setAuthError] = useState('');
+  const [checkingVerification, setCheckingVerification] = useState(false);
+
+  useEffect(() => {
+    if (routeState.mode === 'login' || routeState.mode === 'register' || routeState.mode === 'reset') {
+      setAuthMode(routeState.mode);
+      setAuthError('');
+    }
+  }, [routeState.mode]);
+
+  useEffect(() => {
+    if (authReady && user && routeState.redirect === 'checkout') {
+      navigate('checkout');
+    }
+  }, [authReady, navigate, routeState.redirect, user]);
 
   const [activeTab, setActiveTab] = useState<AccountTab>('orders');
 
@@ -86,6 +117,8 @@ export function AccountPage() {
   const [loadingProofId, setLoadingProofId] = useState<string | null>(null);
   const [uploadingProofOrderId, setUploadingProofOrderId] = useState<string | null>(null);
   const [utrDraftMap, setUtrDraftMap] = useState<Record<string, string>>({});
+  const [viewingInvoiceOrder, setViewingInvoiceOrder] = useState<Order | null>(null);
+  const [downloadingInvoiceId, setDownloadingInvoiceId] = useState<string | null>(null);
 
   useEffect(() => {
     if (profile) {
@@ -108,20 +141,60 @@ export function AccountPage() {
     };
   }, [proofUrlsMap]);
 
+  const handleGoogleLogin = async () => {
+    setAuthError('');
+    setAuthBusy(true);
+    try {
+      await loginWithGoogle();
+      if (routeState.redirect) {
+        navigate(routeState.redirect);
+      }
+    } catch (err) {
+      const msg = formatFirebaseAuthError(err, 'Google sign-in failed.');
+      setAuthError(msg);
+      showToast(msg, 'error');
+    } finally {
+      setAuthBusy(false);
+    }
+  };
+
   const handleAuthSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    setAuthError('');
+    const cleanEmail = authEmail.trim();
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+      const msg = 'Please enter a valid email address.';
+      setAuthError(msg);
+      return;
+    }
+    if (authMode === 'register' && authName.trim().length < 2) {
+      setAuthError('Please enter your full name (at least 2 characters).');
+      return;
+    }
+    if (authMode !== 'reset' && authPassword.length < 6) {
+      setAuthError('Password must be at least 6 characters.');
+      return;
+    }
     setAuthBusy(true);
     try {
       if (authMode === 'login') {
-        await loginWithEmail(authEmail.trim(), authPassword);
+        await loginWithEmail(cleanEmail, authPassword);
+        if (routeState.redirect) {
+          navigate(routeState.redirect);
+        }
       } else if (authMode === 'register') {
-        await registerWithEmail(authName.trim(), authEmail.trim(), authPassword);
+        await registerWithEmail(authName.trim(), cleanEmail, authPassword);
+        if (routeState.redirect) {
+          navigate(routeState.redirect);
+        }
       } else {
-        await resetPassword(authEmail.trim());
+        await resetPassword(cleanEmail);
         setAuthMode('login');
       }
     } catch (err) {
-      showToast(err instanceof Error ? err.message : 'Authentication failed.', 'error');
+      const msg = formatFirebaseAuthError(err, 'Authentication failed.');
+      setAuthError(msg);
+      showToast(msg, 'error');
     } finally {
       setAuthBusy(false);
     }
@@ -311,6 +384,44 @@ export function AccountPage() {
     }
   };
 
+  const handleDownloadInvoicePdf = async (order: Order) => {
+    if (!auth.currentUser) return;
+    setDownloadingInvoiceId(order.id);
+    try {
+      const idToken = await auth.currentUser.getIdToken();
+      const res = await fetch(`/api/orders/${encodeURIComponent(order.id)}/invoice.pdf`, {
+        headers: {
+          Authorization: `Bearer ${idToken}`,
+          'X-Requested-With': 'XMLHttpRequest',
+        },
+      });
+      if (!res.ok) {
+        let errText = `Unable to download Tax Invoice PDF (HTTP ${res.status}).`;
+        try {
+          const payload = (await res.json()) as { error?: string };
+          if (payload.error) errText = payload.error;
+        } catch {
+          // ignore parse failure
+        }
+        throw new Error(errText);
+      }
+      const blob = await res.blob();
+      const blobUrl = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      const safeInv = (order.invoiceNumber || order.orderNumber).replace(/[^a-zA-Z0-9_-]/g, '-');
+      a.href = blobUrl;
+      a.download = `Tax-Invoice-${safeInv}.pdf`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(blobUrl), 10000);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'PDF download failed.', 'error');
+    } finally {
+      setDownloadingInvoiceId(null);
+    }
+  };
+
   const inputCls =
     'w-full px-3.5 py-2.5 text-sm bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-700 text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 rounded-lg focus:outline-none focus:border-[#0891B2] dark:focus:border-cyan-400';
 
@@ -326,6 +437,21 @@ export function AccountPage() {
     return (
       <div className="max-w-md mx-auto px-4 sm:px-6 py-12">
         <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-7 space-y-6">
+          {routeState.redirect === 'checkout' && (
+            <div className="p-3.5 rounded-xl bg-cyan-50 dark:bg-cyan-950/40 border border-cyan-200 dark:border-cyan-800 text-xs text-cyan-950 dark:text-cyan-100 flex items-center justify-between gap-2">
+              <span>
+                Your cart items, delivery details, and selected payment method are saved. Sign in or create an account to return to Checkout.
+              </span>
+              <button
+                type="button"
+                onClick={() => navigate('checkout')}
+                className="shrink-0 font-semibold text-[#0891B2] dark:text-cyan-300 hover:underline cursor-pointer"
+              >
+                Back
+              </button>
+            </div>
+          )}
+
           <div>
             <h1 className="font-display text-2xl font-bold text-[#0F2547] dark:text-slate-100">
               {authMode === 'login'
@@ -335,14 +461,38 @@ export function AccountPage() {
                 : 'Reset Password'}
             </h1>
             <p className="text-sm text-slate-600 dark:text-slate-400 mt-1">
-              Manage saved addresses, view order history, and track deliveries.
+              {routeState.redirect === 'checkout'
+                ? 'Complete authentication to return directly to your order checkout.'
+                : 'Manage saved addresses, view order history, and track deliveries.'}
             </p>
           </div>
 
+          {!isClientFirebaseConfigured && (
+            <div
+              role="alert"
+              className="p-3.5 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800/70 text-xs text-amber-950 dark:text-amber-200 flex items-start gap-2.5"
+            >
+              <AlertTriangle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+              <span>
+                Customer Firebase sign-in is unavailable in this build because the Firebase web app configuration has not been supplied yet.
+              </span>
+            </div>
+          )}
+
+          {authError && (
+            <div
+              role="alert"
+              className="p-3.5 rounded-xl bg-rose-50 dark:bg-rose-950/50 border border-rose-200 dark:border-rose-800/70 text-xs text-rose-900 dark:text-rose-200 font-medium"
+            >
+              {authError}
+            </div>
+          )}
+
           <button
             type="button"
-            onClick={loginWithGoogle}
-            className="w-full py-2.5 px-4 text-sm font-semibold bg-[#0F2547] hover:bg-[#163361] dark:bg-cyan-600 dark:hover:bg-cyan-500 text-white rounded-xl transition-colors cursor-pointer"
+            disabled={authBusy || !isClientFirebaseConfigured}
+            onClick={handleGoogleLogin}
+            className="w-full py-2.5 px-4 text-sm font-semibold bg-[#0F2547] hover:bg-[#163361] dark:bg-cyan-600 dark:hover:bg-cyan-500 text-white rounded-xl transition-colors cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed"
           >
             Continue with Google
           </button>
@@ -362,7 +512,10 @@ export function AccountPage() {
                   required
                   type="text"
                   value={authName}
-                  onChange={(e) => setAuthName(e.target.value)}
+                  onChange={(e) => {
+                    setAuthName(e.target.value);
+                    if (authError) setAuthError('');
+                  }}
                   className={inputCls}
                 />
               </div>
@@ -376,7 +529,10 @@ export function AccountPage() {
                 required
                 type="email"
                 value={authEmail}
-                onChange={(e) => setAuthEmail(e.target.value)}
+                onChange={(e) => {
+                  setAuthEmail(e.target.value);
+                  if (authError) setAuthError('');
+                }}
                 className={inputCls}
               />
             </div>
@@ -391,7 +547,10 @@ export function AccountPage() {
                   minLength={6}
                   type="password"
                   value={authPassword}
-                  onChange={(e) => setAuthPassword(e.target.value)}
+                  onChange={(e) => {
+                    setAuthPassword(e.target.value);
+                    if (authError) setAuthError('');
+                  }}
                   className={inputCls}
                 />
               </div>
@@ -399,8 +558,8 @@ export function AccountPage() {
 
             <button
               type="submit"
-              disabled={authBusy}
-              className="w-full py-2.5 px-4 text-sm font-semibold border border-[#0F2547] dark:border-slate-700 text-[#0F2547] dark:text-slate-100 hover:bg-slate-50 dark:hover:bg-slate-800 rounded-xl transition-colors cursor-pointer"
+              disabled={authBusy || !isClientFirebaseConfigured}
+              className="w-full py-2.5 px-4 text-sm font-semibold border border-[#0F2547] dark:border-slate-700 text-[#0F2547] dark:text-slate-100 hover:bg-slate-50 dark:hover:bg-slate-800 rounded-xl transition-colors cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed"
             >
               {authBusy
                 ? 'Please wait...'
@@ -417,14 +576,20 @@ export function AccountPage() {
               <>
                 <button
                   type="button"
-                  onClick={() => setAuthMode('register')}
+                  onClick={() => {
+                    setAuthMode('register');
+                    setAuthError('');
+                  }}
                   className="text-[#0891B2] dark:text-cyan-400 font-medium hover:underline cursor-pointer"
                 >
                   Create new account
                 </button>
                 <button
                   type="button"
-                  onClick={() => setAuthMode('reset')}
+                  onClick={() => {
+                    setAuthMode('reset');
+                    setAuthError('');
+                  }}
                   className="hover:underline cursor-pointer"
                 >
                   Forgot password?
@@ -433,7 +598,10 @@ export function AccountPage() {
             ) : (
               <button
                 type="button"
-                onClick={() => setAuthMode('login')}
+                onClick={() => {
+                  setAuthMode('login');
+                  setAuthError('');
+                }}
                 className="text-[#0891B2] dark:text-cyan-400 font-medium hover:underline cursor-pointer"
               >
                 Back to Sign In
@@ -476,9 +644,12 @@ export function AccountPage() {
             <button
               type="button"
               onClick={async () => {
-                if (auth.currentUser) {
+                if (!auth.currentUser) return;
+                try {
                   await sendEmailVerification(auth.currentUser);
                   showToast('Verification email resent.', 'success');
+                } catch (err) {
+                  showToast(formatFirebaseAuthError(err, 'Unable to resend verification email.'), 'error');
                 }
               }}
               className="px-3 py-1.5 text-xs font-semibold bg-amber-900 dark:bg-amber-600 text-white rounded-lg cursor-pointer"
@@ -487,13 +658,28 @@ export function AccountPage() {
             </button>
             <button
               type="button"
+              disabled={checkingVerification}
               onClick={async () => {
-                await auth.currentUser?.reload();
-                await refreshAccountData();
+                if (!auth.currentUser) return;
+                setCheckingVerification(true);
+                try {
+                  await auth.currentUser.reload();
+                  await refreshAccountData({ forceTokenRefresh: true });
+                  if (auth.currentUser.emailVerified) {
+                    showToast('Email verified! Your account features are now active.', 'success');
+                  } else {
+                    showToast('Email is not verified yet. Please click the verification link in your inbox.', 'info');
+                  }
+                } catch (err) {
+                  showToast(formatFirebaseAuthError(err, 'Could not verify email status.'), 'error');
+                } finally {
+                  setCheckingVerification(false);
+                }
               }}
-              className="px-3 py-1.5 text-xs font-semibold border border-amber-400 dark:border-amber-600 rounded-lg cursor-pointer"
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold border border-amber-400 dark:border-amber-600 rounded-lg cursor-pointer disabled:opacity-60"
             >
-              I Have Verified
+              <RefreshCw className={`w-3.5 h-3.5 ${checkingVerification ? 'animate-spin' : ''}`} />
+              {checkingVerification ? 'Checking...' : 'I Have Verified'}
             </button>
           </div>
         </div>
@@ -649,14 +835,67 @@ export function AccountPage() {
                   <div className="divide-y divide-slate-100 dark:divide-slate-800 text-sm">
                     {ord.items.map((item, i) => (
                       <div key={i} className="py-2 flex justify-between gap-3">
-                        <span className="text-slate-800 dark:text-slate-200">
-                          {item.name} <span className="font-mono text-xs text-slate-500 dark:text-slate-400">({item.sku})</span> × {item.quantity}
-                        </span>
-                        <span className="font-mono tabular-nums text-slate-900 dark:text-slate-100">
+                        <div>
+                          <span className="text-slate-800 dark:text-slate-200">
+                            {item.name} <span className="font-mono text-xs text-slate-500 dark:text-slate-400">({item.sku})</span> × {item.quantity}
+                          </span>
+                          {typeof item.gstRate === 'number' && (
+                            <div className="text-[11px] font-mono text-slate-500 dark:text-slate-400">
+                              GST {item.gstRate}%: {formatInr(item.gstAmountInr ?? 0)}
+                            </div>
+                          )}
+                        </div>
+                        <span className="font-mono tabular-nums text-slate-900 dark:text-slate-100 shrink-0">
                           {formatInr(item.lineTotalInr)}
                         </span>
                       </div>
                     ))}
+                  </div>
+
+                  <div className="bg-slate-50 dark:bg-slate-800/40 border border-slate-200 dark:border-slate-800 rounded-lg px-4 py-3 text-xs space-y-1">
+                    <div className="flex justify-between text-slate-600 dark:text-slate-400">
+                      <span>Product Subtotal</span>
+                      <span className="font-mono">{formatInr(ord.subtotalInr)}</span>
+                    </div>
+                    <div className="flex justify-between text-slate-600 dark:text-slate-400">
+                      <span>Product-wise GST</span>
+                      <span className="font-mono">{formatInr(ord.gstInr)}</span>
+                    </div>
+                    {ord.gstBreakdown && ord.gstBreakdown.length > 0 && (
+                      <div className="pl-3 space-y-0.5 text-[11px] text-slate-500 dark:text-slate-400 font-mono">
+                        {ord.gstBreakdown.map((slab) => (
+                          <div key={slab.gstRate} className="flex justify-between">
+                            <span>GST @ {slab.gstRate}%</span>
+                            <span>{formatInr(slab.gstAmountInr)}</span>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                    <div className="flex justify-between text-slate-600 dark:text-slate-400">
+                      <span>Delivery Charges</span>
+                      <span className="font-mono">
+                        {ord.deliveryChargeInr === 0 ? (
+                          <span className="font-sans font-semibold text-emerald-700 dark:text-emerald-400">
+                            Free Delivery
+                          </span>
+                        ) : (
+                          formatInr(ord.deliveryChargeInr)
+                        )}
+                      </span>
+                    </div>
+                    {typeof ord.roundOffInr === 'number' && ord.roundOffInr !== 0 && (
+                      <div className="flex justify-between text-slate-600 dark:text-slate-400">
+                        <span>Round Off</span>
+                        <span className="font-mono">
+                          {ord.roundOffInr > 0 ? '+' : '-'}
+                          {formatInr(Math.abs(ord.roundOffInr))}
+                        </span>
+                      </div>
+                    )}
+                    <div className="flex justify-between font-bold text-[#0F2547] dark:text-slate-100 pt-1 border-t border-slate-200 dark:border-slate-700">
+                      <span>Final Grand Total</span>
+                      <span className="font-mono">{formatInr(ord.totalInr)}</span>
+                    </div>
                   </div>
 
                   {(ord.paymentVerificationNote || ord.paymentProofUrl || canUploadProof) && (
@@ -737,6 +976,23 @@ export function AccountPage() {
 
                   <div className="pt-2 flex flex-wrap items-center justify-between gap-3">
                     <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setViewingInvoiceOrder(ord)}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold bg-[#0F2547] dark:bg-cyan-600 hover:bg-[#163361] dark:hover:bg-cyan-500 text-white rounded-lg transition-colors cursor-pointer"
+                      >
+                        <FileText className="w-3.5 h-3.5" />
+                        View Tax Invoice
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleDownloadInvoicePdf(ord)}
+                        disabled={downloadingInvoiceId === ord.id}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold border border-[#0F2547] dark:border-cyan-500 text-[#0F2547] dark:text-cyan-300 hover:bg-slate-50 dark:hover:bg-slate-800 rounded-lg transition-colors cursor-pointer disabled:opacity-50"
+                      >
+                        <Download className="w-3.5 h-3.5" />
+                        {downloadingInvoiceId === ord.id ? 'Generating PDF...' : 'Download Invoice PDF'}
+                      </button>
                       <a
                         href={waUrl}
                         target="_blank"
@@ -996,6 +1252,54 @@ export function AccountPage() {
             Publish Review
           </button>
         </form>
+      )}
+
+      {/* Customer Two-Page Tax Invoice Preview Modal */}
+      {viewingInvoiceOrder && (
+        <div className="fixed inset-0 z-50 bg-slate-900/60 dark:bg-slate-950/80 flex items-center justify-center p-4 overflow-y-auto">
+          <div className="bg-white rounded-2xl max-w-4xl w-full p-5 sm:p-6 space-y-4 shadow-2xl max-h-[94vh] overflow-y-auto">
+            <div className="no-print flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 pb-3">
+              <span className="font-display font-bold text-[#0F2547]">
+                Tax Invoice — #{viewingInvoiceOrder.invoiceNumber || viewingInvoiceOrder.orderNumber}
+              </span>
+              <div className="flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  onClick={() => handleDownloadInvoicePdf(viewingInvoiceOrder)}
+                  disabled={downloadingInvoiceId === viewingInvoiceOrder.id}
+                  className="inline-flex items-center gap-1.5 px-4 py-1.5 text-xs font-semibold bg-[#0891B2] hover:bg-cyan-700 text-white rounded-lg cursor-pointer disabled:opacity-50"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  {downloadingInvoiceId === viewingInvoiceOrder.id
+                    ? 'Generating PDF...'
+                    : 'Download 2-Page PDF'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => window.print()}
+                  className="inline-flex items-center gap-1.5 px-4 py-1.5 text-xs font-semibold bg-[#0F2547] text-white rounded-lg cursor-pointer"
+                >
+                  <Printer className="w-3.5 h-3.5" />
+                  Print
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setViewingInvoiceOrder(null)}
+                  className="inline-flex items-center gap-1 px-3 py-1.5 text-xs border border-slate-300 text-slate-700 rounded-lg cursor-pointer"
+                >
+                  <X className="w-3.5 h-3.5" />
+                  Close
+                </button>
+              </div>
+            </div>
+
+            <TaxInvoiceDocument
+              order={viewingInvoiceOrder}
+              settings={settings}
+              websiteContent={websiteContent}
+            />
+          </div>
+        </div>
       )}
     </div>
   );

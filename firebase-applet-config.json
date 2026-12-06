@@ -1,12 +1,12 @@
 {
-  "projectId": "gen-lang-client-0541034881",
-  "appId": "1:803409288408:web:63069e84e295e49fcf8bad",
-  "apiKey": "AIzaSyBFAJhFKsFzEWfEtqmGXsw_uNcnzCcQaN4",
-  "authDomain": "gen-lang-client-0541034881.firebaseapp.com",
-  "firestoreDatabaseId": "ai-studio-tharunscientific-450030cc-a985-470c-91fb-278cb84cd250",
-  "storageBucket": "gen-lang-client-0541034881.firebasestorage.app",
-  "messagingSenderId": "803409288408",
+  "projectId": "tharun-scientific",
+  "appId": "",
+  "apiKey": "",
+  "authDomain": "tharun-scientific.firebaseapp.com",
+  "firestoreDatabaseId": "(default)",
+  "storageBucket": "",
+  "messagingSenderId": "",
   "measurementId": "",
-  "oAuthClientId": "803409288408-pujgr9mcoaqr7959qce852tjkgffq6tt.apps.googleusercontent.com",
+  "oAuthClientId": "",
   "recaptchaSiteKey": ""
 }

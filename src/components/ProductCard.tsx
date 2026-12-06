@@ -4,11 +4,14 @@ import type { Product } from '../types/store';
 import { ProductImage } from './ProductImage';
 
 export function formatInr(amount: number): string {
+  const rounded = Math.round((amount + Number.EPSILON) * 100) / 100;
+  const hasPaise = Math.abs(rounded - Math.round(rounded)) > 0.001;
   return new Intl.NumberFormat('en-IN', {
     style: 'currency',
     currency: 'INR',
-    maximumFractionDigits: 0,
-  }).format(amount);
+    minimumFractionDigits: hasPaise ? 2 : 0,
+    maximumFractionDigits: 2,
+  }).format(rounded);
 }
 
 export function ProductCard({ product }: { product: Product }) {

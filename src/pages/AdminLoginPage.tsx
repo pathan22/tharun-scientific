@@ -1,7 +1,13 @@
 import { ArrowLeft, KeyRound, Lock, ShieldCheck } from 'lucide-react';
 import { useState } from 'react';
 import { useStore } from '../context/StoreContext';
-import { auth, googleProvider, signInWithPopup } from '../lib/firebase';
+import {
+  auth,
+  formatFirebaseAuthError,
+  googleProvider,
+  isClientFirebaseConfigured,
+  signInWithPopup,
+} from '../lib/firebase';
 
 export function AdminLoginPage() {
   const { adminAuth, setAdminSession, refreshAdminAuth, navigate, showToast, settings, websiteContent } = useStore();
@@ -107,6 +113,9 @@ export function AdminLoginPage() {
     }
     setBusy(true);
     try {
+      if (!isClientFirebaseConfigured || !auth) {
+        throw new Error('Firebase Web Auth is not configured yet (set VITE_FIREBASE_API_KEY).');
+      }
       const cred = await signInWithPopup(auth, googleProvider);
       const idToken = await cred.user.getIdToken();
       const res = await fetch('/api/admin/auth/reset-with-owner', {
@@ -132,7 +141,7 @@ export function AdminLoginPage() {
       setForgotMode(false);
       showToast('Admin password reset. Please sign in with your new credentials.', 'success');
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Password reset failed.');
+      setErrorMsg(formatFirebaseAuthError(err, 'Password reset failed.'));
     } finally {
       setBusy(false);
     }

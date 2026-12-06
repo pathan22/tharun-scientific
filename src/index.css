@@ -37,6 +37,11 @@
   }
 }
 
+@page {
+  size: A4 portrait;
+  margin: 8mm;
+}
+
 @media print {
   body * {
     visibility: hidden;
@@ -53,9 +58,14 @@
     width: 100%;
     background: #ffffff !important;
     color: #0f172a !important;
-    padding: 24px !important;
+    padding: 0 !important;
+    margin: 0 !important;
     box-shadow: none !important;
     border: none !important;
+  }
+  .invoice-page-break {
+    break-before: page;
+    page-break-before: always;
   }
   .no-print {
     display: none !important;

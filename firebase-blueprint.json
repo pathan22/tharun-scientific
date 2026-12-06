@@ -9,6 +9,8 @@
         "name": { "type": "string", "minLength": 2, "maxLength": 180 },
         "slug": { "type": "string", "minLength": 2, "maxLength": 200 },
         "sku": { "type": "string", "minLength": 2, "maxLength": 64 },
+        "barcode": { "type": "string", "maxLength": 64 },
+        "hsnCode": { "type": "string", "maxLength": 32 },
         "brand": { "type": "string", "minLength": 1, "maxLength": 100 },
         "manufacturer": { "type": "string", "maxLength": 120 },
         "categoryId": { "type": "string", "maxLength": 64 },
@@ -16,10 +18,13 @@
         "description": { "type": "string", "maxLength": 4000 },
         "priceInr": { "type": "number" },
         "mrpInr": { "type": "number" },
+        "gstRate": { "type": "number" },
+        "deliveryChargeInr": { "type": "number" },
+        "freeDelivery": { "type": "boolean" },
         "packagingSize": { "type": "string", "maxLength": 80 },
         "specifications": { "type": "object" },
         "stockQuantity": { "type": "integer" },
-        "availability": { "type": "string", "enum": ["in_stock", "low_stock", "out_of_stock"] },
+        "availability": { "type": "string", "enum": ["in_stock", "low_stock", "out_of_stock", "unconfirmed"] },
         "safetyClass": { "type": "string", "enum": ["standard", "hazardous", "restricted"] },
         "restrictionNotice": { "type": "string", "maxLength": 500 },
         "requiresDocumentation": { "type": "boolean" },
@@ -62,6 +67,7 @@
         "phone": { "type": "string", "maxLength": 24 },
         "institutionName": { "type": "string", "maxLength": 160 },
         "gstNumber": { "type": "string", "maxLength": 32 },
+        "isDisabled": { "type": "boolean" },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
@@ -100,11 +106,13 @@
     },
     "Order": {
       "title": "Order",
-      "description": "Customer purchase order or quote request.",
+      "description": "Customer purchase order, UPI QR order, or quote request.",
       "type": "object",
       "properties": {
         "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "orderNumber": { "type": "string", "maxLength": 40 },
+        "invoiceNumber": { "type": "string", "maxLength": 64 },
+        "invoiceDate": { "type": "string", "maxLength": 40 },
         "userId": { "type": "string", "maxLength": 128 },
         "customerName": { "type": "string", "maxLength": 120 },
         "customerEmail": { "type": "string", "maxLength": 180 },
@@ -115,8 +123,8 @@
         "gstInr": { "type": "number" },
         "deliveryChargeInr": { "type": "number" },
         "totalInr": { "type": "number" },
-        "paymentMethod": { "type": "string", "enum": ["cod", "quote_request"] },
-        "paymentStatus": { "type": "string", "enum": ["pending_cod", "quote_requested", "paid_verified"] },
+        "paymentMethod": { "type": "string", "enum": ["upi_qr", "cod", "quote_request"] },
+        "paymentStatus": { "type": "string", "enum": ["payment_verification_pending", "paid_verified", "payment_rejected", "pending_cod", "quote_requested"] },
         "status": { "type": "string", "enum": ["Pending", "Confirmed", "Processing", "Shipped", "Delivered", "Cancelled"] },
         "complianceDocumentRef": { "type": "string", "maxLength": 300 },
         "notes": { "type": "string", "maxLength": 500 },
@@ -159,27 +167,39 @@
     },
     "StoreSettings": {
       "title": "StoreSettings",
-      "description": "Configurable business contact, tax, and payment settings.",
+      "description": "Configurable business contact, tax, GST, and payment settings.",
       "type": "object",
       "properties": {
         "businessName": { "type": "string", "maxLength": 120 },
+        "contactPerson": { "type": "string", "maxLength": 120 },
         "address": { "type": "string", "maxLength": 300 },
         "city": { "type": "string", "maxLength": 80 },
         "state": { "type": "string", "maxLength": 80 },
         "pinCode": { "type": "string", "maxLength": 12 },
         "phone": { "type": "string", "maxLength": 40 },
+        "secondaryPhone": { "type": "string", "maxLength": 40 },
         "email": { "type": "string", "maxLength": 120 },
+        "gstin": { "type": "string", "maxLength": 32 },
         "openingHours": { "type": "string", "maxLength": 160 },
         "gstPercent": { "type": "number" },
         "freeDeliveryThresholdInr": { "type": "number" },
         "standardDeliveryFeeInr": { "type": "number" },
         "codEnabled": { "type": "boolean" },
         "quoteRequestEnabled": { "type": "boolean" },
-        "onlinePaymentGatewayConfigured": { "type": "boolean" },
+        "upiPaymentEnabled": { "type": "boolean" },
+        "upiQrUrl": { "type": "string", "maxLength": 500 },
+        "upiId": { "type": "string", "maxLength": 120 },
+        "bankName": { "type": "string", "maxLength": 160 },
+        "bankAccountNumber": { "type": "string", "maxLength": 64 },
+        "bankIfsc": { "type": "string", "maxLength": 32 },
+        "invoiceTerms": { "type": "string", "maxLength": 1000 },
+        "invoiceQrUrl": { "type": "string", "maxLength": 500 },
+        "invoiceStampUrl": { "type": "string", "maxLength": 500 },
+        "invoiceSignatureUrl": { "type": "string", "maxLength": 500 },
         "isPlaceholderContact": { "type": "boolean" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
-      "required": ["businessName", "address", "phone", "email", "openingHours", "gstPercent", "freeDeliveryThresholdInr", "standardDeliveryFeeInr", "codEnabled", "quoteRequestEnabled", "onlinePaymentGatewayConfigured", "updatedAt"]
+      "required": ["businessName", "address", "phone", "email", "openingHours", "gstPercent", "freeDeliveryThresholdInr", "standardDeliveryFeeInr", "codEnabled", "quoteRequestEnabled", "updatedAt"]
     },
     "AdminMember": {
       "title": "AdminMember",
@@ -196,11 +216,11 @@
   "firestore": {
     "/products/{productId}": {
       "schema": { "$ref": "#/entities/Product" },
-      "description": "Publicly readable scientific product catalogue; admin-only writes."
+      "description": "Publicly readable scientific product catalogue; server Admin SDK / admin writes."
     },
     "/categories/{categoryId}": {
       "schema": { "$ref": "#/entities/Category" },
-      "description": "Publicly readable product categories; admin-only writes."
+      "description": "Publicly readable product categories; server Admin SDK / admin writes."
     },
     "/users/{userId}": {
       "schema": { "$ref": "#/entities/UserProfile" },
@@ -216,7 +236,7 @@
     },
     "/orders/{orderId}": {
       "schema": { "$ref": "#/entities/Order" },
-      "description": "Customer orders; owner can create and read own orders, admin can read/update all."
+      "description": "Customer orders; owner can read own orders, server Admin SDK manages mutations."
     },
     "/reviews/{reviewId}": {
       "schema": { "$ref": "#/entities/Review" },
@@ -228,7 +248,7 @@
     },
     "/settings/{settingId}": {
       "schema": { "$ref": "#/entities/StoreSettings" },
-      "description": "Configurable store settings; public read, admin-only write."
+      "description": "Store & website settings (store/website public read; google_drive_auth, server_config, backup_lock strictly Admin SDK private)."
     },
     "/admins/{adminId}": {
       "schema": { "$ref": "#/entities/AdminMember" },

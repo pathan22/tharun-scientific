@@ -11,6 +11,8 @@ import {
   updateProfile,
   signOut,
   testFirestoreConnection,
+  isClientFirebaseConfigured,
+  formatFirebaseAuthError,
 } from '../lib/firebase';
 import {
   clearUserCart,
@@ -30,6 +32,7 @@ import type {
   CartItem,
   Category,
   Order,
+  OrderGstBreakdownItem,
   Product,
   Review,
   SavedAddress,
@@ -37,6 +40,10 @@ import type {
   UserProfile,
   WebsiteContent,
 } from '../types/store';
+import {
+  calculateOrderPricing,
+  type CalculatedOrderLine,
+} from '../utils/pricing';
 
 const GUEST_CART_KEY = 'tharun_scientific_guest_cart_v1';
 
@@ -64,6 +71,8 @@ export interface RouteState {
   param?: string;
   search?: string;
   category?: string;
+  mode?: string;
+  redirect?: AppRoute;
 }
 
 function parseCurrentRoute(): RouteState {
@@ -107,11 +116,15 @@ function parseCurrentRoute(): RouteState {
   ];
 
   const route = validRoutes.includes(head as AppRoute) ? (head as AppRoute) : 'home';
+  const rawRedirect = (params.get('redirect') || '').toLowerCase() as AppRoute;
+  const redirect = validRoutes.includes(rawRedirect) ? rawRedirect : undefined;
   return {
     route,
     param: segments[1],
     search: params.get('q') || undefined,
     category: params.get('cat') || undefined,
+    mode: params.get('mode') || undefined,
+    redirect,
   };
 }
 
@@ -141,7 +154,10 @@ interface AdminAuthState {
 
 interface StoreContextValue {
   routeState: RouteState;
-  navigate: (route: AppRoute, opts?: { param?: string; search?: string; category?: string }) => void;
+  navigate: (
+    route: AppRoute,
+    opts?: { param?: string; search?: string; category?: string; mode?: string; redirect?: AppRoute }
+  ) => void;
   products: Product[];
   categories: Category[];
   banners: Banner[];
@@ -158,7 +174,7 @@ interface StoreContextValue {
   profile: UserProfile | null;
   addresses: SavedAddress[];
   orders: Order[];
-  refreshAccountData: () => Promise<void>;
+  refreshAccountData: (options?: { forceTokenRefresh?: boolean }) => Promise<void>;
   loginWithGoogle: () => Promise<void>;
   loginWithEmail: (email: string, password: string) => Promise<void>;
   registerWithEmail: (name: string, email: string, password: string) => Promise<void>;
@@ -180,7 +196,11 @@ interface StoreContextValue {
   cartCount: number;
   cartSubtotalInr: number;
   cartGstInr: number;
+  cartGstBreakdown: OrderGstBreakdownItem[];
+  cartLinePricing: Record<string, CalculatedOrderLine>;
   cartDeliveryInr: number;
+  cartIsFreeDelivery: boolean;
+  cartRoundOffInr: number;
   cartTotalInr: number;
   hasRestrictedInCart: boolean;
   hasHazardousInCart: boolean;
@@ -208,6 +228,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
   const [catalogueError, setCatalogueError] = useState<string | null>(null);
 
   const [user, setUser] = useState<User | null>(null);
+  const [, setAuthRevision] = useState(0);
   const [authReady, setAuthReady] = useState(false);
   const [profile, setProfile] = useState<UserProfile | null>(null);
   const [addresses, setAddresses] = useState<SavedAddress[]>([]);
@@ -233,7 +254,10 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   const navigate = useCallback(
-    (route: AppRoute, opts?: { param?: string; search?: string; category?: string }) => {
+    (
+      route: AppRoute,
+      opts?: { param?: string; search?: string; category?: string; mode?: string; redirect?: AppRoute }
+    ) => {
       if (route === 'admin-login') {
         window.history.pushState(null, '', '/admin/login');
         window.location.hash = '#/admin/login';
@@ -246,6 +270,8 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         const q = new URLSearchParams();
         if (opts?.search) q.set('q', opts.search);
         if (opts?.category) q.set('cat', opts.category);
+        if (opts?.mode) q.set('mode', opts.mode);
+        if (opts?.redirect) q.set('redirect', opts.redirect);
         const qStr = q.toString();
         if (qStr) hash += `?${qStr}`;
         window.location.hash = hash;
@@ -436,11 +462,14 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     refreshAdminAuth();
   }, [refreshCatalogue, refreshAdminAuth]);
 
-  const refreshAccountData = useCallback(async () => {
-    if (!auth.currentUser) return;
+  const refreshAccountData = useCallback(async (options?: { forceTokenRefresh?: boolean }) => {
+    if (!isClientFirebaseConfigured || !auth?.currentUser) return;
     const current = auth.currentUser;
+    if (options?.forceTokenRefresh) {
+      setAuthRevision((v) => v + 1);
+    }
     try {
-      const idToken = await current.getIdToken();
+      const idToken = await current.getIdToken(Boolean(options?.forceTokenRefresh));
       if (current.emailVerified) {
         const prof = await ensureUserProfile(
           current.uid,
@@ -500,6 +529,14 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   useEffect(() => {
+    if (!isClientFirebaseConfigured || !auth) {
+      setProfile(null);
+      setAddresses([]);
+      setOrders([]);
+      setCart(readGuestCart());
+      setAuthReady(true);
+      return;
+    }
     const unsub = onAuthStateChanged(auth, async (nextUser) => {
       setUser(nextUser);
       if (nextUser) {
@@ -516,42 +553,71 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
   }, [refreshAccountData]);
 
   const loginWithGoogle = useCallback(async () => {
-    await signInWithPopup(auth, googleProvider);
-    showToast('Signed in successfully.', 'success');
+    if (!isClientFirebaseConfigured || !auth) {
+      throw new Error('Firebase Authentication is not configured in this build yet.');
+    }
+    try {
+      await signInWithPopup(auth, googleProvider);
+      showToast('Signed in successfully.', 'success');
+    } catch (err) {
+      throw new Error(formatFirebaseAuthError(err, 'Google sign-in failed.'));
+    }
   }, [showToast]);
 
   const loginWithEmail = useCallback(
     async (email: string, password: string) => {
-      await signInWithEmailAndPassword(auth, email, password);
-      showToast('Signed in successfully.', 'success');
+      if (!isClientFirebaseConfigured || !auth) {
+        throw new Error('Firebase Authentication is not configured in this build yet.');
+      }
+      try {
+        await signInWithEmailAndPassword(auth, email, password);
+        showToast('Signed in successfully.', 'success');
+      } catch (err) {
+        throw new Error(formatFirebaseAuthError(err, 'Sign-in failed.'));
+      }
     },
     [showToast]
   );
 
   const registerWithEmail = useCallback(
     async (name: string, email: string, password: string) => {
-      const cred = await createUserWithEmailAndPassword(auth, email, password);
-      if (name.trim()) {
-        await updateProfile(cred.user, { displayName: name.trim() });
+      if (!isClientFirebaseConfigured || !auth) {
+        throw new Error('Firebase Authentication is not configured in this build yet.');
       }
-      await sendEmailVerification(cred.user);
-      showToast(
-        'Account created. Please check your inbox to verify your email before placing orders.',
-        'info'
-      );
+      try {
+        const cred = await createUserWithEmailAndPassword(auth, email, password);
+        if (name.trim()) {
+          await updateProfile(cred.user, { displayName: name.trim() });
+        }
+        await sendEmailVerification(cred.user);
+        showToast(
+          'Account created. Please check your inbox to verify your email before placing orders.',
+          'info'
+        );
+      } catch (err) {
+        throw new Error(formatFirebaseAuthError(err, 'Registration failed.'));
+      }
     },
     [showToast]
   );
 
   const resetPassword = useCallback(
     async (email: string) => {
-      await sendPasswordResetEmail(auth, email);
-      showToast('Password reset link sent to your email.', 'success');
+      if (!isClientFirebaseConfigured || !auth) {
+        throw new Error('Firebase Authentication is not configured in this build yet.');
+      }
+      try {
+        await sendPasswordResetEmail(auth, email);
+        showToast('Password reset link sent to your email.', 'success');
+      } catch (err) {
+        throw new Error(formatFirebaseAuthError(err, 'Unable to send password reset email.'));
+      }
     },
     [showToast]
   );
 
   const logout = useCallback(async () => {
+    if (!isClientFirebaseConfigured || !auth) return;
     await signOut(auth);
     showToast('Signed out.', 'info');
   }, [showToast]);
@@ -631,7 +697,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
   }, [user]);
 
   const cartSummary = useMemo(() => {
-    let subtotal = 0;
+    const pricedEntries: Array<{ product: Product; quantity: number }> = [];
     let count = 0;
     let restricted = false;
     let hazardous = false;
@@ -639,29 +705,33 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     for (const item of cart) {
       const prod = products.find((p) => p.id === item.productId);
       if (!prod) continue;
-      subtotal += prod.priceInr * item.quantity;
-      count += item.quantity;
+      const qty = Math.max(1, Math.floor(Number(item.quantity) || 1));
+      pricedEntries.push({ product: prod, quantity: qty });
+      count += qty;
       if (prod.safetyClass === 'restricted') restricted = true;
       if (prod.safetyClass === 'hazardous') hazardous = true;
     }
 
-    const gst = Math.round((subtotal * (settings.gstPercent || 18)) / 100);
-    const delivery =
-      subtotal === 0 || subtotal >= settings.freeDeliveryThresholdInr
-        ? 0
-        : settings.standardDeliveryFeeInr;
-    const total = subtotal + gst + delivery;
+    const pricing = calculateOrderPricing(pricedEntries);
+    const lineMap: Record<string, CalculatedOrderLine> = {};
+    for (const line of pricing.lines) {
+      lineMap[line.productId] = line;
+    }
 
     return {
       cartCount: count,
-      cartSubtotalInr: subtotal,
-      cartGstInr: gst,
-      cartDeliveryInr: delivery,
-      cartTotalInr: total,
+      cartSubtotalInr: pricing.subtotalInr,
+      cartGstInr: pricing.gstInr,
+      cartGstBreakdown: pricing.gstBreakdown,
+      cartLinePricing: lineMap,
+      cartDeliveryInr: pricing.deliveryChargeInr,
+      cartIsFreeDelivery: pricing.isFreeDelivery,
+      cartRoundOffInr: pricing.roundOffInr,
+      cartTotalInr: pricing.totalInr,
       hasRestrictedInCart: restricted,
       hasHazardousInCart: hazardous,
     };
-  }, [cart, products, settings]);
+  }, [cart, products]);
 
   const value: StoreContextValue = {
     routeState,

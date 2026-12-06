@@ -1,18 +1,18 @@
 import crypto from 'crypto';
 import type { NextFunction, Request, Response } from 'express';
-import { db, getOrCreateServerConfig, insertAuditLog } from './db.ts';
+import { DataStoreError, getDataStore } from './dataStore.ts';
 
-let cachedFallbackSecret: string | null = null;
+let cachedSessionSecret: string | null = null;
 
-function getSessionSecret(): string {
+export async function getSessionSecret(): Promise<string> {
   const envSecret = (process.env.SESSION_SECRET || '').trim();
   if (envSecret) return envSecret;
-  if (!cachedFallbackSecret) {
-    cachedFallbackSecret = getOrCreateServerConfig('session_hmac_secret', () =>
+  if (!cachedSessionSecret) {
+    cachedSessionSecret = await getDataStore().getOrCreateServerConfig('session_hmac_secret', () =>
       crypto.randomBytes(32).toString('hex')
     );
   }
-  return cachedFallbackSecret;
+  return cachedSessionSecret;
 }
 
 export const ADMIN_COOKIE_NAME = 'ts_admin_session';
@@ -44,8 +44,14 @@ export function constantTimeEqualString(a: string, b: string): boolean {
   return crypto.timingSafeEqual(aBuf, bBuf);
 }
 
-export function hashToken(token: string): string {
-  return crypto.createHmac('sha256', getSessionSecret()).update(token).digest('hex');
+export async function hashToken(token: string): Promise<string> {
+  const secret = await getSessionSecret();
+  return crypto.createHmac('sha256', secret).update(token).digest('hex');
+}
+
+export async function signHmacHex(payload: string): Promise<string> {
+  const secret = await getSessionSecret();
+  return crypto.createHmac('sha256', secret).update(payload).digest('hex');
 }
 
 export function parseCookies(cookieHeader?: string): Record<string, string> {
@@ -61,27 +67,37 @@ export function parseCookies(cookieHeader?: string): Record<string, string> {
   return out;
 }
 
-export function createAdminSession(email: string, role: string): { rawToken: string; expiresAt: string } {
+export async function createAdminSession(
+  email: string,
+  role: string
+): Promise<{ rawToken: string; expiresAt: string }> {
   const rawToken = crypto.randomBytes(32).toString('hex');
-  const tokenHash = hashToken(rawToken);
+  const tokenHash = await hashToken(rawToken);
   const now = new Date();
   const expires = new Date(now.getTime() + 12 * 60 * 60 * 1000); // 12 hours
-  db.prepare(
-    'INSERT INTO admin_sessions (tokenHash, email, role, expiresAt, createdAt) VALUES (?, ?, ?, ?, ?)'
-  ).run(tokenHash, email, role, expires.toISOString(), now.toISOString());
+  await getDataStore().insertAdminSession({
+    tokenHash,
+    email,
+    role,
+    expiresAt: expires.toISOString(),
+    createdAt: now.toISOString(),
+  });
   return { rawToken, expiresAt: expires.toISOString() };
 }
 
 export function setAdminSessionCookie(res: Response, rawToken: string): void {
-  // Iframe-compatible secure cookie attributes (HttpOnly; Secure; SameSite=None; Partitioned)
+  const isProd = process.env.NODE_ENV === 'production';
+  const securePart = isProd ? '; Secure; SameSite=None; Partitioned' : '; SameSite=Lax';
   const cookie = `${ADMIN_COOKIE_NAME}=${encodeURIComponent(
     rawToken
-  )}; Path=/; Max-Age=${12 * 60 * 60}; HttpOnly; Secure; SameSite=None; Partitioned`;
+  )}; Path=/; Max-Age=${12 * 60 * 60}; HttpOnly${securePart}`;
   res.setHeader('Set-Cookie', cookie);
 }
 
 export function clearAdminSessionCookie(res: Response): void {
-  const cookie = `${ADMIN_COOKIE_NAME}=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=None; Partitioned`;
+  const isProd = process.env.NODE_ENV === 'production';
+  const securePart = isProd ? '; Secure; SameSite=None; Partitioned' : '; SameSite=Lax';
+  const cookie = `${ADMIN_COOKIE_NAME}=; Path=/; Max-Age=0; HttpOnly${securePart}`;
   res.setHeader('Set-Cookie', cookie);
 }
 
@@ -95,28 +111,26 @@ export function extractSessionToken(req: Request): string | null {
   return cookies[ADMIN_COOKIE_NAME] || null;
 }
 
-export function verifyAdminSessionToken(rawToken: string | null): {
+export async function verifyAdminSessionToken(rawToken: string | null): Promise<{
   valid: boolean;
   email?: string;
   role?: string;
-} {
+}> {
   if (!rawToken) return { valid: false };
-  const tokenHash = hashToken(rawToken);
-  const row = db
-    .prepare('SELECT email, role, expiresAt FROM admin_sessions WHERE tokenHash = ?')
-    .get(tokenHash) as { email: string; role: string; expiresAt: string } | undefined;
+  const tokenHash = await hashToken(rawToken);
+  const row = await getDataStore().getAdminSession(tokenHash);
   if (!row) return { valid: false };
   if (new Date(row.expiresAt).getTime() <= Date.now()) {
-    db.prepare('DELETE FROM admin_sessions WHERE tokenHash = ?').run(tokenHash);
+    await getDataStore().deleteAdminSession(tokenHash);
     return { valid: false };
   }
   return { valid: true, email: row.email, role: row.role };
 }
 
-export function revokeAdminSessionToken(rawToken: string | null): void {
+export async function revokeAdminSessionToken(rawToken: string | null): Promise<void> {
   if (!rawToken) return;
-  const tokenHash = hashToken(rawToken);
-  db.prepare('DELETE FROM admin_sessions WHERE tokenHash = ?').run(tokenHash);
+  const tokenHash = await hashToken(rawToken);
+  await getDataStore().deleteAdminSession(tokenHash);
 }
 
 // Sliding-window rate limiter
@@ -198,40 +212,52 @@ export interface AdminRequest extends Request {
   };
 }
 
-export function requireAdminAuth(req: AdminRequest, res: Response, next: NextFunction) {
-  const token = extractSessionToken(req);
-  const verified = verifyAdminSessionToken(token);
-  if (!verified.valid || !verified.email) {
-    res.status(401).json({ error: 'Administrator authentication required.' });
-    return;
+export async function requireAdminAuth(req: AdminRequest, res: Response, next: NextFunction) {
+  try {
+    const token = extractSessionToken(req);
+    const verified = await verifyAdminSessionToken(token);
+    if (!verified.valid || !verified.email) {
+      res.status(401).json({ error: 'Administrator authentication required.' });
+      return;
+    }
+    req.adminUser = {
+      email: verified.email,
+      role: verified.role || 'owner_admin',
+    };
+    next();
+  } catch (err) {
+    if (err instanceof DataStoreError) {
+      res.status(err.status).json({ error: err.message });
+      return;
+    }
+    res.status(500).json({ error: 'Failed to verify administrator session.' });
   }
-  req.adminUser = {
-    email: verified.email,
-    role: verified.role || 'owner_admin',
-  };
-  next();
 }
 
 export function getClientIp(req: Request): string {
   return String(req.headers['x-forwarded-for'] || req.socket.remoteAddress || '').split(',')[0].trim();
 }
 
-export function recordAuditLog(
+export async function recordAuditLog(
   req: AdminRequest,
   action: string,
   targetType: string,
   targetId: string,
   details: string,
   actorOverride?: string
-): void {
-  insertAuditLog({
-    id: `aud-${Date.now()}-${crypto.randomUUID().slice(0, 6)}`,
-    actorEmail: actorOverride || req.adminUser?.email || 'system',
-    action,
-    targetType,
-    targetId,
-    details: details.slice(0, 500),
-    ipAddress: getClientIp(req),
-    createdAt: new Date().toISOString(),
-  });
+): Promise<void> {
+  try {
+    await getDataStore().insertAuditLog({
+      id: `aud-${Date.now()}-${crypto.randomUUID().slice(0, 6)}`,
+      actorEmail: actorOverride || req.adminUser?.email || 'system',
+      action,
+      targetType,
+      targetId,
+      details: details.slice(0, 500),
+      ipAddress: getClientIp(req),
+      createdAt: new Date().toISOString(),
+    });
+  } catch {
+    // Non-fatal audit logging failure
+  }
 }

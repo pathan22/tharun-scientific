@@ -1,0 +1,1624 @@
+import crypto from 'crypto';
+import * as legacyDb from './db.ts';
+import {
+  getAdminFirestore,
+  getConfiguredDatabaseId,
+  getConfiguredProjectId,
+  isFirebaseAdminConfigured,
+} from './firebaseAdmin.ts';
+import {
+  computeInventoryStatus,
+  DataStoreError,
+  FirestoreDataStore,
+  normalizeBarcodeString,
+  type AdminAccountRecord,
+  type AdminSessionRecord,
+  type BackupLockRecord,
+  type BackupOAuthStateRecord,
+  type CatalogueDocWithStorageKey,
+  type EncryptedGoogleDriveAuthRecord,
+  type FirestoreLike,
+  type FullBackupSnapshot,
+  type OrderRecordWithProofFile,
+  type StockImportBatchRecord,
+  type UploadedAssetWithStorageKey,
+} from './firestoreDb.ts';
+import type {
+  AiSettings,
+  AiStockProposal,
+  AuditLogEntry,
+  BackupLogEntry,
+  Banner,
+  Category,
+  CustomerEnquiry,
+  InventoryItem,
+  InventorySummary,
+  InvoiceAuditEntry,
+  OfflinePaymentMode,
+  OfflineSaleRecord,
+  OfflineSaleTransactionType,
+  Order,
+  OrderStatus,
+  Product,
+  Review,
+  StockImportPreviewRow,
+  StockMovement,
+  StockMovementSource,
+  StockMovementType,
+  StoreSettings,
+  UnansweredQuestion,
+  UploadedMediaAsset,
+  UserProfile,
+  WebsiteContent,
+} from '../src/types/store.ts';
+
+export { DataStoreError, computeInventoryStatus, normalizeBarcodeString };
+export type {
+  AdminAccountRecord,
+  AdminSessionRecord,
+  BackupLockRecord,
+  BackupOAuthStateRecord,
+  CatalogueDocWithStorageKey,
+  EncryptedGoogleDriveAuthRecord,
+  FullBackupSnapshot,
+  OrderRecordWithProofFile,
+  StockImportBatchRecord,
+  UploadedAssetWithStorageKey,
+};
+
+export type AppDataStore = Pick<
+  FirestoreDataStore,
+  | 'invalidateCache'
+  | 'seedDatabaseIfEmpty'
+  | 'getOrCreateServerConfig'
+  | 'getServerConfigValue'
+  | 'setServerConfigValue'
+  | 'listProducts'
+  | 'getProductById'
+  | 'findProductByIdentifier'
+  | 'isSkuTaken'
+  | 'isBarcodeTaken'
+  | 'generateUniqueSku'
+  | 'generateUniqueCode128Barcode'
+  | 'upsertProductRow'
+  | 'batchUpsertProducts'
+  | 'deleteProductRow'
+  | 'ensureAllProductsHaveSkusAndBarcodes'
+  | 'regenerateProductBarcodes'
+  | 'listCategories'
+  | 'upsertCategoryRow'
+  | 'deleteCategoryRow'
+  | 'listBanners'
+  | 'upsertBannerRow'
+  | 'deleteBannerRow'
+  | 'listReviews'
+  | 'insertReviewRow'
+  | 'getStoreSettingsRow'
+  | 'saveStoreSettingsRow'
+  | 'getWebsiteContentRow'
+  | 'saveWebsiteContentRow'
+  | 'getAiSettingsRow'
+  | 'saveAiSettingsRow'
+  | 'insertUnansweredQuestion'
+  | 'listUnansweredQuestions'
+  | 'resolveUnansweredQuestion'
+  | 'insertEnquiry'
+  | 'listEnquiries'
+  | 'updateEnquiryRow'
+  | 'getCustomerByUid'
+  | 'upsertCustomerRow'
+  | 'listCustomers'
+  | 'setCustomerDisabled'
+  | 'isInvoiceNumberTaken'
+  | 'listInvoiceAuditLogs'
+  | 'insertInvoiceAuditLog'
+  | 'listOrders'
+  | 'getOrderById'
+  | 'placeOrderAtomic'
+  | 'updateOrderStatusAtomic'
+  | 'updateOrderInvoiceAtomic'
+  | 'getOrderPaymentProofFile'
+  | 'attachOrderPaymentProof'
+  | 'updateOrderPaymentStatusManual'
+  | 'syncMissingInventoryRows'
+  | 'listInventoryWithProducts'
+  | 'getInventoryByProductOrSku'
+  | 'getInventorySummary'
+  | 'listStockMovements'
+  | 'applyInventoryMutation'
+  | 'syncProductInventoryOnSave'
+  | 'getOfflineSaleById'
+  | 'listOfflineSales'
+  | 'recordOfflineSaleAtomic'
+  | 'getExistingImportBatchByHash'
+  | 'listRecentInventoryImportBatches'
+  | 'commitStockImportAtomic'
+  | 'insertAiStockProposal'
+  | 'confirmAiStockProposalAtomic'
+  | 'cancelAiStockProposal'
+  | 'insertCatalogueDocument'
+  | 'getCatalogueDocumentById'
+  | 'updateCatalogueDocumentMeta'
+  | 'listCatalogueDocuments'
+  | 'insertUploadedAsset'
+  | 'getUploadedAssetById'
+  | 'listUploadedAssets'
+  | 'deleteUploadedAsset'
+  | 'getClaimedAdminAccount'
+  | 'saveAdminAccountAtomic'
+  | 'insertAdminSession'
+  | 'getAdminSession'
+  | 'deleteAdminSession'
+  | 'clearAllAdminSessions'
+  | 'insertAuditLog'
+  | 'listAuditLogs'
+  | 'getGoogleDriveAuthRecord'
+  | 'saveGoogleDriveAuthRecord'
+  | 'deleteGoogleDriveAuthRecord'
+  | 'saveBackupOAuthState'
+  | 'consumeBackupOAuthState'
+  | 'acquireBackupLock'
+  | 'releaseBackupLock'
+  | 'getBackupLockStatus'
+  | 'saveBackupLog'
+  | 'listBackupLogs'
+  | 'exportAllBusinessData'
+  | 'restoreBusinessSnapshot'
+>;
+
+/**
+ * Non-production dev preview fallback ONLY.
+ * Never used when NODE_ENV === 'production' or when Firebase Admin credentials are configured.
+ */
+class SqlitePreviewFallbackStore implements AppDataStore {
+  private extraTablesInitialized = false;
+
+  private ensureExtraTables() {
+    if (this.extraTablesInitialized) return;
+    legacyDb.db.exec(`
+      CREATE TABLE IF NOT EXISTS backup_logs (
+        id TEXT PRIMARY KEY,
+        startedAt TEXT NOT NULL,
+        jsonPayload TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS backup_oauth_states (
+        nonce TEXT PRIMARY KEY,
+        jsonPayload TEXT NOT NULL
+      );
+    `);
+    this.extraTablesInitialized = true;
+  }
+
+  invalidateCache() {
+    // SQLite reads directly
+  }
+
+  async seedDatabaseIfEmpty(): Promise<void> {
+    this.ensureExtraTables();
+    legacyDb.seedDatabaseIfEmpty();
+  }
+
+  async getOrCreateServerConfig(key: string, generator: () => string): Promise<string> {
+    return legacyDb.getOrCreateServerConfig(key, generator);
+  }
+
+  async getServerConfigValue(key: string): Promise<string | null> {
+    const row = legacyDb.db
+      .prepare('SELECT value FROM server_config WHERE key = ?')
+      .get(key) as { value: string } | undefined;
+    return row?.value ?? null;
+  }
+
+  async setServerConfigValue(key: string, value: string): Promise<void> {
+    legacyDb.db
+      .prepare('INSERT OR REPLACE INTO server_config (key, value) VALUES (?, ?)')
+      .run(key, value);
+  }
+
+  async listProducts(): Promise<Product[]> {
+    return legacyDb.listProducts();
+  }
+
+  async getProductById(id: string): Promise<Product | null> {
+    return legacyDb.getProductById(id);
+  }
+
+  async findProductByIdentifier(identifier: string): Promise<Product | null> {
+    return legacyDb.findProductByIdentifier(identifier);
+  }
+
+  async isSkuTaken(sku: string, excludeProductId?: string): Promise<boolean> {
+    return legacyDb.isSkuTaken(sku, excludeProductId);
+  }
+
+  async isBarcodeTaken(barcode: string, excludeProductId?: string): Promise<boolean> {
+    return legacyDb.isBarcodeTaken(barcode, excludeProductId);
+  }
+
+  async generateUniqueSku(categoryId?: string, usedLowerSkus?: Set<string>): Promise<string> {
+    return legacyDb.generateUniqueSku(categoryId, usedLowerSkus);
+  }
+
+  async generateUniqueCode128Barcode(usedLowerBarcodes?: Set<string>): Promise<string> {
+    return legacyDb.generateUniqueCode128Barcode(usedLowerBarcodes);
+  }
+
+  async upsertProductRow(p: Product): Promise<void> {
+    legacyDb.upsertProductRow(p);
+  }
+
+  async batchUpsertProducts(products: Product[]): Promise<void> {
+    legacyDb.batchUpsertProducts(products);
+  }
+
+  async deleteProductRow(id: string): Promise<void> {
+    legacyDb.deleteProductRow(id);
+    legacyDb.db.prepare('DELETE FROM inventory WHERE productId = ?').run(id);
+  }
+
+  async ensureAllProductsHaveSkusAndBarcodes() {
+    return legacyDb.ensureAllProductsHaveSkusAndBarcodes();
+  }
+
+  async regenerateProductBarcodes(productIds: string[]): Promise<number> {
+    let regeneratedCount = 0;
+    legacyDb.db.exec('BEGIN IMMEDIATE');
+    try {
+      const updateStmt = legacyDb.db.prepare('UPDATE products SET barcode = ? WHERE id = ?');
+      for (const rawId of productIds.slice(0, 200)) {
+        const existing = legacyDb.getProductById(String(rawId));
+        if (!existing) continue;
+        const nextBc = legacyDb.generateUniqueCode128Barcode();
+        updateStmt.run(nextBc, existing.id);
+        regeneratedCount += 1;
+      }
+      legacyDb.db.exec('COMMIT');
+      return regeneratedCount;
+    } catch (err) {
+      try {
+        legacyDb.db.exec('ROLLBACK');
+      } catch {
+        // ignore
+      }
+      throw err;
+    }
+  }
+
+  async listCategories(): Promise<Category[]> {
+    return legacyDb.listCategories();
+  }
+
+  async upsertCategoryRow(c: Category): Promise<void> {
+    legacyDb.upsertCategoryRow(c);
+  }
+
+  async deleteCategoryRow(id: string): Promise<void> {
+    legacyDb.deleteCategoryRow(id);
+  }
+
+  async listBanners(): Promise<Banner[]> {
+    return legacyDb.listBanners();
+  }
+
+  async upsertBannerRow(b: Banner): Promise<void> {
+    legacyDb.upsertBannerRow(b);
+  }
+
+  async deleteBannerRow(id: string): Promise<void> {
+    legacyDb.deleteBannerRow(id);
+  }
+
+  async listReviews(): Promise<Review[]> {
+    return legacyDb.listReviews();
+  }
+
+  async insertReviewRow(r: Review): Promise<void> {
+    legacyDb.insertReviewRow(r);
+  }
+
+  async getStoreSettingsRow(): Promise<StoreSettings> {
+    return legacyDb.getStoreSettingsRow();
+  }
+
+  async saveStoreSettingsRow(s: StoreSettings): Promise<void> {
+    legacyDb.saveStoreSettingsRow(s);
+  }
+
+  async getWebsiteContentRow(): Promise<WebsiteContent> {
+    return legacyDb.getWebsiteContentRow();
+  }
+
+  async saveWebsiteContentRow(w: WebsiteContent): Promise<void> {
+    legacyDb.saveWebsiteContentRow(w);
+  }
+
+  async getAiSettingsRow(): Promise<AiSettings> {
+    return legacyDb.getAiSettingsRow();
+  }
+
+  async saveAiSettingsRow(a: AiSettings): Promise<void> {
+    legacyDb.saveAiSettingsRow(a);
+  }
+
+  async insertUnansweredQuestion(q: UnansweredQuestion): Promise<void> {
+    legacyDb.insertUnansweredQuestion(q);
+  }
+
+  async listUnansweredQuestions(): Promise<UnansweredQuestion[]> {
+    return legacyDb.listUnansweredQuestions();
+  }
+
+  async resolveUnansweredQuestion(id: string, status: 'open' | 'resolved'): Promise<void> {
+    legacyDb.resolveUnansweredQuestion(id, status);
+  }
+
+  async insertEnquiry(e: CustomerEnquiry): Promise<void> {
+    legacyDb.insertEnquiry(e);
+  }
+
+  async listEnquiries(): Promise<CustomerEnquiry[]> {
+    return legacyDb.listEnquiries();
+  }
+
+  async updateEnquiryRow(
+    id: string,
+    status: CustomerEnquiry['status'],
+    adminNotes: string
+  ): Promise<void> {
+    legacyDb.updateEnquiryRow(id, status, adminNotes);
+  }
+
+  async getCustomerByUid(uid: string): Promise<UserProfile | null> {
+    const r = legacyDb.db.prepare('SELECT * FROM customers WHERE uid = ?').get(uid) as
+      | Record<string, unknown>
+      | undefined;
+    if (!r) return null;
+    return {
+      uid: String(r.uid),
+      displayName: String(r.displayName),
+      email: String(r.email),
+      phone: r.phone ? String(r.phone) : undefined,
+      institutionName: r.institutionName ? String(r.institutionName) : undefined,
+      gstNumber: r.gstNumber ? String(r.gstNumber) : undefined,
+      isDisabled: Boolean(r.isDisabled),
+      createdAt: String(r.createdAt),
+      updatedAt: String(r.updatedAt),
+    };
+  }
+
+  async upsertCustomerRow(c: UserProfile): Promise<void> {
+    legacyDb.upsertCustomerRow(c);
+  }
+
+  async listCustomers(): Promise<UserProfile[]> {
+    return legacyDb.listCustomers();
+  }
+
+  async setCustomerDisabled(uid: string, disabled: boolean): Promise<void> {
+    legacyDb.setCustomerDisabled(uid, disabled);
+  }
+
+  async isInvoiceNumberTaken(invoiceNumber: string, excludeOrderId?: string): Promise<boolean> {
+    return legacyDb.isInvoiceNumberTaken(invoiceNumber, excludeOrderId);
+  }
+
+  async listInvoiceAuditLogs(orderId: string): Promise<InvoiceAuditEntry[]> {
+    return legacyDb.listInvoiceAuditLogs(orderId);
+  }
+
+  async insertInvoiceAuditLog(entry: InvoiceAuditEntry): Promise<void> {
+    legacyDb.insertInvoiceAuditLog(entry);
+  }
+
+  async listOrders(userId?: string): Promise<OrderRecordWithProofFile[]> {
+    return legacyDb.listOrders(userId);
+  }
+
+  async getOrderById(id: string): Promise<OrderRecordWithProofFile | null> {
+    return legacyDb.getOrderById(id);
+  }
+
+  async placeOrderAtomic(
+    order: Order,
+    customerProfile: UserProfile
+  ): Promise<OrderRecordWithProofFile> {
+    legacyDb.db.exec('BEGIN IMMEDIATE');
+    try {
+      for (const item of order.items) {
+        await this.applyInventoryMutationInCurrentSqliteTx({
+          productIdOrSku: item.productId,
+          operation: 'stock_out',
+          quantity: item.quantity,
+          reason: `Order ${order.orderNumber} placed`,
+          referenceId: order.orderNumber,
+          source: 'customer_order',
+          performedBy: order.customerEmail || 'customer',
+          movementTypeOverride: 'order_deduction',
+        });
+      }
+      legacyDb.insertOrderRow(order);
+      legacyDb.upsertCustomerRow(customerProfile);
+      legacyDb.db.exec('COMMIT');
+      return order;
+    } catch (err) {
+      try {
+        legacyDb.db.exec('ROLLBACK');
+      } catch {
+        // ignore
+      }
+      throw err;
+    }
+  }
+
+  async updateOrderStatusAtomic(
+    id: string,
+    updates: {
+      status: OrderStatus;
+      paymentStatus?: Order['paymentStatus'];
+      paymentVerificationNote?: string;
+      trackingNumber?: string;
+      carrierName?: string;
+      trackingUrl?: string;
+    },
+    actorEmail: string
+  ): Promise<OrderRecordWithProofFile> {
+    const existing = legacyDb.getOrderById(id);
+    if (!existing) throw new DataStoreError('Order not found.', 404);
+
+    legacyDb.db.exec('BEGIN IMMEDIATE');
+    try {
+      legacyDb.updateOrderAdminRow(id, updates);
+      if (existing.status !== 'Cancelled' && updates.status === 'Cancelled') {
+        for (const item of existing.items) {
+          const inv = await this.getInventoryByProductOrSku(item.productId);
+          if (!inv) continue;
+          await this.applyInventoryMutationInCurrentSqliteTx({
+            productIdOrSku: item.productId,
+            operation: 'stock_in',
+            quantity: item.quantity,
+            reason: `Order ${existing.orderNumber} cancelled`,
+            referenceId: existing.orderNumber,
+            source: 'customer_order',
+            performedBy: actorEmail || 'system',
+            movementTypeOverride: 'order_restore',
+          });
+        }
+      } else if (existing.status === 'Cancelled' && updates.status !== 'Cancelled') {
+        for (const item of existing.items) {
+          await this.applyInventoryMutationInCurrentSqliteTx({
+            productIdOrSku: item.productId,
+            operation: 'stock_out',
+            quantity: item.quantity,
+            reason: `Order ${existing.orderNumber} placed`,
+            referenceId: existing.orderNumber,
+            source: 'customer_order',
+            performedBy: actorEmail || 'admin',
+            movementTypeOverride: 'order_deduction',
+          });
+        }
+      }
+      legacyDb.db.exec('COMMIT');
+    } catch (err) {
+      try {
+        legacyDb.db.exec('ROLLBACK');
+      } catch {
+        // ignore
+      }
+      throw err;
+    }
+    const updated = legacyDb.getOrderById(id);
+    if (!updated) throw new DataStoreError('Order not found.', 404);
+    return updated;
+  }
+
+  async updateOrderInvoiceAtomic(
+    id: string,
+    updates: Parameters<FirestoreDataStore['updateOrderInvoiceAtomic']>[1],
+    auditEntry: InvoiceAuditEntry
+  ): Promise<OrderRecordWithProofFile> {
+    legacyDb.db.exec('BEGIN IMMEDIATE');
+    try {
+      legacyDb.updateOrderInvoiceRow(id, updates);
+      legacyDb.insertInvoiceAuditLog(auditEntry);
+      legacyDb.db.exec('COMMIT');
+    } catch (err) {
+      try {
+        legacyDb.db.exec('ROLLBACK');
+      } catch {
+        // ignore
+      }
+      const msg = err instanceof Error ? err.message : 'Failed to update invoice.';
+      if (msg.toLowerCase().includes('unique')) {
+        throw new DataStoreError(
+          `Invoice Number "${updates.invoiceNumber}" is already assigned to another order.`,
+          409
+        );
+      }
+      throw err;
+    }
+    const updated = legacyDb.getOrderById(id);
+    if (!updated) throw new DataStoreError('Order not found.', 404);
+    return updated;
+  }
+
+  async getOrderPaymentProofFile(id: string): Promise<string | null> {
+    return legacyDb.getOrderPaymentProofFile(id);
+  }
+
+  async attachOrderPaymentProof(
+    id: string,
+    updates: Parameters<FirestoreDataStore['attachOrderPaymentProof']>[1]
+  ): Promise<void> {
+    legacyDb.attachOrderPaymentProof(id, updates);
+  }
+
+  async updateOrderPaymentStatusManual(
+    id: string,
+    updates: Parameters<FirestoreDataStore['updateOrderPaymentStatusManual']>[1]
+  ): Promise<void> {
+    legacyDb.updateOrderPaymentStatusManual(id, updates);
+  }
+
+  async syncMissingInventoryRows(): Promise<void> {
+    legacyDb.syncMissingInventoryRows();
+  }
+
+  async listInventoryWithProducts(): Promise<InventoryItem[]> {
+    legacyDb.syncMissingInventoryRows();
+    const rows = legacyDb.db
+      .prepare(
+        `SELECT p.id AS productId, p.sku, p.barcode, p.name AS productName, p.brand, p.categoryName,
+                p.packagingSize, p.priceInr, p.stockQuantity, p.availability,
+                i.totalQuantity, i.reservedQuantity, i.availableQuantity, i.minThreshold,
+                i.status, i.lastUpdatedBy, COALESCE(i.updatedAt, p.updatedAt) AS updatedAt
+         FROM products p LEFT JOIN inventory i ON i.productId = p.id
+         ORDER BY COALESCE(i.updatedAt, p.updatedAt) DESC, p.name ASC`
+      )
+      .all() as Record<string, unknown>[];
+    return rows.map((r) => ({
+      productId: String(r.productId),
+      sku: String(r.sku),
+      barcode: r.barcode ? String(r.barcode) : undefined,
+      productName: String(r.productName),
+      brand: String(r.brand || ''),
+      categoryName: String(r.categoryName || ''),
+      packagingSize: r.packagingSize ? String(r.packagingSize) : undefined,
+      priceInr: Number(r.priceInr || 0),
+      totalQuantity: Math.max(0, Number(r.totalQuantity ?? r.stockQuantity ?? 0)),
+      reservedQuantity: Math.max(0, Number(r.reservedQuantity ?? 0)),
+      availableQuantity: Math.max(0, Number(r.availableQuantity ?? r.stockQuantity ?? 0)),
+      minThreshold: Math.max(0, Number(r.minThreshold ?? 5)),
+      status: String(r.status || r.availability || 'out_of_stock') as Product['availability'],
+      lastUpdatedBy: String(r.lastUpdatedBy || 'system'),
+      updatedAt: String(r.updatedAt || ''),
+    }));
+  }
+
+  async getInventoryByProductOrSku(identifier: string): Promise<InventoryItem | null> {
+    const prod = legacyDb.findProductByIdentifier(identifier);
+    if (!prod) return null;
+    const list = await this.listInventoryWithProducts();
+    return list.find((i) => i.productId === prod.id) || null;
+  }
+
+  async getInventorySummary(): Promise<InventorySummary> {
+    const items = await this.listInventoryWithProducts();
+    let totalUnits = 0;
+    let totalAvailableUnits = 0;
+    let totalReservedUnits = 0;
+    let inStockCount = 0;
+    let lowStockCount = 0;
+    let outOfStockCount = 0;
+    let unconfirmedCount = 0;
+    for (const item of items) {
+      totalUnits += item.totalQuantity;
+      totalAvailableUnits += item.availableQuantity;
+      totalReservedUnits += item.reservedQuantity;
+      if (item.status === 'in_stock') inStockCount++;
+      else if (item.status === 'low_stock') lowStockCount++;
+      else if (item.status === 'unconfirmed') unconfirmedCount++;
+      else outOfStockCount++;
+    }
+    return {
+      totalSkus: items.length,
+      totalUnits,
+      totalAvailableUnits,
+      totalReservedUnits,
+      inStockCount,
+      lowStockCount,
+      outOfStockCount,
+      unconfirmedCount,
+    };
+  }
+
+  async listStockMovements(limit = 200, productId?: string): Promise<StockMovement[]> {
+    const safeLimit = Math.max(1, Math.min(500, Math.floor(limit)));
+    const rows = productId
+      ? (legacyDb.db
+          .prepare('SELECT * FROM stock_movements WHERE productId = ? ORDER BY createdAt DESC LIMIT ?')
+          .all(productId, safeLimit) as Record<string, unknown>[])
+      : (legacyDb.db
+          .prepare('SELECT * FROM stock_movements ORDER BY createdAt DESC LIMIT ?')
+          .all(safeLimit) as Record<string, unknown>[]);
+    return rows.map((r) => ({
+      id: String(r.id),
+      productId: String(r.productId),
+      sku: String(r.sku),
+      productName: String(r.productName),
+      movementType: String(r.movementType) as StockMovementType,
+      quantityDelta: Number(r.quantityDelta),
+      previousTotal: Number(r.previousTotal),
+      newTotal: Number(r.newTotal),
+      previousAvailable: Number(r.previousAvailable),
+      newAvailable: Number(r.newAvailable),
+      reason: String(r.reason || ''),
+      referenceId: r.referenceId ? String(r.referenceId) : undefined,
+      source: String(r.source || 'manual') as StockMovementSource,
+      performedBy: String(r.performedBy || 'system'),
+      createdAt: String(r.createdAt),
+    }));
+  }
+
+  private async applyInventoryMutationInCurrentSqliteTx(
+    params: Parameters<FirestoreDataStore['applyInventoryMutation']>[0]
+  ): Promise<{ item: InventoryItem; movement: StockMovement }> {
+    const existing = await this.getInventoryByProductOrSku(params.productIdOrSku);
+    if (!existing) {
+      throw new DataStoreError(`Product "${params.productIdOrSku}" not found in database.`, 404);
+    }
+    const intQty = Math.floor(params.quantity);
+    if (!Number.isFinite(params.quantity) || intQty < 0) {
+      throw new DataStoreError('Quantity must be a non-negative number.', 400);
+    }
+    if ((params.operation === 'stock_in' || params.operation === 'stock_out') && intQty <= 0) {
+      throw new DataStoreError('Stock-In and Stock-Out quantities must be positive integers.', 400);
+    }
+
+    const prevTotal = existing.totalQuantity;
+    const prevAvailable = existing.availableQuantity;
+    const reserved = existing.reservedQuantity;
+    let nextThreshold =
+      params.minThreshold !== undefined ? Math.floor(params.minThreshold) : existing.minThreshold;
+    let newTotal = prevTotal;
+    let movementType: StockMovementType = params.movementTypeOverride || 'adjustment';
+
+    if (params.operation === 'stock_in') {
+      newTotal = prevTotal + intQty;
+      movementType = params.movementTypeOverride || 'stock_in';
+    } else if (params.operation === 'stock_out') {
+      if (intQty > prevAvailable) {
+        throw new DataStoreError(
+          `Insufficient available stock for ${existing.productName} (${existing.sku}). Requested ${intQty}, available ${prevAvailable}.`,
+          400
+        );
+      }
+      newTotal = prevTotal - intQty;
+      movementType = params.movementTypeOverride || 'stock_out';
+    } else if (params.operation === 'set_quantity') {
+      if (intQty < reserved) {
+        throw new DataStoreError(
+          `Total stock cannot be less than reserved quantity (${reserved}) for ${existing.sku}.`,
+          400
+        );
+      }
+      newTotal = intQty;
+      movementType = params.movementTypeOverride || 'adjustment';
+    } else if (params.operation === 'set_threshold') {
+      nextThreshold = intQty;
+      movementType = params.movementTypeOverride || 'threshold_update';
+    }
+
+    const newAvailable = Math.max(0, newTotal - reserved);
+    const nextStatus = computeInventoryStatus(
+      newAvailable,
+      nextThreshold,
+      params.operation === 'set_threshold' ? existing.status : undefined
+    );
+    const now = new Date().toISOString();
+
+    legacyDb.db
+      .prepare(
+        `INSERT INTO inventory (productId, sku, totalQuantity, reservedQuantity, availableQuantity, minThreshold, status, lastUpdatedBy, updatedAt)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(productId) DO UPDATE SET
+           sku=excluded.sku, totalQuantity=excluded.totalQuantity, reservedQuantity=excluded.reservedQuantity,
+           availableQuantity=excluded.availableQuantity, minThreshold=excluded.minThreshold,
+           status=excluded.status, lastUpdatedBy=excluded.lastUpdatedBy, updatedAt=excluded.updatedAt`
+      )
+      .run(
+        existing.productId,
+        existing.sku,
+        newTotal,
+        reserved,
+        newAvailable,
+        nextThreshold,
+        nextStatus,
+        params.performedBy,
+        now
+      );
+
+    legacyDb.db
+      .prepare('UPDATE products SET stockQuantity = ?, availability = ?, updatedAt = ? WHERE id = ?')
+      .run(newAvailable, nextStatus, now, existing.productId);
+
+    const movement: StockMovement = {
+      id: `mov-${Date.now()}-${crypto.randomUUID().slice(0, 6)}`,
+      productId: existing.productId,
+      sku: existing.sku,
+      productName: existing.productName,
+      movementType,
+      quantityDelta: newTotal - prevTotal,
+      previousTotal: prevTotal,
+      newTotal,
+      previousAvailable: prevAvailable,
+      newAvailable,
+      reason: (params.reason || '').trim().slice(0, 300),
+      referenceId: (params.referenceId || '').trim().slice(0, 120) || undefined,
+      source: params.source,
+      performedBy: params.performedBy,
+      createdAt: now,
+    };
+
+    legacyDb.db
+      .prepare(
+        `INSERT INTO stock_movements (id, productId, sku, productName, movementType, quantityDelta, previousTotal, newTotal, previousAvailable, newAvailable, reason, referenceId, source, performedBy, createdAt)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        movement.id,
+        movement.productId,
+        movement.sku,
+        movement.productName,
+        movement.movementType,
+        movement.quantityDelta,
+        movement.previousTotal,
+        movement.newTotal,
+        movement.previousAvailable,
+        movement.newAvailable,
+        movement.reason,
+        movement.referenceId || '',
+        movement.source,
+        movement.performedBy,
+        movement.createdAt
+      );
+
+    return {
+      item: {
+        ...existing,
+        totalQuantity: newTotal,
+        availableQuantity: newAvailable,
+        minThreshold: nextThreshold,
+        status: nextStatus,
+        lastUpdatedBy: params.performedBy,
+        updatedAt: now,
+      },
+      movement,
+    };
+  }
+
+  async applyInventoryMutation(
+    params: Parameters<FirestoreDataStore['applyInventoryMutation']>[0]
+  ): Promise<{ item: InventoryItem; movement: StockMovement }> {
+    legacyDb.db.exec('BEGIN IMMEDIATE');
+    try {
+      const out = await this.applyInventoryMutationInCurrentSqliteTx(params);
+      legacyDb.db.exec('COMMIT');
+      return out;
+    } catch (err) {
+      try {
+        legacyDb.db.exec('ROLLBACK');
+      } catch {
+        // ignore
+      }
+      throw err;
+    }
+  }
+
+  async syncProductInventoryOnSave(
+    product: Product,
+    performedBy: string,
+    source: StockMovementSource = 'manual'
+  ): Promise<void> {
+    const existingInv = legacyDb.db
+      .prepare(
+        'SELECT totalQuantity, reservedQuantity, availableQuantity, minThreshold FROM inventory WHERE productId = ?'
+      )
+      .get(product.id) as
+      | {
+          totalQuantity: number;
+          reservedQuantity: number;
+          availableQuantity: number;
+          minThreshold: number;
+        }
+      | undefined;
+
+    const targetQty = Math.max(0, Math.floor(Number(product.stockQuantity) || 0));
+    const now = new Date().toISOString();
+    if (!existingInv) {
+      const status = computeInventoryStatus(targetQty, 5, product.availability);
+      legacyDb.db
+        .prepare(
+          `INSERT INTO inventory (productId, sku, totalQuantity, reservedQuantity, availableQuantity, minThreshold, status, lastUpdatedBy, updatedAt)
+           VALUES (?, ?, ?, 0, ?, 5, ?, ?, ?)`
+        )
+        .run(product.id, product.sku, targetQty, targetQty, status, performedBy, now);
+      return;
+    }
+    const reserved = Math.max(0, Number(existingInv.reservedQuantity || 0));
+    const minThreshold = Math.max(0, Number(existingInv.minThreshold ?? 5));
+    const newTotal = targetQty + reserved;
+    const status = computeInventoryStatus(targetQty, minThreshold, product.availability);
+    legacyDb.db
+      .prepare(
+        'UPDATE inventory SET sku = ?, totalQuantity = ?, availableQuantity = ?, status = ?, lastUpdatedBy = ?, updatedAt = ? WHERE productId = ?'
+      )
+      .run(product.sku, newTotal, targetQty, status, performedBy, now, product.id);
+  }
+
+  async getOfflineSaleById(id: string): Promise<OfflineSaleRecord | null> {
+    return legacyDb.getOfflineSaleById(id);
+  }
+
+  async listOfflineSales(limit = 200): Promise<OfflineSaleRecord[]> {
+    return legacyDb.listOfflineSales(limit);
+  }
+
+  async recordOfflineSaleAtomic(
+    params: Parameters<FirestoreDataStore['recordOfflineSaleAtomic']>[0]
+  ): Promise<{ saleRecord: OfflineSaleRecord; item: InventoryItem; movement: StockMovement }> {
+    const {
+      productIdOrSkuOrBarcode,
+      transactionType,
+      quantity,
+      correctionDirection = 'add',
+      paymentMode = 'cash',
+      reason = '',
+      customerNote = '',
+      relatedSaleId = '',
+      adminEmail,
+      adminUsername = '',
+    } = params;
+    if (!['sale', 'return', 'correction'].includes(transactionType)) {
+      throw new DataStoreError('Invalid offline transaction type.', 400);
+    }
+    if (!Number.isFinite(quantity) || !Number.isInteger(quantity) || quantity <= 0) {
+      throw new DataStoreError('Quantity must be a positive whole number.', 400);
+    }
+    legacyDb.db.exec('BEGIN IMMEDIATE');
+    try {
+      let relatedReceipt = '';
+      if (relatedSaleId.trim()) {
+        const refSale = legacyDb.getOfflineSaleById(relatedSaleId.trim());
+        if (!refSale) throw new DataStoreError('Referenced offline sale record not found.', 404);
+        relatedReceipt = refSale.receiptNumber;
+      }
+      const operation =
+        transactionType === 'sale'
+          ? 'stock_out'
+          : transactionType === 'return'
+          ? 'stock_in'
+          : correctionDirection === 'deduct'
+          ? 'stock_out'
+          : 'stock_in';
+      const movementTypeOverride: StockMovementType =
+        transactionType === 'sale'
+          ? 'offline_sale'
+          : transactionType === 'return'
+          ? 'offline_return'
+          : 'offline_correction';
+      const prefix =
+        transactionType === 'sale' ? 'OFF' : transactionType === 'return' ? 'RET' : 'COR';
+      const receiptNumber = `${prefix}-${new Date().getFullYear()}-${String(Date.now()).slice(-5)}${Math.floor(10 + Math.random() * 89)}`;
+      const cleanReason =
+        reason.trim() ||
+        (transactionType === 'sale'
+          ? `Quick Offline Sale (${paymentMode.toUpperCase()})`
+          : transactionType === 'return'
+          ? relatedReceipt
+            ? `Customer return for ${relatedReceipt}`
+            : 'Offline customer return'
+          : `Stock mistake correction (${correctionDirection === 'deduct' ? '-' : '+'}${quantity})`);
+
+      const mut = await this.applyInventoryMutationInCurrentSqliteTx({
+        productIdOrSku: productIdOrSkuOrBarcode,
+        operation,
+        quantity,
+        reason: cleanReason,
+        referenceId: receiptNumber,
+        source: 'offline_sale',
+        performedBy: adminUsername ? `${adminUsername} (${adminEmail})` : adminEmail,
+        movementTypeOverride,
+      });
+
+      const saleRecord: OfflineSaleRecord = {
+        id: `offsale-${Date.now()}-${crypto.randomUUID().slice(0, 6)}`,
+        receiptNumber,
+        transactionType,
+        productId: mut.item.productId,
+        sku: mut.item.sku,
+        barcode: mut.item.barcode,
+        productName: mut.item.productName,
+        unitPriceInr: mut.item.priceInr,
+        quantity,
+        totalAmountInr:
+          transactionType === 'sale' || transactionType === 'return'
+            ? Math.round(mut.item.priceInr * quantity * 100) / 100
+            : 0,
+        previousAvailable: mut.movement.previousAvailable,
+        newAvailable: mut.movement.newAvailable,
+        stockDelta: mut.movement.quantityDelta,
+        reason: cleanReason.slice(0, 300),
+        customerNote: customerNote.trim().slice(0, 160) || undefined,
+        paymentMode: transactionType === 'correction' ? 'adjustment' : paymentMode,
+        relatedSaleId: relatedSaleId.trim() || undefined,
+        adminEmail,
+        adminUsername: adminUsername || undefined,
+        createdAt: mut.movement.createdAt,
+      };
+      legacyDb.insertOfflineSaleRow(saleRecord);
+      legacyDb.db.exec('COMMIT');
+      return { saleRecord, item: mut.item, movement: mut.movement };
+    } catch (err) {
+      try {
+        legacyDb.db.exec('ROLLBACK');
+      } catch {
+        // ignore
+      }
+      throw err;
+    }
+  }
+
+  async getExistingImportBatchByHash(fileHash: string): Promise<StockImportBatchRecord | null> {
+    const r = legacyDb.db
+      .prepare('SELECT * FROM inventory_import_batches WHERE fileHash = ? LIMIT 1')
+      .get(fileHash) as Record<string, unknown> | undefined;
+    if (!r) return null;
+    return {
+      id: String(r.id),
+      fileHash: String(r.fileHash),
+      filename: String(r.filename),
+      rowCount: Number(r.rowCount),
+      updatedCount: Number(r.updatedCount),
+      importedBy: String(r.importedBy),
+      createdAt: String(r.createdAt),
+    };
+  }
+
+  async listRecentInventoryImportBatches(): Promise<StockImportBatchRecord[]> {
+    const rows = legacyDb.db
+      .prepare('SELECT * FROM inventory_import_batches ORDER BY createdAt DESC LIMIT 20')
+      .all() as Record<string, unknown>[];
+    return rows.map((r) => ({
+      id: String(r.id),
+      fileHash: String(r.fileHash),
+      filename: String(r.filename),
+      rowCount: Number(r.rowCount),
+      updatedCount: Number(r.updatedCount),
+      importedBy: String(r.importedBy),
+      createdAt: String(r.createdAt),
+    }));
+  }
+
+  async commitStockImportAtomic(params: {
+    fileHash: string;
+    filename: string;
+    rows: StockImportPreviewRow[];
+    performedBy: string;
+  }): Promise<{ updatedCount: number; movements: StockMovement[]; batchId: string }> {
+    const selectedRows = params.rows.filter((r) => r.selected && r.valid);
+    if (selectedRows.length === 0) throw new DataStoreError('No valid rows selected to import.', 400);
+    legacyDb.db.exec('BEGIN IMMEDIATE');
+    try {
+      const dup = await this.getExistingImportBatchByHash(params.fileHash);
+      if (dup) {
+        throw new DataStoreError(
+          `Duplicate stock import blocked: "${dup.filename}" was already imported.`,
+          409
+        );
+      }
+      const movements: StockMovement[] = [];
+      for (const row of selectedRows) {
+        const out = await this.applyInventoryMutationInCurrentSqliteTx({
+          productIdOrSku: row.productId || row.sku,
+          operation: row.operation,
+          quantity: row.quantity,
+          minThreshold: row.minThreshold ?? undefined,
+          reason: row.reason || `Batch stock import (${params.filename})`,
+          referenceId: params.filename,
+          source: 'csv_excel_import',
+          performedBy: params.performedBy,
+          movementTypeOverride: 'import_batch',
+        });
+        movements.push(out.movement);
+      }
+      const batchId = `invbat-${Date.now()}-${crypto.randomUUID().slice(0, 6)}`;
+      legacyDb.db
+        .prepare(
+          'INSERT INTO inventory_import_batches (id, fileHash, filename, rowCount, updatedCount, importedBy, createdAt) VALUES (?, ?, ?, ?, ?, ?, ?)'
+        )
+        .run(
+          batchId,
+          params.fileHash,
+          params.filename.slice(0, 180),
+          params.rows.length,
+          movements.length,
+          params.performedBy,
+          new Date().toISOString()
+        );
+      legacyDb.db.exec('COMMIT');
+      return { updatedCount: movements.length, movements, batchId };
+    } catch (err) {
+      try {
+        legacyDb.db.exec('ROLLBACK');
+      } catch {
+        // ignore
+      }
+      throw err;
+    }
+  }
+
+  async insertAiStockProposal(proposal: AiStockProposal): Promise<void> {
+    legacyDb.db
+      .prepare(
+        `INSERT INTO ai_stock_proposals (
+          id, productId, sku, productName, operation, quantity,
+          currentTotal, currentAvailable, proposedTotal, proposedAvailable,
+          currentThreshold, proposedThreshold, reason, status, proposedBy,
+          createdAt, expiresAt
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        proposal.id,
+        proposal.productId,
+        proposal.sku,
+        proposal.productName,
+        proposal.operation,
+        proposal.quantity,
+        proposal.currentTotal,
+        proposal.currentAvailable,
+        proposal.proposedTotal,
+        proposal.proposedAvailable,
+        proposal.currentThreshold,
+        proposal.proposedThreshold,
+        proposal.reason,
+        proposal.status,
+        proposal.proposedBy,
+        proposal.createdAt,
+        proposal.expiresAt
+      );
+  }
+
+  async confirmAiStockProposalAtomic(
+    proposalId: string,
+    adminEmail: string
+  ): Promise<{ proposal: AiStockProposal; item: InventoryItem; movement: StockMovement }> {
+    const cleanId = proposalId.trim();
+    if (!cleanId) throw new DataStoreError('Proposal ID is required.', 400);
+    legacyDb.db.exec('BEGIN IMMEDIATE');
+    try {
+      const r = legacyDb.db
+        .prepare('SELECT * FROM ai_stock_proposals WHERE id = ? LIMIT 1')
+        .get(cleanId) as Record<string, unknown> | undefined;
+      if (!r) throw new DataStoreError('Stock proposal not found.', 404);
+      const status = String(r.status) as AiStockProposal['status'];
+      if (status !== 'pending') throw new DataStoreError(`This proposal has already been ${status}.`, 400);
+      if (new Date(String(r.expiresAt)).getTime() <= Date.now()) {
+        legacyDb.db.prepare("UPDATE ai_stock_proposals SET status = 'expired' WHERE id = ?").run(cleanId);
+        legacyDb.db.exec('COMMIT');
+        throw new DataStoreError('This stock proposal expired (15-minute confirmation window).', 400);
+      }
+      const mut = await this.applyInventoryMutationInCurrentSqliteTx({
+        productIdOrSku: String(r.productId),
+        operation: String(r.operation) as AiStockProposal['operation'],
+        quantity: Number(r.quantity),
+        reason: String(r.reason),
+        referenceId: cleanId,
+        source: 'ai_stock_manager',
+        performedBy: adminEmail,
+        movementTypeOverride: 'ai_confirmed',
+      });
+      const now = new Date().toISOString();
+      legacyDb.db
+        .prepare("UPDATE ai_stock_proposals SET status = 'confirmed', confirmedAt = ?, confirmedBy = ? WHERE id = ?")
+        .run(now, adminEmail, cleanId);
+      legacyDb.db.exec('COMMIT');
+      const proposal: AiStockProposal = {
+        id: String(r.id),
+        productId: String(r.productId),
+        sku: String(r.sku),
+        productName: String(r.productName),
+        operation: String(r.operation) as AiStockProposal['operation'],
+        quantity: Number(r.quantity),
+        currentTotal: Number(r.currentTotal),
+        currentAvailable: Number(r.currentAvailable),
+        proposedTotal: Number(r.proposedTotal),
+        proposedAvailable: Number(r.proposedAvailable),
+        currentThreshold: Number(r.currentThreshold),
+        proposedThreshold: Number(r.proposedThreshold),
+        reason: String(r.reason),
+        status: 'confirmed',
+        proposedBy: String(r.proposedBy),
+        createdAt: String(r.createdAt),
+        expiresAt: String(r.expiresAt),
+        confirmedAt: now,
+        confirmedBy: adminEmail,
+      };
+      return { proposal, item: mut.item, movement: mut.movement };
+    } catch (err) {
+      try {
+        legacyDb.db.exec('ROLLBACK');
+      } catch {
+        // ignore
+      }
+      throw err;
+    }
+  }
+
+  async cancelAiStockProposal(proposalId: string): Promise<AiStockProposal> {
+    const cleanId = proposalId.trim();
+    const r = legacyDb.db
+      .prepare('SELECT * FROM ai_stock_proposals WHERE id = ? LIMIT 1')
+      .get(cleanId) as Record<string, unknown> | undefined;
+    if (!r) throw new DataStoreError('Stock proposal not found.', 404);
+    const status = String(r.status) as AiStockProposal['status'];
+    if (status === 'pending') {
+      legacyDb.db.prepare("UPDATE ai_stock_proposals SET status = 'cancelled' WHERE id = ?").run(cleanId);
+    }
+    return {
+      id: String(r.id),
+      productId: String(r.productId),
+      sku: String(r.sku),
+      productName: String(r.productName),
+      operation: String(r.operation) as AiStockProposal['operation'],
+      quantity: Number(r.quantity),
+      currentTotal: Number(r.currentTotal),
+      currentAvailable: Number(r.currentAvailable),
+      proposedTotal: Number(r.proposedTotal),
+      proposedAvailable: Number(r.proposedAvailable),
+      currentThreshold: Number(r.currentThreshold),
+      proposedThreshold: Number(r.proposedThreshold),
+      reason: String(r.reason),
+      status: status === 'pending' ? 'cancelled' : status,
+      proposedBy: String(r.proposedBy),
+      createdAt: String(r.createdAt),
+      expiresAt: String(r.expiresAt),
+      confirmedAt: r.confirmedAt ? String(r.confirmedAt) : undefined,
+      confirmedBy: r.confirmedBy ? String(r.confirmedBy) : undefined,
+    };
+  }
+
+  async insertCatalogueDocument(doc: CatalogueDocWithStorageKey): Promise<void> {
+    legacyDb.insertCatalogueDocument(doc);
+    if (doc.storageKey) {
+      await this.setServerConfigValue(
+        `catdoc_storage_${doc.id}`,
+        JSON.stringify({ storageKey: doc.storageKey, bucketType: doc.bucketType || 'local' })
+      );
+    }
+  }
+
+  async getCatalogueDocumentById(id: string): Promise<CatalogueDocWithStorageKey | null> {
+    const doc = legacyDb.getCatalogueDocumentById(id);
+    if (!doc) return null;
+    const rawMeta = await this.getServerConfigValue(`catdoc_storage_${id}`);
+    if (rawMeta) {
+      try {
+        const parsed = JSON.parse(rawMeta) as { storageKey?: string; bucketType?: 'public' | 'private' | 'local' };
+        return { ...doc, storageKey: parsed.storageKey, bucketType: parsed.bucketType };
+      } catch {
+        // ignore
+      }
+    }
+    return doc;
+  }
+
+  async updateCatalogueDocumentMeta(
+    id: string,
+    updates: Parameters<FirestoreDataStore['updateCatalogueDocumentMeta']>[1]
+  ): Promise<void> {
+    legacyDb.updateCatalogueDocumentMeta(id, updates);
+  }
+
+  async listCatalogueDocuments(): Promise<CatalogueDocWithStorageKey[]> {
+    return legacyDb.listCatalogueDocuments();
+  }
+
+  async insertUploadedAsset(asset: UploadedAssetWithStorageKey): Promise<void> {
+    legacyDb.insertUploadedAsset(asset);
+    if (asset.storageKey) {
+      await this.setServerConfigValue(
+        `asset_storage_${asset.id}`,
+        JSON.stringify({ storageKey: asset.storageKey, bucketType: asset.bucketType || 'local' })
+      );
+    }
+  }
+
+  async getUploadedAssetById(id: string): Promise<UploadedAssetWithStorageKey | null> {
+    const list = await this.listUploadedAssets();
+    const hit = list.find((a) => a.id === id);
+    if (!hit) return null;
+    const rawMeta = await this.getServerConfigValue(`asset_storage_${id}`);
+    if (rawMeta) {
+      try {
+        const parsed = JSON.parse(rawMeta) as { storageKey?: string; bucketType?: 'public' | 'private' | 'local' };
+        return { ...hit, storageKey: parsed.storageKey, bucketType: parsed.bucketType };
+      } catch {
+        // ignore
+      }
+    }
+    return hit;
+  }
+
+  async listUploadedAssets(kind?: UploadedMediaAsset['kind']): Promise<UploadedAssetWithStorageKey[]> {
+    return legacyDb.listUploadedAssets(kind);
+  }
+
+  async deleteUploadedAsset(id: string): Promise<void> {
+    legacyDb.deleteUploadedAsset(id);
+  }
+
+  async getClaimedAdminAccount(): Promise<AdminAccountRecord | undefined> {
+    return legacyDb.db
+      .prepare('SELECT id, username, email, passwordHash, role, createdAt, updatedAt FROM admin_accounts ORDER BY updatedAt DESC LIMIT 1')
+      .get() as AdminAccountRecord | undefined;
+  }
+
+  async saveAdminAccountAtomic(
+    account: AdminAccountRecord,
+    rotateSessions: boolean
+  ): Promise<void> {
+    legacyDb.db.exec('BEGIN IMMEDIATE');
+    try {
+      legacyDb.db.prepare('DELETE FROM admin_accounts WHERE id != ?').run(account.id);
+      legacyDb.db
+        .prepare(
+          `INSERT INTO admin_accounts (id, username, email, passwordHash, role, createdAt, updatedAt)
+           VALUES (?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(id) DO UPDATE SET
+             username=excluded.username, email=excluded.email, passwordHash=excluded.passwordHash, updatedAt=excluded.updatedAt`
+        )
+        .run(
+          account.id,
+          account.username,
+          account.email,
+          account.passwordHash,
+          account.role,
+          account.createdAt,
+          account.updatedAt
+        );
+      if (rotateSessions) {
+        legacyDb.db.prepare('DELETE FROM admin_sessions').run();
+      }
+      legacyDb.db.exec('COMMIT');
+    } catch (err) {
+      try {
+        legacyDb.db.exec('ROLLBACK');
+      } catch {
+        // ignore
+      }
+      throw err;
+    }
+  }
+
+  async insertAdminSession(session: AdminSessionRecord): Promise<void> {
+    legacyDb.db
+      .prepare('INSERT INTO admin_sessions (tokenHash, email, role, expiresAt, createdAt) VALUES (?, ?, ?, ?, ?)')
+      .run(session.tokenHash, session.email, session.role, session.expiresAt, session.createdAt);
+  }
+
+  async getAdminSession(tokenHash: string): Promise<AdminSessionRecord | null> {
+    const row = legacyDb.db
+      .prepare('SELECT tokenHash, email, role, expiresAt, createdAt FROM admin_sessions WHERE tokenHash = ?')
+      .get(tokenHash) as AdminSessionRecord | undefined;
+    return row || null;
+  }
+
+  async deleteAdminSession(tokenHash: string): Promise<void> {
+    legacyDb.db.prepare('DELETE FROM admin_sessions WHERE tokenHash = ?').run(tokenHash);
+  }
+
+  async clearAllAdminSessions(): Promise<void> {
+    legacyDb.db.prepare('DELETE FROM admin_sessions').run();
+  }
+
+  async insertAuditLog(entry: AuditLogEntry): Promise<void> {
+    legacyDb.insertAuditLog(entry);
+  }
+
+  async listAuditLogs(): Promise<AuditLogEntry[]> {
+    return legacyDb.listAuditLogs();
+  }
+
+  async getGoogleDriveAuthRecord(): Promise<EncryptedGoogleDriveAuthRecord | null> {
+    const raw = await this.getServerConfigValue('google_drive_auth');
+    if (!raw) return null;
+    try {
+      return JSON.parse(raw) as EncryptedGoogleDriveAuthRecord;
+    } catch {
+      return null;
+    }
+  }
+
+  async saveGoogleDriveAuthRecord(record: EncryptedGoogleDriveAuthRecord): Promise<void> {
+    await this.setServerConfigValue('google_drive_auth', JSON.stringify(record));
+  }
+
+  async deleteGoogleDriveAuthRecord(): Promise<void> {
+    legacyDb.db.prepare('DELETE FROM server_config WHERE key = ?').run('google_drive_auth');
+  }
+
+  async saveBackupOAuthState(record: BackupOAuthStateRecord): Promise<void> {
+    this.ensureExtraTables();
+    legacyDb.db
+      .prepare('INSERT OR REPLACE INTO backup_oauth_states (nonce, jsonPayload) VALUES (?, ?)')
+      .run(record.nonce, JSON.stringify(record));
+  }
+
+  async consumeBackupOAuthState(nonce: string): Promise<BackupOAuthStateRecord | null> {
+    this.ensureExtraTables();
+    const row = legacyDb.db
+      .prepare('SELECT jsonPayload FROM backup_oauth_states WHERE nonce = ?')
+      .get(nonce) as { jsonPayload: string } | undefined;
+    if (!row) return null;
+    legacyDb.db.prepare('DELETE FROM backup_oauth_states WHERE nonce = ?').run(nonce);
+    return JSON.parse(row.jsonPayload) as BackupOAuthStateRecord;
+  }
+
+  async acquireBackupLock(holder: string, ttlMs = 15 * 60 * 1000): Promise<boolean> {
+    const raw = await this.getServerConfigValue('backup_lock');
+    const now = Date.now();
+    if (raw) {
+      try {
+        const parsed = JSON.parse(raw) as BackupLockRecord;
+        if (parsed.locked && new Date(parsed.expiresAt).getTime() > now) {
+          return false;
+        }
+      } catch {
+        // ignore
+      }
+    }
+    const next: BackupLockRecord = {
+      locked: true,
+      holder,
+      acquiredAt: new Date(now).toISOString(),
+      expiresAt: new Date(now + ttlMs).toISOString(),
+    };
+    await this.setServerConfigValue('backup_lock', JSON.stringify(next));
+    return true;
+  }
+
+  async releaseBackupLock(holder: string): Promise<void> {
+    const raw = await this.getServerConfigValue('backup_lock');
+    if (!raw) return;
+    try {
+      const parsed = JSON.parse(raw) as BackupLockRecord;
+      if (parsed.holder === holder) {
+        await this.setServerConfigValue(
+          'backup_lock',
+          JSON.stringify({ locked: false, holder: '', acquiredAt: '', expiresAt: '' })
+        );
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  async getBackupLockStatus(): Promise<BackupLockRecord | null> {
+    const raw = await this.getServerConfigValue('backup_lock');
+    if (!raw) return null;
+    try {
+      const parsed = JSON.parse(raw) as BackupLockRecord;
+      const active = parsed.locked && new Date(parsed.expiresAt).getTime() > Date.now();
+      return { ...parsed, locked: active };
+    } catch {
+      return null;
+    }
+  }
+
+  async saveBackupLog(entry: BackupLogEntry): Promise<void> {
+    this.ensureExtraTables();
+    legacyDb.db
+      .prepare('INSERT OR REPLACE INTO backup_logs (id, startedAt, jsonPayload) VALUES (?, ?, ?)')
+      .run(entry.id, entry.startedAt, JSON.stringify(entry));
+  }
+
+  async listBackupLogs(limit = 30): Promise<BackupLogEntry[]> {
+    this.ensureExtraTables();
+    const safeLimit = Math.max(1, Math.min(100, Math.floor(limit)));
+    const rows = legacyDb.db
+      .prepare('SELECT jsonPayload FROM backup_logs ORDER BY startedAt DESC LIMIT ?')
+      .all(safeLimit) as Array<{ jsonPayload: string }>;
+    return rows.map((r) => JSON.parse(r.jsonPayload) as BackupLogEntry);
+  }
+
+  async exportAllBusinessData(projectId: string, databaseId: string): Promise<FullBackupSnapshot> {
+    const [
+      products,
+      categories,
+      banners,
+      reviews,
+      enquiries,
+      users,
+      orders,
+      movements,
+      batches,
+      offlineSales,
+      unanswered,
+      catalogueDocs,
+      uploadedAssets,
+      auditLogs,
+      storeSettings,
+      websiteContent,
+      aiSettings,
+      inventoryItems,
+    ] = await Promise.all([
+      this.listProducts(),
+      this.listCategories(),
+      this.listBanners(),
+      this.listReviews(),
+      this.listEnquiries(),
+      this.listCustomers(),
+      this.listOrders(),
+      this.listStockMovements(500),
+      this.listRecentInventoryImportBatches(),
+      this.listOfflineSales(500),
+      this.listUnansweredQuestions(),
+      this.listCatalogueDocuments(),
+      this.listUploadedAssets(),
+      this.listAuditLogs(),
+      this.getStoreSettingsRow(),
+      this.getWebsiteContentRow(),
+      this.getAiSettingsRow(),
+      this.listInventoryWithProducts(),
+    ]);
+    const claimed = await this.getClaimedAdminAccount();
+    const adminAccounts = claimed ? [claimed] : [];
+    const invoiceAuditLogs: InvoiceAuditEntry[] = [];
+    for (const o of orders) {
+      if (Array.isArray(o.invoiceAuditHistory)) invoiceAuditLogs.push(...o.invoiceAuditHistory);
+    }
+    const inventory = inventoryItems.map((i) => ({
+      productId: i.productId,
+      sku: i.sku,
+      totalQuantity: i.totalQuantity,
+      reservedQuantity: i.reservedQuantity,
+      availableQuantity: i.availableQuantity,
+      minThreshold: i.minThreshold,
+      status: i.status,
+      lastUpdatedBy: i.lastUpdatedBy,
+      updatedAt: i.updatedAt,
+    }));
+
+    return {
+      version: 1,
+      exportedAt: new Date().toISOString(),
+      projectId,
+      databaseId,
+      counts: {
+        products: products.length,
+        categories: categories.length,
+        banners: banners.length,
+        reviews: reviews.length,
+        enquiries: enquiries.length,
+        users: users.length,
+        orders: orders.length,
+        invoice_audit_logs: invoiceAuditLogs.length,
+        inventory: inventory.length,
+        stock_movements: movements.length,
+        inventory_import_batches: batches.length,
+        ai_stock_proposals: 0,
+        offline_sales: offlineSales.length,
+        ai_unanswered_questions: unanswered.length,
+        catalogue_documents: catalogueDocs.length,
+        uploaded_assets: uploadedAssets.length,
+        admin_accounts: adminAccounts.length,
+        audit_logs: auditLogs.length,
+        settings: 3,
+      },
+      collections: {
+        products,
+        categories,
+        banners,
+        reviews,
+        enquiries,
+        users,
+        orders: orders.map((o) => {
+          const copy = { ...o };
+          delete copy.invoiceAuditHistory;
+          return copy;
+        }),
+        invoice_audit_logs: invoiceAuditLogs,
+        inventory,
+        stock_movements: movements,
+        inventory_import_batches: batches,
+        ai_stock_proposals: [],
+        offline_sales: offlineSales,
+        ai_unanswered_questions: unanswered,
+        catalogue_documents: catalogueDocs,
+        uploaded_assets: uploadedAssets,
+        admin_accounts: adminAccounts,
+        audit_logs: auditLogs,
+        settings: {
+          store: storeSettings,
+          website: websiteContent,
+          ai: aiSettings,
+        },
+      },
+    };
+  }
+
+  async restoreBusinessSnapshot(
+    snapshot: FullBackupSnapshot,
+    opts?: { includeAdminAccounts?: boolean }
+  ): Promise<{ restoredCounts: Record<string, number> }> {
+    const c = snapshot.collections;
+    for (const cat of c.categories || []) await this.upsertCategoryRow(cat);
+    for (const b of c.banners || []) await this.upsertBannerRow(b);
+    for (const p of c.products || []) await this.upsertProductRow(p);
+    for (const u of c.users || []) await this.upsertCustomerRow(u);
+    if (c.settings?.store) await this.saveStoreSettingsRow(c.settings.store);
+    if (c.settings?.website) await this.saveWebsiteContentRow(c.settings.website);
+    if (c.settings?.ai) await this.saveAiSettingsRow(c.settings.ai);
+    if (opts?.includeAdminAccounts && c.admin_accounts?.[0]) {
+      await this.saveAdminAccountAtomic(c.admin_accounts[0], false);
+    }
+    return {
+      restoredCounts: {
+        products: (c.products || []).length,
+        categories: (c.categories || []).length,
+        banners: (c.banners || []).length,
+        users: (c.users || []).length,
+      },
+    };
+  }
+}
+
+let firestoreStoreInstance: FirestoreDataStore | null = null;
+let sqliteFallbackInstance: SqlitePreviewFallbackStore | null = null;
+
+export function getDbEngineMode(): 'firestore' | 'sqlite_preview_fallback' | 'misconfigured_production' {
+  if (isFirebaseAdminConfigured()) return 'firestore';
+  return process.env.NODE_ENV === 'production'
+    ? 'misconfigured_production'
+    : 'sqlite_preview_fallback';
+}
+
+export function getDataStore(): AppDataStore {
+  if (isFirebaseAdminConfigured()) {
+    if (!firestoreStoreInstance) {
+      firestoreStoreInstance = new FirestoreDataStore(
+        getAdminFirestore() as unknown as FirestoreLike
+      );
+    }
+    return firestoreStoreInstance;
+  }
+
+  if (process.env.NODE_ENV === 'production') {
+    throw new DataStoreError(
+      'Firebase Admin SDK credentials are missing in production (set FIREBASE_PROJECT_ID, FIREBASE_CLIENT_EMAIL, FIREBASE_PRIVATE_KEY or FIREBASE_SERVICE_ACCOUNT_JSON).',
+      503
+    );
+  }
+
+  if (!sqliteFallbackInstance) {
+    sqliteFallbackInstance = new SqlitePreviewFallbackStore();
+  }
+  return sqliteFallbackInstance;
+}
+
+export async function exportSqliteGenuineSnapshot(includeOrdersAndCustomers = false): Promise<FullBackupSnapshot> {
+  const fallback = new SqlitePreviewFallbackStore();
+  const snap = await fallback.exportAllBusinessData(
+    getConfiguredProjectId(),
+    getConfiguredDatabaseId()
+  );
+  if (!includeOrdersAndCustomers) {
+    snap.collections.users = [];
+    snap.collections.orders = [];
+    snap.collections.invoice_audit_logs = [];
+    snap.counts.users = 0;
+    snap.counts.orders = 0;
+    snap.counts.invoice_audit_logs = 0;
+  }
+  return snap;
+}

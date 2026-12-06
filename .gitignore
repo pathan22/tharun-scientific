@@ -8,11 +8,12 @@ coverage/
 .env*
 !.env.example
 
-# Runtime Database & Private Payment Proofs
+# Runtime Database, Backups & Private Payment Proofs
 data/*.db
 data/*.db-wal
 data/*.db-shm
 data/payment_proofs/
+backups/
 
 # Logs & OS Artifacts
 .DS_Store

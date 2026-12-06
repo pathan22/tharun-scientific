@@ -1,60 +1,56 @@
 import crypto from 'crypto';
-import { type FunctionDeclaration, type GenerateContentResponse, Type } from '@google/genai';
+import {
+  type FunctionDeclaration,
+  type GenerateContentResponse,
+  Type,
+} from '@google/genai';
+import { getDataStore } from './dataStore.ts';
 import {
   generateContentWithFallback,
   getServerGeminiClient,
   normalizeChatHistory,
 } from './aiUtils.ts';
-import { db } from './db.ts';
 import {
-  applyInventoryMutation,
   getInventoryByProductOrSku,
   getInventorySummary,
-  InventoryError,
-  type InventoryOperation,
   listInventoryWithProducts,
   listStockMovements,
+  type InventoryOperation,
 } from './inventory.ts';
-import type { AiStockProposal, InventoryItem, StockMovement } from '../src/types/store.ts';
+import type {
+  AiStockProposal,
+  InventoryItem,
+  StockMovement,
+} from '../src/types/store.ts';
 
 const queryInventoryTool: FunctionDeclaration = {
   name: 'query_inventory',
   description:
-    'Search and filter live physical inventory records from SQLite by keyword, SKU, brand, category, or stock status.',
+    'Search and inspect live Tharun Scientific inventory quantities, SKU, low-stock items, or reserved stock counts.',
   parameters: {
     type: Type.OBJECT,
     properties: {
-      query: { type: Type.STRING, description: 'Optional keyword matching product name, SKU, brand, or category.' },
-      brand: { type: Type.STRING, description: 'Optional exact or partial brand name.' },
-      category: { type: Type.STRING, description: 'Optional category name.' },
+      query: { type: Type.STRING, description: 'Product name, SKU, brand, or "all" for catalogue summary.' },
+      brand: { type: Type.STRING, description: 'Optional brand filter.' },
+      category: { type: Type.STRING, description: 'Optional category filter.' },
       status: {
         type: Type.STRING,
-        description: 'Optional status filter: all | in_stock | low_stock | out_of_stock | unconfirmed',
+        description: 'Optional stock status filter: in_stock, low_stock, out_of_stock, unconfirmed, or all.',
       },
-      limit: { type: Type.INTEGER, description: 'Maximum rows to return (default 20, max 50).' },
+      limit: { type: Type.NUMBER, description: 'Maximum items to return (default 20).' },
     },
   },
 };
 
-const getInventorySummaryTool: FunctionDeclaration = {
-  name: 'get_inventory_summary',
+const getRecentMovementsTool: FunctionDeclaration = {
+  name: 'get_recent_stock_movements',
   description:
-    'Get aggregate inventory summary: total SKUs, total units, low-stock products, out-of-stock products, and brand breakdown.',
-  parameters: {
-    type: Type.OBJECT,
-    properties: {},
-  },
-};
-
-const getStockMovementsTool: FunctionDeclaration = {
-  name: 'get_stock_movements',
-  description:
-    'Read stock-in and stock-out movement audit history from SQLite, optionally filtered by product ID or SKU.',
+    'Inspect recent inventory stock movements, offline sales deductions, returns, or spreadsheet import history.',
   parameters: {
     type: Type.OBJECT,
     properties: {
-      skuOrProductId: { type: Type.STRING, description: 'Optional product ID or SKU.' },
-      limit: { type: Type.INTEGER, description: 'Max movement entries to retrieve (default 15, max 40).' },
+      productIdOrSku: { type: Type.STRING, description: 'Optional product ID or SKU to filter movements.' },
+      limit: { type: Type.NUMBER, description: 'Max number of movements to return (default 15).' },
     },
   },
 };
@@ -62,86 +58,54 @@ const getStockMovementsTool: FunctionDeclaration = {
 const proposeStockChangeTool: FunctionDeclaration = {
   name: 'propose_stock_change',
   description:
-    'Create a pending confirmation proposal to add stock (stock_in), record stock-out (stock_out), set exact total quantity (set_quantity), or update minimum stock threshold (set_threshold). This NEVER writes to inventory directly; the Admin must click Confirm.',
+    'Create a pending stock adjustment proposal for admin confirmation. NEVER directly modifies stock; the admin must click Confirm Stock Update in the UI.',
   parameters: {
     type: Type.OBJECT,
     properties: {
-      skuOrProductId: { type: Type.STRING, description: 'Exact SKU or product ID from inventory.' },
+      productIdOrSku: { type: Type.STRING, description: 'Exact SKU or product ID of an existing product.' },
       operation: {
         type: Type.STRING,
-        description: 'One of: stock_in, stock_out, set_quantity, set_threshold',
+        description: 'One of: stock_in (add units), stock_out (remove units), set_quantity (set exact total), set_threshold (update low-stock alert threshold).',
       },
-      quantity: {
-        type: Type.INTEGER,
-        description: 'Non-negative integer delta (for stock_in/stock_out) or new value (for set_quantity/set_threshold).',
-      },
-      reason: {
-        type: Type.STRING,
-        description: 'Clear reason or reference for the stock movement log.',
-      },
+      quantity: { type: Type.NUMBER, description: 'Whole non-negative integer quantity or threshold value.' },
+      reason: { type: Type.STRING, description: 'Brief business reason (e.g., "New Borosil shipment received" or "Damaged stock write-off").' },
     },
-    required: ['skuOrProductId', 'operation', 'quantity', 'reason'],
+    required: ['productIdOrSku', 'operation', 'quantity', 'reason'],
   },
 };
 
-function rowToProposal(r: Record<string, unknown>): AiStockProposal {
-  return {
-    id: String(r.id),
-    productId: String(r.productId),
-    sku: String(r.sku),
-    productName: String(r.productName),
-    operation: String(r.operation) as AiStockProposal['operation'],
-    quantity: Number(r.quantity),
-    currentTotal: Number(r.currentTotal),
-    currentAvailable: Number(r.currentAvailable),
-    proposedTotal: Number(r.proposedTotal),
-    proposedAvailable: Number(r.proposedAvailable),
-    currentThreshold: Number(r.currentThreshold),
-    proposedThreshold: Number(r.proposedThreshold),
-    reason: String(r.reason || ''),
-    status: String(r.status) as AiStockProposal['status'],
-    proposedBy: String(r.proposedBy),
-    createdAt: String(r.createdAt),
-    expiresAt: String(r.expiresAt),
-    confirmedAt: r.confirmedAt ? String(r.confirmedAt) : undefined,
-    confirmedBy: r.confirmedBy ? String(r.confirmedBy) : undefined,
-  };
-}
-
-function createPendingProposal(params: {
-  skuOrProductId: string;
+async function createPendingAiProposal(params: {
+  productIdOrSku: string;
   operation: InventoryOperation;
   quantity: number;
   reason: string;
   adminEmail: string;
-}): { ok: boolean; proposal?: AiStockProposal; error?: string } {
-  const item = getInventoryByProductOrSku(params.skuOrProductId);
+}): Promise<{ ok: boolean; error?: string; proposal?: AiStockProposal; item?: InventoryItem }> {
+  const item = await getInventoryByProductOrSku(params.productIdOrSku);
   if (!item) {
     return {
       ok: false,
-      error: `Product "${params.skuOrProductId}" was not found in the inventory database.`,
+      error: `Product "${params.productIdOrSku}" was not found in the catalogue. Proposals can only target existing SKUs.`,
     };
   }
 
-  if (!Number.isFinite(params.quantity) || !Number.isInteger(params.quantity) || params.quantity < 0) {
+  const qty = Math.floor(Number(params.quantity));
+  if (!Number.isFinite(qty) || qty < 0) {
     return { ok: false, error: 'Quantity must be a non-negative whole number.' };
   }
-
-  const qty = Math.floor(params.quantity);
   if ((params.operation === 'stock_in' || params.operation === 'stock_out') && qty <= 0) {
     return { ok: false, error: 'Stock-In and Stock-Out quantities must be greater than 0.' };
   }
 
   let proposedTotal = item.totalQuantity;
   let proposedThreshold = item.minThreshold;
-
   if (params.operation === 'stock_in') {
     proposedTotal = item.totalQuantity + qty;
   } else if (params.operation === 'stock_out') {
     if (qty > item.availableQuantity) {
       return {
         ok: false,
-        error: `Cannot propose stock-out of ${qty} units for ${item.productName} (${item.sku}): only ${item.availableQuantity} unit(s) currently available.`,
+        error: `Cannot remove ${qty} units of ${item.productName} (${item.sku}): only ${item.availableQuantity} unit(s) available.`,
       };
     }
     proposedTotal = item.totalQuantity - qty;
@@ -182,34 +146,8 @@ function createPendingProposal(params: {
     expiresAt: expires.toISOString(),
   };
 
-  db.prepare(`
-    INSERT INTO ai_stock_proposals (
-      id, productId, sku, productName, operation, quantity,
-      currentTotal, currentAvailable, proposedTotal, proposedAvailable,
-      currentThreshold, proposedThreshold, reason, status, proposedBy,
-      createdAt, expiresAt
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-  `).run(
-    proposal.id,
-    proposal.productId,
-    proposal.sku,
-    proposal.productName,
-    proposal.operation,
-    proposal.quantity,
-    proposal.currentTotal,
-    proposal.currentAvailable,
-    proposal.proposedTotal,
-    proposal.proposedAvailable,
-    proposal.currentThreshold,
-    proposal.proposedThreshold,
-    proposal.reason,
-    proposal.status,
-    proposal.proposedBy,
-    proposal.createdAt,
-    proposal.expiresAt
-  );
-
-  return { ok: true, proposal };
+  await getDataStore().insertAiStockProposal(proposal);
+  return { ok: true, proposal, item };
 }
 
 export async function runAdminAiStockChat(params: {
@@ -225,7 +163,7 @@ export async function runAdminAiStockChat(params: {
   const pendingProposals: AiStockProposal[] = [];
   const referencedMap = new Map<string, InventoryItem>();
 
-  const executeTool = (name: string, args: Record<string, unknown>) => {
+  const executeTool = async (name: string, args: Record<string, unknown>) => {
     if (name === 'query_inventory') {
       const q = String(args.query || '').trim().toLowerCase();
       const brand = String(args.brand || '').trim().toLowerCase();
@@ -233,15 +171,18 @@ export async function runAdminAiStockChat(params: {
       const status = String(args.status || 'all').trim().toLowerCase();
       const limit = Math.max(1, Math.min(50, Math.floor(Number(args.limit) || 20)));
 
-      const all = listInventoryWithProducts();
-      const broadQuery = !q || ['all', '*', 'products', 'inventory', 'stock', 'catalogue', 'catalog', 'items'].includes(q);
+      const all = await listInventoryWithProducts();
+      const broadQuery =
+        !q ||
+        ['all', '*', 'products', 'inventory', 'stock', 'catalogue', 'catalog', 'items'].includes(q);
 
       const matches = all.filter((item) => {
         if (status !== 'all' && item.status !== status) return false;
         if (brand && !item.brand.toLowerCase().includes(brand)) return false;
         if (category && !item.categoryName.toLowerCase().includes(category)) return false;
         if (!broadQuery) {
-          const hay = `${item.productName} ${item.sku} ${item.brand} ${item.categoryName}`.toLowerCase();
+          const hay =
+            `${item.productName} ${item.sku} ${item.brand} ${item.categoryName}`.toLowerCase();
           const terms = q.split(/\s+/).filter(Boolean);
           if (!terms.every((t) => hay.includes(t))) return false;
         }
@@ -249,204 +190,192 @@ export async function runAdminAiStockChat(params: {
       });
 
       const sliced = matches.slice(0, limit);
-      sliced.forEach((item) => referencedMap.set(item.productId, item));
+      sliced.forEach((m) => referencedMap.set(m.productId, m));
+
       return {
-        totalMatched: matches.length,
-        showing: sliced.length,
-        items: sliced,
+        totalMatching: matches.length,
+        items: sliced.map((i) => ({
+          productId: i.productId,
+          sku: i.sku,
+          productName: i.productName,
+          brand: i.brand,
+          categoryName: i.categoryName,
+          totalQuantity: i.totalQuantity,
+          reservedQuantity: i.reservedQuantity,
+          availableQuantity: i.availableQuantity,
+          minThreshold: i.minThreshold,
+          status: i.status,
+          priceInr: i.priceInr,
+        })),
       };
     }
 
-    if (name === 'get_inventory_summary') {
-      const summary = getInventorySummary();
-      const all = listInventoryWithProducts();
-      const lowStock = all.filter((i) => i.status === 'low_stock');
-      const outOfStock = all.filter((i) => i.status === 'out_of_stock' || i.status === 'unconfirmed');
-      const byBrandMap = new Map<string, { brand: string; skuCount: number; totalUnits: number; availableUnits: number }>();
-
-      for (const item of all) {
-        const b = item.brand || 'Unspecified';
-        const cur = byBrandMap.get(b) || { brand: b, skuCount: 0, totalUnits: 0, availableUnits: 0 };
-        cur.skuCount++;
-        cur.totalUnits += item.totalQuantity;
-        cur.availableUnits += item.availableQuantity;
-        byBrandMap.set(b, cur);
-      }
-
-      [...lowStock, ...outOfStock].slice(0, 12).forEach((i) => referencedMap.set(i.productId, i));
-      return {
-        summary,
-        lowStockItems: lowStock.slice(0, 15),
-        outOfStockItems: outOfStock.slice(0, 15),
-        brands: Array.from(byBrandMap.values()).sort((a, b) => b.skuCount - a.skuCount).slice(0, 20),
-      };
-    }
-
-    if (name === 'get_stock_movements') {
-      const idOrSku = String(args.skuOrProductId || '').trim();
-      const limit = Math.max(1, Math.min(40, Math.floor(Number(args.limit) || 15)));
+    if (name === 'get_recent_stock_movements') {
+      const idOrSku = String(args.productIdOrSku || '').trim();
+      const limit = Math.max(1, Math.min(30, Math.floor(Number(args.limit) || 15)));
       let productId: string | undefined;
       if (idOrSku) {
-        const found = getInventoryByProductOrSku(idOrSku);
-        if (!found) {
-          return { found: false, movements: [], message: `No product found matching ${idOrSku}.` };
+        const hit = await getInventoryByProductOrSku(idOrSku);
+        if (hit) {
+          productId = hit.productId;
+          referencedMap.set(hit.productId, hit);
         }
-        productId = found.productId;
-        referencedMap.set(found.productId, found);
       }
+      const moves = await listStockMovements(limit, productId);
       return {
-        found: true,
-        movements: listStockMovements(limit, productId),
+        movements: moves.map((m) => ({
+          id: m.id,
+          sku: m.sku,
+          productName: m.productName,
+          movementType: m.movementType,
+          quantityDelta: m.quantityDelta,
+          previousAvailable: m.previousAvailable,
+          newAvailable: m.newAvailable,
+          reason: m.reason,
+          source: m.source,
+          performedBy: m.performedBy,
+          createdAt: m.createdAt,
+        })),
       };
     }
 
     if (name === 'propose_stock_change') {
-      const skuOrProductId = String(args.skuOrProductId || '').trim();
-      const op = String(args.operation || '').trim() as InventoryOperation;
+      const productIdOrSku = String(args.productIdOrSku || '').trim();
+      const opRaw = String(args.operation || '').trim() as InventoryOperation;
       const qty = Number(args.quantity);
       const reason = String(args.reason || '').trim();
-      const out = createPendingProposal({
-        skuOrProductId,
-        operation: op,
+
+      const res = await createPendingAiProposal({
+        productIdOrSku,
+        operation: opRaw,
         quantity: qty,
         reason,
         adminEmail: params.adminEmail,
       });
-      if (out.ok && out.proposal) {
-        pendingProposals.push(out.proposal);
-        const item = getInventoryByProductOrSku(out.proposal.productId);
-        if (item) referencedMap.set(item.productId, item);
+
+      if (res.ok && res.proposal) {
+        pendingProposals.push(res.proposal);
+        if (res.item) referencedMap.set(res.item.productId, res.item);
+        return {
+          status: 'proposal_created_pending_confirmation',
+          proposal: res.proposal,
+          note: 'Inform the administrator clearly about the before -> after quantities and remind them to click Confirm Stock Update in the confirmation card below.',
+        };
       }
-      return out;
+      return { status: 'error', error: res.error };
     }
 
     return { error: `Unknown tool: ${name}` };
   };
 
-  const allInventory = listInventoryWithProducts();
-  const liveSummary = getInventorySummary();
-
-  const byBrandMap = new Map<
-    string,
-    { brand: string; skuCount: number; totalUnits: number; availableUnits: number }
-  >();
-  for (const item of allInventory) {
-    const b = item.brand || 'Unspecified';
-    const cur = byBrandMap.get(b) || { brand: b, skuCount: 0, totalUnits: 0, availableUnits: 0 };
-    cur.skuCount++;
-    cur.totalUnits += item.totalQuantity;
-    cur.availableUnits += item.availableQuantity;
-    byBrandMap.set(b, cur);
-  }
-  const brandLines = Array.from(byBrandMap.values())
-    .sort((a, b) => b.skuCount - a.skuCount)
-    .slice(0, 25)
-    .map((b) => `- ${b.brand}: ${b.skuCount} SKUs, ${b.totalUnits} total, ${b.availableUnits} avail`)
-    .join('\n');
-
-  const queryTerms = params.message
-    .toLowerCase()
-    .split(/[^a-z0-9-]+/)
-    .filter((t) => t.length >= 2);
-  const lowOrOutItems = allInventory.filter(
-    (i) => i.status === 'low_stock' || i.status === 'out_of_stock' || i.status === 'unconfirmed'
-  );
-  const snapshotPool =
-    allInventory.length <= 80
-      ? allInventory
-      : Array.from(
-          new Map(
-            [
-              ...lowOrOutItems.slice(0, 30),
-              ...allInventory
-                .filter((i) => {
-                  if (queryTerms.length === 0) return false;
-                  const hay = `${i.productName} ${i.sku} ${i.brand} ${i.categoryName}`.toLowerCase();
-                  return queryTerms.some((t) => hay.includes(t));
-                })
-                .slice(0, 40),
-            ].map((item) => [item.productId, item])
-          ).values()
-        );
-
-  const inventoryLines = snapshotPool
+  const summary = await getInventorySummary();
+  const allInventory = await listInventoryWithProducts();
+  const lowOrOut = allInventory
+    .filter((i) => i.status === 'low_stock' || i.status === 'out_of_stock')
+    .slice(0, 15)
     .map(
       (i) =>
-        `${i.sku} | ${i.productName} | ${i.brand || 'Unspecified'} | total:${i.totalQuantity} reserved:${i.reservedQuantity} avail:${i.availableQuantity} min:${i.minThreshold} | ${i.status}`
+        `${i.sku} (${i.productName}): avail=${i.availableQuantity}, total=${i.totalQuantity}, threshold=${i.minThreshold}, status=${i.status}`
     )
     .join('\n');
 
-  const systemInstruction = `You are "Tharun AI Assistant" inside the authenticated Tharun Scientifics Admin Portal.
-Authenticated administrator: ${params.adminEmail}
+  const compactSnapshot = allInventory
+    .slice(0, 60)
+    .map(
+      (i) =>
+        `- SKU:${i.sku} | ${i.productName} | Brand:${i.brand} | Avail:${i.availableQuantity} | Total:${i.totalQuantity} | Threshold:${i.minThreshold} | Status:${i.status}`
+    )
+    .join('\n');
 
-LIVE SQLITE INVENTORY SNAPSHOT:
-Summary: totalSkus=${liveSummary.totalSkus}, totalUnits=${liveSummary.totalUnits}, availableUnits=${liveSummary.totalAvailableUnits}, reservedUnits=${liveSummary.totalReservedUnits}, inStock=${liveSummary.inStockCount}, lowStock=${liveSummary.lowStockCount}, outOfStock=${liveSummary.outOfStockCount}, unconfirmed=${liveSummary.unconfirmedCount}
-Brands:
-${brandLines || '- No products found'}
-${allInventory.length <= 80 ? 'Complete SKU Ledger' : `Matching / Attention SKUs (${snapshotPool.length} of ${allInventory.length})`} (SKU | Name | Brand | Quantities | Status):
-${inventoryLines || '(empty inventory)'}
+  const systemInstruction = `You are Tharun AI Assistant — Inventory & Stock Operations Copilot for Tharun Scientifics administrators.
+LIVE INVENTORY SUMMARY:
+- Total SKUs: ${summary.totalSkus}
+- Total Units: ${summary.totalUnits} (Available: ${summary.totalAvailableUnits}, Reserved: ${summary.totalReservedUnits})
+- In Stock: ${summary.inStockCount}, Low Stock: ${summary.lowStockCount}, Out of Stock: ${summary.outOfStockCount}, Unconfirmed: ${summary.unconfirmedCount}
 
-SIMPLE ACCURACY & CONFIRMATION RULES:
-1. Help the admin search products, check actual stock quantities, identify low-stock or out-of-stock products, and add/update stock with confirmation.
-2. For read-only questions already covered by the Live SQLite Inventory Snapshot above, answer directly and concisely from the exact numbers shown without redundant tool calls.
-3. Call query_inventory only when searching for SKUs not listed above (in catalogues > 80 SKUs), and call get_stock_movements only when asked about movement history.
-4. NEVER invent product names, SKUs, brand names, or stock quantities. Report exact SQLite database figures only.
-5. For ANY stock-changing request (adding stock, recording stock-out, setting stock quantity, or updating minimum threshold), ALWAYS call propose_stock_change with the exact SKU, operation, integer quantity, and reason.
-6. NEVER claim that stock has already been updated! State clearly that a confirmation card has been prepared (Product, SKU, Current -> Proposed Quantity, Reason) and ask the Admin to click "Confirm & Apply".`;
+LOW / OUT-OF-STOCK ITEMS:
+${lowOrOut || '(None currently)'}
 
-  const priorContents = normalizeChatHistory(params.history, params.message, 8);
+LIVE INVENTORY SNAPSHOT (First 60 SKUs):
+${compactSnapshot || '(No products in inventory yet)'}
+
+CRITICAL OPERATIONAL & SAFETY RULES:
+1. You NEVER modify stock directly. Any stock change MUST go through the \`propose_stock_change\` tool, which creates a pending confirmation proposal card for the admin.
+2. NEVER invent SKUs, product names, or stock counts. Always ground facts in tool responses or the live snapshot above.
+3. If the admin asks a question ("How many flasks left?", "Show low stock items", "Recent stock movements?"), use \`query_inventory\` or \`get_recent_stock_movements\` and answer clearly with exact numbers.
+4. If the admin asks to add, deduct, set stock, or update threshold (e.g. "Add 20 units to TS-GLA-0001" or "Set threshold of X to 10"), first verify the SKU exists using \`query_inventory\` if uncertain, then call \`propose_stock_change\`.
+5. Always summarize the exact current stock -> proposed stock and remind the admin to click Confirm in the pending card. Never claim stock has already been updated before confirmation.`;
+
   const contents: Array<{ role: 'user' | 'model'; parts: Array<Record<string, unknown>> }> = [
-    ...priorContents,
+    ...normalizeChatHistory(params.history, params.message, 8),
     { role: 'user', parts: [{ text: params.message.trim() }] },
   ];
 
-  const tools = [
-    {
-      functionDeclarations: [
-        queryInventoryTool,
-        getInventorySummaryTool,
-        getStockMovementsTool,
-        proposeStockChangeTool,
+  let response: GenerateContentResponse = await generateContentWithFallback(ai, (model) => ({
+    model,
+    contents,
+    config: {
+      systemInstruction,
+      tools: [
+        {
+          functionDeclarations: [
+            queryInventoryTool,
+            getRecentMovementsTool,
+            proposeStockChangeTool,
+          ],
+        },
       ],
     },
-  ];
+  }));
 
-  let finalReply = '';
-  for (let step = 0; step < 4; step++) {
-    const response: GenerateContentResponse = await generateContentWithFallback(ai, (model) => ({
-      model,
-      contents,
-      config: { systemInstruction, tools },
-    }));
-
+  for (let round = 0; round < 3; round++) {
     const calls = response.functionCalls;
-    if (!calls || calls.length === 0) {
-      finalReply = (response.text || '').trim();
-      break;
-    }
+    if (!calls || calls.length === 0) break;
 
-    const modelContent = response.candidates?.[0]?.content;
-    if (modelContent) {
-      contents.push({
-        role: 'model',
-        parts: (modelContent.parts || []) as Array<Record<string, unknown>>,
+    const modelParts = response.candidates?.[0]?.content?.parts || [
+      ...calls.map((fc) => ({ functionCall: fc })),
+    ];
+    contents.push({
+      role: 'model',
+      parts: modelParts as Array<Record<string, unknown>>,
+    });
+
+    const responseParts: Array<Record<string, unknown>> = [];
+    for (const fc of calls) {
+      const toolOut = await executeTool(
+        fc.name || '',
+        (fc.args as Record<string, unknown>) || {}
+      );
+      responseParts.push({
+        functionResponse: {
+          name: fc.name,
+          response: toolOut,
+        },
       });
     }
+    contents.push({ role: 'user', parts: responseParts });
 
-    contents.push({
-      role: 'user',
-      parts: calls.map((call) => ({
-        functionResponse: {
-          id: call.id,
-          name: call.name,
-          response: executeTool(call.name || '', (call.args || {}) as Record<string, unknown>),
-        },
-      })),
-    });
+    response = await generateContentWithFallback(ai, (model) => ({
+      model,
+      contents,
+      config: {
+        systemInstruction,
+        tools: [
+          {
+            functionDeclarations: [
+              queryInventoryTool,
+              getRecentMovementsTool,
+              proposeStockChangeTool,
+            ],
+          },
+        ],
+      },
+    }));
   }
 
+  let finalReply = (response.text || '').trim();
   if (!finalReply) {
-    const summaryPass: GenerateContentResponse = await generateContentWithFallback(ai, (model) => ({
+    const summaryPass = await generateContentWithFallback(ai, (model) => ({
       model,
       contents,
       config: { systemInstruction },
@@ -454,7 +383,6 @@ SIMPLE ACCURACY & CONFIRMATION RULES:
     finalReply = (summaryPass.text || '').trim();
   }
 
-  // Also attach referenced live cards for SKUs cited directly from the snapshot
   if (referencedMap.size < 8 && finalReply) {
     const lowerReply = finalReply.toLowerCase();
     for (const item of allInventory) {
@@ -472,86 +400,13 @@ SIMPLE ACCURACY & CONFIRMATION RULES:
   };
 }
 
-export function confirmAiStockProposal(
+export async function confirmAiStockProposal(
   proposalId: string,
   adminEmail: string
-): { proposal: AiStockProposal; item: InventoryItem; movement: StockMovement } {
-  const cleanId = proposalId.trim();
-  if (!cleanId) {
-    throw new InventoryError('Proposal ID is required.', 400);
-  }
-
-  db.exec('BEGIN IMMEDIATE');
-  try {
-    const row = db
-      .prepare('SELECT * FROM ai_stock_proposals WHERE id = ? LIMIT 1')
-      .get(cleanId) as Record<string, unknown> | undefined;
-
-    if (!row) {
-      throw new InventoryError('Stock proposal not found.', 404);
-    }
-
-    const proposal = rowToProposal(row);
-    if (proposal.status !== 'pending') {
-      throw new InventoryError(`This proposal has already been ${proposal.status}.`, 400);
-    }
-
-    if (new Date(proposal.expiresAt).getTime() <= Date.now()) {
-      db.prepare("UPDATE ai_stock_proposals SET status = 'expired' WHERE id = ?").run(cleanId);
-      throw new InventoryError('This stock proposal expired (15-minute confirmation window). Ask Tharun AI Assistant to create a fresh proposal.', 400);
-    }
-
-    const mutated = applyInventoryMutation({
-      productIdOrSku: proposal.productId,
-      operation: proposal.operation,
-      quantity: proposal.quantity,
-      reason: proposal.reason,
-      referenceId: proposal.id,
-      source: 'ai_stock_manager',
-      performedBy: adminEmail,
-      movementTypeOverride: 'ai_confirmed',
-      useTransaction: false,
-    });
-
-    const now = new Date().toISOString();
-    db.prepare(`
-      UPDATE ai_stock_proposals
-      SET status = 'confirmed', confirmedAt = ?, confirmedBy = ?
-      WHERE id = ?
-    `).run(now, adminEmail, cleanId);
-
-    const updatedRow = db
-      .prepare('SELECT * FROM ai_stock_proposals WHERE id = ?')
-      .get(cleanId) as Record<string, unknown>;
-
-    db.exec('COMMIT');
-    return {
-      proposal: rowToProposal(updatedRow),
-      item: mutated.item,
-      movement: mutated.movement,
-    };
-  } catch (err) {
-    try {
-      db.exec('ROLLBACK');
-    } catch {
-      // ignore
-    }
-    throw err;
-  }
+): Promise<{ proposal: AiStockProposal; item: InventoryItem; movement: StockMovement }> {
+  return getDataStore().confirmAiStockProposalAtomic(proposalId, adminEmail);
 }
 
-export function cancelAiStockProposal(proposalId: string): AiStockProposal {
-  const cleanId = proposalId.trim();
-  const row = db
-    .prepare('SELECT * FROM ai_stock_proposals WHERE id = ? LIMIT 1')
-    .get(cleanId) as Record<string, unknown> | undefined;
-  if (!row) {
-    throw new InventoryError('Stock proposal not found.', 404);
-  }
-  const proposal = rowToProposal(row);
-  if (proposal.status === 'pending') {
-    db.prepare("UPDATE ai_stock_proposals SET status = 'cancelled' WHERE id = ?").run(cleanId);
-    proposal.status = 'cancelled';
-  }
-  return proposal;
+export async function cancelAiStockProposal(proposalId: string): Promise<AiStockProposal> {
+  return getDataStore().cancelAiStockProposal(proposalId);
 }

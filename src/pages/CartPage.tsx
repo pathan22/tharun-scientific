@@ -7,10 +7,13 @@ export function CartPage() {
   const {
     cart,
     products,
-    settings,
     cartSubtotalInr,
     cartGstInr,
+    cartGstBreakdown,
+    cartLinePricing,
     cartDeliveryInr,
+    cartIsFreeDelivery,
+    cartRoundOffInr,
     cartTotalInr,
     hasRestrictedInCart,
     hasHazardousInCart,
@@ -87,7 +90,11 @@ export function CartPage() {
 
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-start">
         <div className="lg:col-span-8 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl divide-y divide-slate-200 dark:divide-slate-800">
-          {resolvedItems.map(({ product, quantity }) => (
+          {resolvedItems.map(({ product, quantity }) => {
+            const line = cartLinePricing[product.id];
+            const gstRate = line?.gstRate ?? product.gstRate ?? 18;
+            const gstAmt = line?.gstAmountInr ?? Math.round(((product.priceInr * quantity * gstRate) / 100) * 100) / 100;
+            return (
             <div key={product.id} className="p-5 flex flex-col sm:flex-row gap-4 sm:items-center">
               <button
                 type="button"
@@ -114,6 +121,15 @@ export function CartPage() {
                       <span aria-hidden="true">·</span>
                       <span>{product.packagingSize}</span>
                     </>
+                  )}
+                </div>
+                <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-1 flex flex-wrap gap-x-2.5 gap-y-0.5 font-mono">
+                  <span>GST {gstRate}%: {formatInr(gstAmt)}</span>
+                  <span aria-hidden="true">·</span>
+                  {product.freeDelivery || !(product.deliveryChargeInr && product.deliveryChargeInr > 0) ? (
+                    <span className="text-emerald-700 dark:text-emerald-400 font-semibold font-sans">Free Delivery</span>
+                  ) : (
+                    <span>Delivery: {formatInr(product.deliveryChargeInr)}</span>
                   )}
                 </div>
                 {product.safetyClass !== 'standard' && (
@@ -148,7 +164,7 @@ export function CartPage() {
                   </button>
                 </div>
 
-                <div className="text-right min-w-[90px]">
+                <div className="text-right min-w-[100px]">
                   <div className="font-mono tabular-nums text-sm font-semibold text-[#0F2547] dark:text-slate-100">
                     {formatInr(product.priceInr * quantity)}
                   </div>
@@ -167,7 +183,8 @@ export function CartPage() {
                 </button>
               </div>
             </div>
-          ))}
+            );
+          })}
         </div>
 
         {/* Summary Card */}
@@ -178,28 +195,60 @@ export function CartPage() {
 
           <dl className="space-y-2.5 text-sm border-b border-slate-100 dark:border-slate-800 pb-4">
             <div className="flex justify-between">
-              <dt className="text-slate-600 dark:text-slate-400">Subtotal</dt>
+              <dt className="text-slate-600 dark:text-slate-400">Product Subtotal</dt>
               <dd className="font-mono tabular-nums font-medium text-slate-900 dark:text-slate-100">
                 {formatInr(cartSubtotalInr)}
               </dd>
             </div>
+            {cartGstBreakdown.length > 0 ? (
+              <div className="space-y-1">
+                <div className="flex justify-between">
+                  <dt className="text-slate-600 dark:text-slate-400">Product-wise GST</dt>
+                  <dd className="font-mono tabular-nums font-medium text-slate-900 dark:text-slate-100">
+                    {formatInr(cartGstInr)}
+                  </dd>
+                </div>
+                <div className="pl-3 space-y-0.5 text-xs text-slate-500 dark:text-slate-400">
+                  {cartGstBreakdown.map((slab) => (
+                    <div key={slab.gstRate} className="flex justify-between font-mono">
+                      <span>GST @ {slab.gstRate}% (on {formatInr(slab.taxableAmountInr)})</span>
+                      <span>{formatInr(slab.gstAmountInr)}</span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            ) : (
+              <div className="flex justify-between">
+                <dt className="text-slate-600 dark:text-slate-400">Product-wise GST</dt>
+                <dd className="font-mono tabular-nums font-medium text-slate-900 dark:text-slate-100">
+                  {formatInr(cartGstInr)}
+                </dd>
+              </div>
+            )}
             <div className="flex justify-between">
-              <dt className="text-slate-600 dark:text-slate-400">Estimated GST ({settings.gstPercent}%)</dt>
+              <dt className="text-slate-600 dark:text-slate-400">Delivery Charges</dt>
               <dd className="font-mono tabular-nums font-medium text-slate-900 dark:text-slate-100">
-                {formatInr(cartGstInr)}
+                {cartIsFreeDelivery ? (
+                  <span className="font-sans font-semibold text-emerald-700 dark:text-emerald-400">Free Delivery</span>
+                ) : (
+                  formatInr(cartDeliveryInr)
+                )}
               </dd>
             </div>
-            <div className="flex justify-between">
-              <dt className="text-slate-600 dark:text-slate-400">Delivery Charge</dt>
-              <dd className="font-mono tabular-nums font-medium text-slate-900 dark:text-slate-100">
-                {cartDeliveryInr === 0 ? 'Free' : formatInr(cartDeliveryInr)}
-              </dd>
-            </div>
+            {cartRoundOffInr !== 0 && (
+              <div className="flex justify-between">
+                <dt className="text-slate-600 dark:text-slate-400">Round Off</dt>
+                <dd className="font-mono tabular-nums font-medium text-slate-900 dark:text-slate-100">
+                  {cartRoundOffInr > 0 ? '+' : '-'}
+                  {formatInr(Math.abs(cartRoundOffInr))}
+                </dd>
+              </div>
+            )}
           </dl>
 
           <div className="flex justify-between items-baseline">
             <span className="font-display text-base font-bold text-[#0F2547] dark:text-slate-100">
-              Total Payable
+              Final Grand Total
             </span>
             <span className="font-mono tabular-nums text-xl font-bold text-[#0F2547] dark:text-cyan-400">
               {formatInr(cartTotalInr)}
@@ -207,7 +256,7 @@ export function CartPage() {
           </div>
 
           <p className="text-xs text-slate-500 dark:text-slate-400">
-            Free delivery on orders of {formatInr(settings.freeDeliveryThresholdInr)} or more across Kadapa &amp; Andhra Pradesh.
+            Delivery is charged once per order using the highest applicable non-free product delivery rate (Free Delivery if all items qualify).
           </p>
 
           <button

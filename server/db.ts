@@ -6,6 +6,10 @@ import {
   INITIAL_CATEGORIES,
   INITIAL_STORE_SETTINGS,
 } from '../src/data/storeDefaults.ts';
+import {
+  normalizeDeliveryCharge,
+  normalizeGstRate,
+} from '../src/utils/pricing.ts';
 import type {
   AiSettings,
   AuditLogEntry,
@@ -13,6 +17,7 @@ import type {
   CatalogueDocumentRecord,
   Category,
   CustomerEnquiry,
+  InvoiceAuditEntry,
   OfflineSaleRecord,
   Order,
   Product,
@@ -43,6 +48,7 @@ db.exec(`
     slug TEXT NOT NULL,
     sku TEXT NOT NULL,
     barcode TEXT DEFAULT '',
+    hsnCode TEXT DEFAULT '',
     name TEXT NOT NULL,
     brand TEXT NOT NULL,
     manufacturer TEXT DEFAULT '',
@@ -51,6 +57,9 @@ db.exec(`
     description TEXT NOT NULL,
     priceInr REAL NOT NULL,
     mrpInr REAL,
+    gstRate REAL NOT NULL DEFAULT 18,
+    deliveryChargeInr REAL NOT NULL DEFAULT 0,
+    freeDelivery INTEGER NOT NULL DEFAULT 0,
     packagingSize TEXT DEFAULT '',
     specificationsJson TEXT DEFAULT '{}',
     stockQuantity INTEGER NOT NULL DEFAULT 0,
@@ -123,6 +132,13 @@ db.exec(`
     upiPaymentEnabled INTEGER NOT NULL DEFAULT 1,
     upiQrUrl TEXT DEFAULT '',
     upiId TEXT DEFAULT '',
+    bankName TEXT DEFAULT '',
+    bankAccountNumber TEXT DEFAULT '',
+    bankIfsc TEXT DEFAULT '',
+    invoiceTerms TEXT DEFAULT 'Thanks for doing business with us!',
+    invoiceQrUrl TEXT DEFAULT '',
+    invoiceStampUrl TEXT DEFAULT '',
+    invoiceSignatureUrl TEXT DEFAULT '',
     isPlaceholderContact INTEGER NOT NULL DEFAULT 1,
     updatedAt TEXT NOT NULL
   );
@@ -186,16 +202,31 @@ db.exec(`
   CREATE TABLE IF NOT EXISTS orders (
     id TEXT PRIMARY KEY,
     orderNumber TEXT NOT NULL,
+    invoiceNumber TEXT DEFAULT '',
+    invoiceDate TEXT DEFAULT '',
+    poNumber TEXT DEFAULT '',
+    poDate TEXT DEFAULT '',
     userId TEXT NOT NULL,
     customerName TEXT NOT NULL,
     customerEmail TEXT NOT NULL,
     customerPhone TEXT NOT NULL,
+    billingName TEXT DEFAULT '',
+    billingAddressJson TEXT DEFAULT '',
     shippingAddressJson TEXT NOT NULL,
+    customerGstin TEXT DEFAULT '',
+    customerState TEXT DEFAULT '',
+    placeOfSupply TEXT DEFAULT '',
+    taxMode TEXT DEFAULT 'auto',
     itemsJson TEXT NOT NULL,
     subtotalInr REAL NOT NULL,
     gstInr REAL NOT NULL,
+    gstBreakdownJson TEXT DEFAULT '[]',
     deliveryChargeInr REAL NOT NULL,
+    roundOffInr REAL,
     totalInr REAL NOT NULL,
+    receivedAmountInr REAL,
+    youSavedInr REAL,
+    invoiceTerms TEXT DEFAULT '',
     paymentMethod TEXT NOT NULL,
     paymentStatus TEXT NOT NULL,
     paymentReferenceId TEXT DEFAULT '',
@@ -212,6 +243,19 @@ db.exec(`
     createdAt TEXT NOT NULL,
     updatedAt TEXT NOT NULL
   );
+
+  CREATE TABLE IF NOT EXISTS invoice_audit_logs (
+    id TEXT PRIMARY KEY,
+    orderId TEXT NOT NULL,
+    invoiceNumber TEXT NOT NULL,
+    editedBy TEXT NOT NULL,
+    summary TEXT NOT NULL,
+    previousJson TEXT NOT NULL,
+    newJson TEXT NOT NULL,
+    createdAt TEXT NOT NULL
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_invoice_audit_order ON invoice_audit_logs(orderId, createdAt DESC);
 
   CREATE TABLE IF NOT EXISTS catalogue_documents (
     id TEXT PRIMARY KEY,
@@ -393,7 +437,33 @@ for (const alterSql of [
   `ALTER TABLE orders ADD COLUMN paymentProofFile TEXT DEFAULT '';`,
   `ALTER TABLE orders ADD COLUMN paymentProofUploadedAt TEXT DEFAULT '';`,
   `ALTER TABLE orders ADD COLUMN paymentVerificationNote TEXT DEFAULT '';`,
+  `ALTER TABLE orders ADD COLUMN gstBreakdownJson TEXT DEFAULT '[]';`,
+  `ALTER TABLE orders ADD COLUMN invoiceNumber TEXT DEFAULT '';`,
+  `ALTER TABLE orders ADD COLUMN invoiceDate TEXT DEFAULT '';`,
+  `ALTER TABLE orders ADD COLUMN poNumber TEXT DEFAULT '';`,
+  `ALTER TABLE orders ADD COLUMN poDate TEXT DEFAULT '';`,
+  `ALTER TABLE orders ADD COLUMN billingName TEXT DEFAULT '';`,
+  `ALTER TABLE orders ADD COLUMN billingAddressJson TEXT DEFAULT '';`,
+  `ALTER TABLE orders ADD COLUMN customerGstin TEXT DEFAULT '';`,
+  `ALTER TABLE orders ADD COLUMN customerState TEXT DEFAULT '';`,
+  `ALTER TABLE orders ADD COLUMN placeOfSupply TEXT DEFAULT '';`,
+  `ALTER TABLE orders ADD COLUMN taxMode TEXT DEFAULT 'auto';`,
+  `ALTER TABLE orders ADD COLUMN roundOffInr REAL;`,
+  `ALTER TABLE orders ADD COLUMN receivedAmountInr REAL;`,
+  `ALTER TABLE orders ADD COLUMN youSavedInr REAL;`,
+  `ALTER TABLE orders ADD COLUMN invoiceTerms TEXT DEFAULT '';`,
+  `ALTER TABLE store_settings ADD COLUMN bankName TEXT DEFAULT '';`,
+  `ALTER TABLE store_settings ADD COLUMN bankAccountNumber TEXT DEFAULT '';`,
+  `ALTER TABLE store_settings ADD COLUMN bankIfsc TEXT DEFAULT '';`,
+  `ALTER TABLE store_settings ADD COLUMN invoiceTerms TEXT DEFAULT 'Thanks for doing business with us!';`,
+  `ALTER TABLE store_settings ADD COLUMN invoiceQrUrl TEXT DEFAULT '';`,
+  `ALTER TABLE store_settings ADD COLUMN invoiceStampUrl TEXT DEFAULT '';`,
+  `ALTER TABLE store_settings ADD COLUMN invoiceSignatureUrl TEXT DEFAULT '';`,
   `ALTER TABLE products ADD COLUMN barcode TEXT DEFAULT '';`,
+  `ALTER TABLE products ADD COLUMN hsnCode TEXT DEFAULT '';`,
+  `ALTER TABLE products ADD COLUMN gstRate REAL NOT NULL DEFAULT 18;`,
+  `ALTER TABLE products ADD COLUMN deliveryChargeInr REAL NOT NULL DEFAULT 0;`,
+  `ALTER TABLE products ADD COLUMN freeDelivery INTEGER NOT NULL DEFAULT 0;`,
 ]) {
   try {
     db.exec(alterSql);
@@ -522,7 +592,98 @@ export function seedDatabaseIfEmpty() {
   }
 
   ensureAllProductsHaveSkusAndBarcodes();
+  ensureInvoiceMigrationsAndDefaults();
   syncMissingInventoryRows();
+}
+
+export function ensureInvoiceMigrationsAndDefaults(): void {
+  const initializedRow = db
+    .prepare('SELECT value FROM server_config WHERE key = ?')
+    .get('invoice_defaults_initialized_v1') as { value: string } | undefined;
+
+  if (!initializedRow) {
+    const storeRow = db
+      .prepare('SELECT * FROM store_settings WHERE id = ?')
+      .get('store') as Record<string, unknown> | undefined;
+    if (storeRow) {
+      const existing = getStoreSettingsRow();
+      saveStoreSettingsRow({
+        ...existing,
+        bankName: existing.bankName || INITIAL_STORE_SETTINGS.bankName,
+        bankAccountNumber: existing.bankAccountNumber || INITIAL_STORE_SETTINGS.bankAccountNumber,
+        bankIfsc: existing.bankIfsc || INITIAL_STORE_SETTINGS.bankIfsc,
+        invoiceTerms: existing.invoiceTerms || INITIAL_STORE_SETTINGS.invoiceTerms,
+        invoiceQrUrl: existing.invoiceQrUrl || existing.upiQrUrl || INITIAL_STORE_SETTINGS.invoiceQrUrl,
+        invoiceStampUrl: existing.invoiceStampUrl || INITIAL_STORE_SETTINGS.invoiceStampUrl,
+      });
+    }
+    db.prepare('INSERT OR REPLACE INTO server_config (key, value) VALUES (?, ?)').run(
+      'invoice_defaults_initialized_v1',
+      '1'
+    );
+  }
+
+  const upiSyncRow = db
+    .prepare('SELECT value FROM server_config WHERE key = ?')
+    .get('upi_default_qr_sync_v1') as { value: string } | undefined;
+
+  if (!upiSyncRow) {
+    const storeRow = db
+      .prepare('SELECT * FROM store_settings WHERE id = ?')
+      .get('store') as Record<string, unknown> | undefined;
+    if (storeRow) {
+      const existing = getStoreSettingsRow();
+      if (!existing.upiQrUrl?.trim()) {
+        saveStoreSettingsRow({
+          ...existing,
+          upiQrUrl: (existing.invoiceQrUrl || '').trim() || INITIAL_STORE_SETTINGS.upiQrUrl,
+        });
+      }
+    }
+    db.prepare('INSERT OR REPLACE INTO server_config (key, value) VALUES (?, ?)').run(
+      'upi_default_qr_sync_v1',
+      '1'
+    );
+  }
+
+  // Backfill missing invoiceNumber on any historical orders safely without colliding
+  const ordersRows = db
+    .prepare('SELECT id, orderNumber, invoiceNumber, createdAt FROM orders ORDER BY createdAt ASC, id ASC')
+    .all() as Array<{ id: string; orderNumber: string; invoiceNumber?: string; createdAt: string }>;
+  const usedInv = new Set<string>();
+  const updateInvStmt = db.prepare(
+    'UPDATE orders SET invoiceNumber = ?, invoiceDate = CASE WHEN TRIM(COALESCE(invoiceDate, \'\')) = \'\' THEN ? ELSE invoiceDate END WHERE id = ?'
+  );
+
+  for (const row of ordersRows) {
+    const rawInv = String(row.invoiceNumber || '').trim();
+    if (rawInv && !usedInv.has(rawInv.toLowerCase())) {
+      usedInv.add(rawInv.toLowerCase());
+    }
+  }
+
+  for (const row of ordersRows) {
+    const rawInv = String(row.invoiceNumber || '').trim();
+    if (!rawInv) {
+      let candidate = String(row.orderNumber || row.id).trim();
+      let suffix = 1;
+      while (usedInv.has(candidate.toLowerCase())) {
+        candidate = `${row.orderNumber}-${suffix}`;
+        suffix += 1;
+      }
+      usedInv.add(candidate.toLowerCase());
+      updateInvStmt.run(candidate, row.createdAt, row.id);
+    }
+  }
+
+  try {
+    db.exec(`
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_orders_invoice_number_unique
+        ON orders(LOWER(TRIM(invoiceNumber))) WHERE TRIM(COALESCE(invoiceNumber, '')) != '';
+    `);
+  } catch {
+    // Ignore if duplicate already existed from external modification
+  }
 }
 
 export function getOrCreateServerConfig(key: string, generator: () => string): string {
@@ -579,6 +740,7 @@ function rowToProduct(r: Record<string, unknown>): Product {
     slug: String(r.slug),
     sku: String(r.sku),
     barcode: r.barcode ? String(r.barcode) : undefined,
+    hsnCode: r.hsnCode ? String(r.hsnCode) : undefined,
     name: String(r.name),
     brand: String(r.brand),
     manufacturer: r.manufacturer ? String(r.manufacturer) : undefined,
@@ -587,6 +749,9 @@ function rowToProduct(r: Record<string, unknown>): Product {
     description: String(r.description),
     priceInr: Number(r.priceInr),
     mrpInr: r.mrpInr != null ? Number(r.mrpInr) : undefined,
+    gstRate: normalizeGstRate(r.gstRate, 18),
+    deliveryChargeInr: normalizeDeliveryCharge(r.deliveryChargeInr, 0),
+    freeDelivery: Boolean(r.freeDelivery),
     packagingSize: r.packagingSize ? String(r.packagingSize) : undefined,
     specifications: JSON.parse(String(r.specificationsJson || '{}')),
     stockQuantity: Number(r.stockQuantity),
@@ -832,18 +997,20 @@ export function ensureAllProductsHaveSkusAndBarcodes(): {
 export function upsertProductRow(p: Product): void {
   db.prepare(`
     INSERT INTO products (
-      id, slug, sku, barcode, name, brand, manufacturer, categoryId, categoryName,
-      description, priceInr, mrpInr, packagingSize, specificationsJson,
+      id, slug, sku, barcode, hsnCode, name, brand, manufacturer, categoryId, categoryName,
+      description, priceInr, mrpInr, gstRate, deliveryChargeInr, freeDelivery, packagingSize, specificationsJson,
       stockQuantity, availability, safetyClass, restrictionNotice,
       requiresDocumentation, isSampleData, isFeatured, isBestSeller,
       isNewArrival, isOffer, imagesJson, keywordsJson, chemicalFormula,
       casNumber, createdAt, updatedAt
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(id) DO UPDATE SET
-      slug=excluded.slug, sku=excluded.sku, barcode=excluded.barcode, name=excluded.name, brand=excluded.brand,
+      slug=excluded.slug, sku=excluded.sku, barcode=excluded.barcode, hsnCode=excluded.hsnCode, name=excluded.name, brand=excluded.brand,
       manufacturer=excluded.manufacturer, categoryId=excluded.categoryId,
       categoryName=excluded.categoryName, description=excluded.description,
-      priceInr=excluded.priceInr, mrpInr=excluded.mrpInr, packagingSize=excluded.packagingSize,
+      priceInr=excluded.priceInr, mrpInr=excluded.mrpInr,
+      gstRate=excluded.gstRate, deliveryChargeInr=excluded.deliveryChargeInr, freeDelivery=excluded.freeDelivery,
+      packagingSize=excluded.packagingSize,
       specificationsJson=excluded.specificationsJson, stockQuantity=excluded.stockQuantity,
       availability=excluded.availability, safetyClass=excluded.safetyClass,
       restrictionNotice=excluded.restrictionNotice, requiresDocumentation=excluded.requiresDocumentation,
@@ -857,6 +1024,7 @@ export function upsertProductRow(p: Product): void {
     p.slug,
     p.sku,
     p.barcode || '',
+    p.hsnCode || '',
     p.name,
     p.brand,
     p.manufacturer || '',
@@ -865,6 +1033,9 @@ export function upsertProductRow(p: Product): void {
     p.description,
     p.priceInr,
     p.mrpInr ?? p.priceInr,
+    normalizeGstRate(p.gstRate, 18),
+    normalizeDeliveryCharge(p.deliveryChargeInr, 0),
+    p.freeDelivery ? 1 : 0,
     p.packagingSize || '',
     JSON.stringify(p.specifications || {}),
     p.stockQuantity,
@@ -1013,6 +1184,24 @@ export function getStoreSettingsRow(): StoreSettings {
       r.upiPaymentEnabled === undefined ? true : Boolean(r.upiPaymentEnabled),
     upiQrUrl: String(r.upiQrUrl || ''),
     upiId: String(r.upiId || ''),
+    bankName: r.bankName !== undefined ? String(r.bankName || '') : INITIAL_STORE_SETTINGS.bankName,
+    bankAccountNumber:
+      r.bankAccountNumber !== undefined
+        ? String(r.bankAccountNumber || '')
+        : INITIAL_STORE_SETTINGS.bankAccountNumber,
+    bankIfsc: r.bankIfsc !== undefined ? String(r.bankIfsc || '') : INITIAL_STORE_SETTINGS.bankIfsc,
+    invoiceTerms:
+      r.invoiceTerms !== undefined
+        ? String(r.invoiceTerms || '')
+        : INITIAL_STORE_SETTINGS.invoiceTerms,
+    invoiceQrUrl:
+      r.invoiceQrUrl !== undefined ? String(r.invoiceQrUrl || '') : INITIAL_STORE_SETTINGS.invoiceQrUrl,
+    invoiceStampUrl:
+      r.invoiceStampUrl !== undefined
+        ? String(r.invoiceStampUrl || '')
+        : INITIAL_STORE_SETTINGS.invoiceStampUrl,
+    invoiceSignatureUrl:
+      r.invoiceSignatureUrl !== undefined ? String(r.invoiceSignatureUrl || '') : '',
     isPlaceholderContact: Boolean(r.isPlaceholderContact),
     updatedAt: String(r.updatedAt),
   };
@@ -1024,8 +1213,9 @@ export function saveStoreSettingsRow(s: StoreSettings): void {
       id, businessName, contactPerson, address, city, state, pinCode, phone, secondaryPhone,
       email, gstin, openingHours, gstPercent, freeDeliveryThresholdInr, standardDeliveryFeeInr,
       codEnabled, quoteRequestEnabled, upiPaymentEnabled, upiQrUrl, upiId,
+      bankName, bankAccountNumber, bankIfsc, invoiceTerms, invoiceQrUrl, invoiceStampUrl, invoiceSignatureUrl,
       isPlaceholderContact, updatedAt
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(id) DO UPDATE SET
       businessName=excluded.businessName, contactPerson=excluded.contactPerson, address=excluded.address,
       city=excluded.city, state=excluded.state, pinCode=excluded.pinCode, phone=excluded.phone,
@@ -1035,6 +1225,9 @@ export function saveStoreSettingsRow(s: StoreSettings): void {
       standardDeliveryFeeInr=excluded.standardDeliveryFeeInr,
       codEnabled=excluded.codEnabled, quoteRequestEnabled=excluded.quoteRequestEnabled,
       upiPaymentEnabled=excluded.upiPaymentEnabled, upiQrUrl=excluded.upiQrUrl, upiId=excluded.upiId,
+      bankName=excluded.bankName, bankAccountNumber=excluded.bankAccountNumber, bankIfsc=excluded.bankIfsc,
+      invoiceTerms=excluded.invoiceTerms, invoiceQrUrl=excluded.invoiceQrUrl,
+      invoiceStampUrl=excluded.invoiceStampUrl, invoiceSignatureUrl=excluded.invoiceSignatureUrl,
       isPlaceholderContact=excluded.isPlaceholderContact, updatedAt=excluded.updatedAt
   `).run(
     'store',
@@ -1057,6 +1250,13 @@ export function saveStoreSettingsRow(s: StoreSettings): void {
     s.upiPaymentEnabled !== false ? 1 : 0,
     s.upiQrUrl || '',
     s.upiId || '',
+    s.bankName || '',
+    s.bankAccountNumber || '',
+    s.bankIfsc || '',
+    s.invoiceTerms ?? 'Thanks for doing business with us!',
+    s.invoiceQrUrl ?? '',
+    s.invoiceStampUrl ?? '',
+    s.invoiceSignatureUrl ?? '',
     s.isPlaceholderContact ? 1 : 0,
     s.updatedAt
   );
@@ -1236,20 +1436,64 @@ export function setCustomerDisabled(uid: string, disabled: boolean): void {
   );
 }
 
-function rowToOrder(r: Record<string, unknown>): Order {
+function rowToOrder(r: Record<string, unknown>, includeAudit = false): Order {
+  let gstBreakdown: Order['gstBreakdown'];
+  try {
+    const parsed = JSON.parse(String(r.gstBreakdownJson || '[]'));
+    if (Array.isArray(parsed) && parsed.length > 0) {
+      gstBreakdown = parsed;
+    }
+  } catch {
+    gstBreakdown = undefined;
+  }
+
+  let billingAddress: Order['billingAddress'];
+  try {
+    const rawBill = String(r.billingAddressJson || '').trim();
+    if (rawBill) {
+      billingAddress = JSON.parse(rawBill);
+    }
+  } catch {
+    billingAddress = undefined;
+  }
+
+  const rawTaxMode = String(r.taxMode || 'auto');
+  const taxMode: Order['taxMode'] =
+    rawTaxMode === 'intra_state' || rawTaxMode === 'inter_state' ? rawTaxMode : 'auto';
+
+  const id = String(r.id);
   return {
-    id: String(r.id),
+    id,
     orderNumber: String(r.orderNumber),
+    invoiceNumber: r.invoiceNumber ? String(r.invoiceNumber) : String(r.orderNumber),
+    invoiceDate: r.invoiceDate ? String(r.invoiceDate) : String(r.createdAt),
+    poNumber: r.poNumber ? String(r.poNumber) : undefined,
+    poDate: r.poDate ? String(r.poDate) : undefined,
     userId: String(r.userId),
     customerName: String(r.customerName),
     customerEmail: String(r.customerEmail),
     customerPhone: String(r.customerPhone),
+    billingName: r.billingName ? String(r.billingName) : undefined,
+    billingAddress,
     shippingAddress: JSON.parse(String(r.shippingAddressJson)),
+    customerGstin: r.customerGstin ? String(r.customerGstin) : undefined,
+    customerState: r.customerState ? String(r.customerState) : undefined,
+    placeOfSupply: r.placeOfSupply ? String(r.placeOfSupply) : undefined,
+    taxMode,
     items: JSON.parse(String(r.itemsJson)),
     subtotalInr: Number(r.subtotalInr),
     gstInr: Number(r.gstInr),
+    gstBreakdown,
     deliveryChargeInr: Number(r.deliveryChargeInr),
+    roundOffInr: r.roundOffInr !== null && r.roundOffInr !== undefined ? Number(r.roundOffInr) : undefined,
     totalInr: Number(r.totalInr),
+    receivedAmountInr:
+      r.receivedAmountInr !== null && r.receivedAmountInr !== undefined
+        ? Number(r.receivedAmountInr)
+        : undefined,
+    youSavedInr:
+      r.youSavedInr !== null && r.youSavedInr !== undefined ? Number(r.youSavedInr) : undefined,
+    invoiceTerms: r.invoiceTerms ? String(r.invoiceTerms) : undefined,
     paymentMethod: String(r.paymentMethod) as Order['paymentMethod'],
     paymentStatus: String(r.paymentStatus) as Order['paymentStatus'],
     paymentReferenceId: r.paymentReferenceId ? String(r.paymentReferenceId) : undefined,
@@ -1262,33 +1506,70 @@ function rowToOrder(r: Record<string, unknown>): Order {
     trackingUrl: r.trackingUrl ? String(r.trackingUrl) : undefined,
     complianceDocumentRef: r.complianceDocumentRef ? String(r.complianceDocumentRef) : undefined,
     notes: r.notes ? String(r.notes) : undefined,
+    invoiceAuditHistory: includeAudit ? listInvoiceAuditLogs(id) : undefined,
     createdAt: String(r.createdAt),
     updatedAt: String(r.updatedAt),
   };
 }
 
+export function isInvoiceNumberTaken(invoiceNumber: string, excludeOrderId?: string): boolean {
+  const clean = invoiceNumber.trim();
+  if (!clean) return false;
+  const row = excludeOrderId
+    ? (db
+        .prepare(
+          "SELECT id FROM orders WHERE TRIM(COALESCE(invoiceNumber, '')) != '' AND LOWER(TRIM(invoiceNumber)) = LOWER(?) AND id != ? LIMIT 1"
+        )
+        .get(clean, excludeOrderId) as { id: string } | undefined)
+    : (db
+        .prepare(
+          "SELECT id FROM orders WHERE TRIM(COALESCE(invoiceNumber, '')) != '' AND LOWER(TRIM(invoiceNumber)) = LOWER(?) LIMIT 1"
+        )
+        .get(clean) as { id: string } | undefined);
+  return Boolean(row);
+}
+
 export function insertOrderRow(o: Order): void {
   db.prepare(`
     INSERT INTO orders (
-      id, orderNumber, userId, customerName, customerEmail, customerPhone,
-      shippingAddressJson, itemsJson, subtotalInr, gstInr, deliveryChargeInr,
-      totalInr, paymentMethod, paymentStatus, paymentReferenceId, paymentProofUrl,
+      id, orderNumber, invoiceNumber, invoiceDate, poNumber, poDate,
+      userId, customerName, customerEmail, customerPhone,
+      billingName, billingAddressJson, shippingAddressJson,
+      customerGstin, customerState, placeOfSupply, taxMode,
+      itemsJson, subtotalInr, gstInr, gstBreakdownJson, deliveryChargeInr,
+      roundOffInr, totalInr, receivedAmountInr, youSavedInr, invoiceTerms,
+      paymentMethod, paymentStatus, paymentReferenceId, paymentProofUrl,
       paymentProofFile, paymentProofUploadedAt, paymentVerificationNote, status,
       trackingNumber, carrierName, trackingUrl, complianceDocumentRef, notes, createdAt, updatedAt
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `).run(
     o.id,
     o.orderNumber,
+    (o.invoiceNumber || o.orderNumber).trim(),
+    o.invoiceDate || o.createdAt,
+    o.poNumber || '',
+    o.poDate || '',
     o.userId,
     o.customerName,
     o.customerEmail,
     o.customerPhone,
+    o.billingName || '',
+    o.billingAddress ? JSON.stringify(o.billingAddress) : '',
     JSON.stringify(o.shippingAddress),
+    o.customerGstin || '',
+    o.customerState || '',
+    o.placeOfSupply || '',
+    o.taxMode || 'auto',
     JSON.stringify(o.items),
     o.subtotalInr,
     o.gstInr,
+    JSON.stringify(o.gstBreakdown || []),
     o.deliveryChargeInr,
+    o.roundOffInr ?? null,
     o.totalInr,
+    o.receivedAmountInr ?? null,
+    o.youSavedInr ?? null,
+    o.invoiceTerms || '',
     o.paymentMethod,
     o.paymentStatus,
     o.paymentReferenceId || '',
@@ -1302,8 +1583,8 @@ export function insertOrderRow(o: Order): void {
     o.trackingUrl || '',
     o.complianceDocumentRef || '',
     o.notes || '',
-    o.createdAt,
-    o.updatedAt
+    o.createdAt || new Date().toISOString(),
+    o.updatedAt || o.createdAt || new Date().toISOString()
   );
 }
 
@@ -1311,12 +1592,137 @@ export function listOrders(userId?: string): Order[] {
   const rows = userId
     ? (db.prepare('SELECT * FROM orders WHERE userId = ? ORDER BY createdAt DESC').all(userId) as Record<string, unknown>[])
     : (db.prepare('SELECT * FROM orders ORDER BY createdAt DESC').all() as Record<string, unknown>[]);
-  return rows.map(rowToOrder);
+  return rows.map((r) => rowToOrder(r, !userId));
 }
 
 export function getOrderById(id: string): Order | null {
   const row = db.prepare('SELECT * FROM orders WHERE id = ?').get(id) as Record<string, unknown> | undefined;
-  return row ? rowToOrder(row) : null;
+  return row ? rowToOrder(row, true) : null;
+}
+
+export function listInvoiceAuditLogs(orderId: string): InvoiceAuditEntry[] {
+  const rows = db
+    .prepare('SELECT * FROM invoice_audit_logs WHERE orderId = ? ORDER BY createdAt DESC LIMIT 100')
+    .all(orderId) as Record<string, unknown>[];
+  return rows.map((r) => {
+    let previousData: Record<string, unknown> = {};
+    let newData: Record<string, unknown> = {};
+    try {
+      previousData = JSON.parse(String(r.previousJson || '{}'));
+    } catch {
+      previousData = {};
+    }
+    try {
+      newData = JSON.parse(String(r.newJson || '{}'));
+    } catch {
+      newData = {};
+    }
+    return {
+      id: String(r.id),
+      orderId: String(r.orderId),
+      invoiceNumber: String(r.invoiceNumber),
+      editedBy: String(r.editedBy),
+      summary: String(r.summary),
+      previousData,
+      newData,
+      createdAt: String(r.createdAt),
+    };
+  });
+}
+
+export function insertInvoiceAuditLog(entry: InvoiceAuditEntry): void {
+  db.prepare(`
+    INSERT INTO invoice_audit_logs (
+      id, orderId, invoiceNumber, editedBy, summary, previousJson, newJson, createdAt
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+  `).run(
+    entry.id,
+    entry.orderId,
+    entry.invoiceNumber,
+    entry.editedBy,
+    entry.summary,
+    JSON.stringify(entry.previousData || {}),
+    JSON.stringify(entry.newData || {}),
+    entry.createdAt
+  );
+}
+
+export function updateOrderInvoiceRow(
+  id: string,
+  updates: {
+    invoiceNumber: string;
+    invoiceDate: string;
+    poNumber?: string;
+    poDate?: string;
+    billingName?: string;
+    billingAddress?: Order['billingAddress'];
+    shippingAddress: Order['shippingAddress'];
+    customerGstin?: string;
+    customerState?: string;
+    placeOfSupply?: string;
+    taxMode: 'auto' | 'intra_state' | 'inter_state';
+    items: Order['items'];
+    subtotalInr: number;
+    gstInr: number;
+    gstBreakdown: Order['gstBreakdown'];
+    deliveryChargeInr: number;
+    roundOffInr: number;
+    totalInr: number;
+    receivedAmountInr?: number;
+    youSavedInr?: number;
+    invoiceTerms?: string;
+  }
+): void {
+  db.prepare(`
+    UPDATE orders SET
+      invoiceNumber = ?,
+      invoiceDate = ?,
+      poNumber = ?,
+      poDate = ?,
+      billingName = ?,
+      billingAddressJson = ?,
+      shippingAddressJson = ?,
+      customerGstin = ?,
+      customerState = ?,
+      placeOfSupply = ?,
+      taxMode = ?,
+      itemsJson = ?,
+      subtotalInr = ?,
+      gstInr = ?,
+      gstBreakdownJson = ?,
+      deliveryChargeInr = ?,
+      roundOffInr = ?,
+      totalInr = ?,
+      receivedAmountInr = ?,
+      youSavedInr = ?,
+      invoiceTerms = ?,
+      updatedAt = ?
+    WHERE id = ?
+  `).run(
+    updates.invoiceNumber.trim(),
+    updates.invoiceDate,
+    updates.poNumber || '',
+    updates.poDate || '',
+    updates.billingName || '',
+    updates.billingAddress ? JSON.stringify(updates.billingAddress) : '',
+    JSON.stringify(updates.shippingAddress),
+    updates.customerGstin || '',
+    updates.customerState || '',
+    updates.placeOfSupply || '',
+    updates.taxMode,
+    JSON.stringify(updates.items),
+    updates.subtotalInr,
+    updates.gstInr,
+    JSON.stringify(updates.gstBreakdown || []),
+    updates.deliveryChargeInr,
+    updates.roundOffInr,
+    updates.totalInr,
+    updates.receivedAmountInr ?? null,
+    updates.youSavedInr ?? null,
+    updates.invoiceTerms ?? '',
+    new Date().toISOString(),
+    id
+  );
 }
 
 export function getOrderPaymentProofFile(id: string): string | null {
