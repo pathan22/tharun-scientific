@@ -1043,11 +1043,18 @@ class SqlitePreviewFallbackStore implements AppDataStore {
 
   async recordOfflineSaleAtomic(
     params: Parameters<FirestoreDataStore['recordOfflineSaleAtomic']>[0]
-  ): Promise<{ saleRecord: OfflineSaleRecord; item: InventoryItem; movement: StockMovement }> {
+  ): Promise<{
+    saleRecord: OfflineSaleRecord;
+    item: InventoryItem;
+    items?: InventoryItem[];
+    movement: StockMovement;
+    movements?: StockMovement[];
+  }> {
     const {
-      productIdOrSkuOrBarcode,
+      productIdOrSkuOrBarcode = '',
+      quantity = 0,
+      items: rawItems,
       transactionType,
-      quantity,
       correctionDirection = 'add',
       paymentMode = 'cash',
       reason = '',
@@ -1068,9 +1075,19 @@ class SqlitePreviewFallbackStore implements AppDataStore {
     if (!['sale', 'return', 'correction'].includes(transactionType)) {
       throw new DataStoreError('Invalid offline transaction type.', 400);
     }
-    if (!Number.isFinite(quantity) || !Number.isInteger(quantity) || quantity <= 0) {
-      throw new DataStoreError('Quantity must be a positive whole number.', 400);
+
+    const inputEntries =
+      Array.isArray(rawItems) && rawItems.length > 0
+        ? rawItems
+        : [{ productIdOrSkuOrBarcode, quantity }];
+
+    if (inputEntries.length === 0) {
+      throw new DataStoreError('Add at least one product to record this transaction.', 400);
     }
+    if (inputEntries.length > 200) {
+      throw new DataStoreError('Maximum 200 line entries per offline transaction.', 400);
+    }
+
     const cleanDiscPct =
       transactionType === 'sale'
         ? roundCurrency(Math.max(0, Math.min(100, Number(discountPercent) || 0)))
@@ -1084,10 +1101,53 @@ class SqlitePreviewFallbackStore implements AppDataStore {
         if (!refSale) throw new DataStoreError('Referenced offline sale record not found.', 404);
         relatedReceipt = refSale.receiptNumber;
       }
-      const prod = legacyDb.findProductByIdentifier(productIdOrSkuOrBarcode);
-      if (!prod) {
-        throw new DataStoreError(`Product "${productIdOrSkuOrBarcode}" not found in database.`, 404);
+
+      const mergedByProductId = new Map<string, { prod: Product; quantity: number }>();
+      for (const entry of inputEntries) {
+        const ident = String(entry?.productIdOrSkuOrBarcode || '').trim();
+        const qty = Number(entry?.quantity);
+        if (!ident) {
+          throw new DataStoreError('Each line item must specify a product SKU, barcode, or ID.', 400);
+        }
+        if (!Number.isFinite(qty) || !Number.isInteger(qty) || qty <= 0) {
+          throw new DataStoreError('Quantity for every product must be a positive whole number.', 400);
+        }
+        if (qty > 100000) {
+          throw new DataStoreError('Quantity exceeds maximum single transaction limit.', 400);
+        }
+        const prod = legacyDb.findProductByIdentifier(ident);
+        if (!prod) {
+          throw new DataStoreError(`Product "${ident}" not found in database.`, 404);
+        }
+        const existingEntry = mergedByProductId.get(prod.id);
+        if (existingEntry) {
+          const nextQty = existingEntry.quantity + qty;
+          if (nextQty > 100000) {
+            throw new DataStoreError(
+              `Combined quantity for ${prod.name} (${prod.sku}) exceeds limit.`,
+              400
+            );
+          }
+          existingEntry.quantity = nextQty;
+        } else {
+          mergedByProductId.set(prod.id, { prod, quantity: qty });
+        }
       }
+
+      const mergedLines = Array.from(mergedByProductId.values());
+      if (mergedLines.length > 120) {
+        throw new DataStoreError(
+          'Maximum 120 distinct products allowed per single atomic counter invoice.',
+          400
+        );
+      }
+      if (transactionType !== 'sale' && mergedLines.length > 1) {
+        throw new DataStoreError(
+          'Returns and stock corrections must be recorded one SKU at a time.',
+          400
+        );
+      }
+
       const operation =
         transactionType === 'sale'
           ? 'stock_out'
@@ -1105,30 +1165,92 @@ class SqlitePreviewFallbackStore implements AppDataStore {
       const prefix =
         transactionType === 'sale' ? 'OFF' : transactionType === 'return' ? 'RET' : 'COR';
       const receiptNumber = `${prefix}-${new Date().getFullYear()}-${String(Date.now()).slice(-5)}${Math.floor(10 + Math.random() * 89)}`;
+      const totalQty = mergedLines.reduce((acc, l) => acc + l.quantity, 0);
+      const isMulti = mergedLines.length > 1;
       const cleanReason =
         reason.trim() ||
         (transactionType === 'sale'
-          ? `Quick Offline Sale (${paymentMode.toUpperCase()})`
+          ? isMulti
+            ? `Quick Offline Sale (${paymentMode.toUpperCase()} · ${mergedLines.length} SKUs)`
+            : `Quick Offline Sale (${paymentMode.toUpperCase()})`
           : transactionType === 'return'
           ? relatedReceipt
             ? `Customer return for ${relatedReceipt}`
             : 'Offline customer return'
-          : `Stock mistake correction (${correctionDirection === 'deduct' ? '-' : '+'}${quantity})`);
+          : `Stock mistake correction (${correctionDirection === 'deduct' ? '-' : '+'}${totalQty})`);
 
-      const mut = await this.applyInventoryMutationInCurrentSqliteTx({
-        productIdOrSku: productIdOrSkuOrBarcode,
-        operation,
-        quantity,
-        reason: cleanReason,
-        referenceId: receiptNumber,
-        source: 'offline_sale',
-        performedBy: adminUsername ? `${adminUsername} (${adminEmail})` : adminEmail,
-        movementTypeOverride,
-      });
-
-      const now = mut.movement.createdAt;
       const performedBy = adminUsername ? `${adminUsername} (${adminEmail})` : adminEmail;
+      const updatedItems: InventoryItem[] = [];
+      const createdMovements: StockMovement[] = [];
+      const lineSnapshots: OfflineSaleLineSnapshot[] = [];
 
+      let totalGrossInr = 0;
+      let totalDiscountAmountInr = 0;
+      let totalSubtotalInr = 0;
+      let totalGstInr = 0;
+      let totalPrevAvailable = 0;
+      let totalNewAvailable = 0;
+      let totalStockDelta = 0;
+      const effectiveGstApplied = Boolean(applyGst && transactionType === 'sale');
+
+      for (const line of mergedLines) {
+        const mut = await this.applyInventoryMutationInCurrentSqliteTx({
+          productIdOrSku: line.prod.id,
+          operation,
+          quantity: line.quantity,
+          reason: cleanReason,
+          referenceId: receiptNumber,
+          source: 'offline_sale',
+          performedBy,
+          movementTypeOverride,
+        });
+
+        updatedItems.push(mut.item);
+        createdMovements.push(mut.movement);
+
+        const unitPriceInr = roundCurrency(Math.max(0, line.prod.priceInr));
+        const grossInr = roundCurrency(unitPriceInr * line.quantity);
+        const lineDiscAmt =
+          cleanDiscPct > 0 ? roundCurrency((grossInr * cleanDiscPct) / 100) : 0;
+        const lineTaxableInr =
+          transactionType === 'correction'
+            ? 0
+            : roundCurrency(Math.max(0, grossInr - lineDiscAmt));
+        const lineGstRate = effectiveGstApplied ? normalizeGstRate(line.prod.gstRate, 0) : 0;
+        const lineGstInr =
+          effectiveGstApplied && lineGstRate > 0 && transactionType === 'sale'
+            ? roundCurrency((lineTaxableInr * lineGstRate) / 100)
+            : 0;
+
+        totalGrossInr = roundCurrency(totalGrossInr + grossInr);
+        totalDiscountAmountInr = roundCurrency(totalDiscountAmountInr + lineDiscAmt);
+        totalSubtotalInr = roundCurrency(totalSubtotalInr + lineTaxableInr);
+        totalGstInr = roundCurrency(totalGstInr + lineGstInr);
+        totalPrevAvailable += mut.movement.previousAvailable;
+        totalNewAvailable += mut.movement.newAvailable;
+        totalStockDelta += mut.movement.quantityDelta;
+
+        if (transactionType !== 'correction') {
+          lineSnapshots.push({
+            productId: line.prod.id,
+            sku: line.prod.sku,
+            hsnCode: line.prod.hsnCode || undefined,
+            name: line.prod.name,
+            brand: line.prod.brand || '-',
+            packagingSize: line.prod.packagingSize || '1 PK',
+            quantity: line.quantity,
+            unitPriceInr,
+            discountPercent: cleanDiscPct,
+            discountAmountInr: lineDiscAmt,
+            taxableAmountInr: lineTaxableInr,
+            gstRate: lineGstRate,
+            gstAmountInr: lineGstInr,
+            lineTotalInr: roundCurrency(lineTaxableInr + lineGstInr),
+          });
+        }
+      }
+
+      const now = createdMovements[0].createdAt;
       let candidateInvoiceNumber = '';
       if (generateInvoice && transactionType === 'sale') {
         const istCompact = new Intl.DateTimeFormat('en-CA', {
@@ -1148,55 +1270,54 @@ class SqlitePreviewFallbackStore implements AppDataStore {
         } while (legacyDb.isInvoiceNumberTaken(candidateInvoiceNumber) && tries < 8);
       }
 
-      const unitPriceInr = roundCurrency(Math.max(0, prod.priceInr));
-      const grossInr = roundCurrency(unitPriceInr * quantity);
-      const discountAmountInr =
-        cleanDiscPct > 0 ? roundCurrency((grossInr * cleanDiscPct) / 100) : 0;
-      const subtotalInr =
-        transactionType === 'correction' ? 0 : roundCurrency(Math.max(0, grossInr - discountAmountInr));
-      const effectiveGstApplied = Boolean(applyGst && transactionType === 'sale');
-      const effectiveGstRate = effectiveGstApplied ? normalizeGstRate(prod.gstRate, 0) : 0;
-      const gstInr =
-        effectiveGstApplied && effectiveGstRate > 0 && transactionType === 'sale'
-          ? roundCurrency((subtotalInr * effectiveGstRate) / 100)
-          : 0;
-      const rawTotal = roundCurrency(subtotalInr + gstInr);
-      const finalTotalInr =
-        transactionType === 'correction' ? 0 : Math.round(rawTotal);
+      const rawTotal = roundCurrency(totalSubtotalInr + totalGstInr);
+      const finalTotalInr = transactionType === 'correction' ? 0 : Math.round(rawTotal);
       const roundOffInr =
         transactionType === 'correction' ? 0 : roundCurrency(finalTotalInr - rawTotal);
 
-      const lineSnapshot: OfflineSaleLineSnapshot = {
-        productId: prod.id,
-        sku: prod.sku,
-        hsnCode: prod.hsnCode || undefined,
-        name: prod.name,
-        brand: prod.brand || '-',
-        packagingSize: prod.packagingSize || '1 PK',
-        quantity,
-        unitPriceInr,
-        discountPercent: cleanDiscPct,
-        discountAmountInr,
-        taxableAmountInr: subtotalInr,
-        gstRate: effectiveGstRate,
-        gstAmountInr: gstInr,
-        lineTotalInr: roundCurrency(subtotalInr + gstInr),
-      };
+      const distinctGstRates = Array.from(
+        new Set(lineSnapshots.filter((l) => l.gstRate > 0).map((l) => l.gstRate))
+      );
+      const summaryGstRate = !effectiveGstApplied
+        ? 0
+        : distinctGstRates.length === 1
+        ? distinctGstRates[0]
+        : totalSubtotalInr > 0
+        ? roundCurrency((totalGstInr / totalSubtotalInr) * 100)
+        : 0;
+
+      const primaryProd = mergedLines[0].prod;
+      const primaryItem = updatedItems[0];
+      const primaryMov = createdMovements[0];
+
+      const summaryProductName = isMulti
+        ? `${primaryProd.name} + ${mergedLines.length - 1} more item${
+            mergedLines.length - 1 === 1 ? '' : 's'
+          }`
+        : primaryItem.productName;
+      const summarySku = isMulti
+        ? `MULTI (${mergedLines.length} SKUs)`
+        : primaryItem.sku;
+      const summaryUnitPrice = isMulti
+        ? totalQty > 0
+          ? roundCurrency(totalGrossInr / totalQty)
+          : 0
+        : roundCurrency(Math.max(0, primaryProd.priceInr));
 
       const saleRecord: OfflineSaleRecord = {
         id: `offsale-${Date.now()}-${crypto.randomUUID().slice(0, 6)}`,
         receiptNumber,
         transactionType,
-        productId: mut.item.productId,
-        sku: mut.item.sku,
-        barcode: mut.item.barcode,
-        productName: mut.item.productName,
-        unitPriceInr,
-        quantity,
+        productId: primaryItem.productId,
+        sku: summarySku,
+        barcode: isMulti ? undefined : primaryItem.barcode,
+        productName: summaryProductName,
+        unitPriceInr: summaryUnitPrice,
+        quantity: totalQty,
         totalAmountInr: transactionType === 'correction' ? 0 : finalTotalInr,
-        previousAvailable: mut.movement.previousAvailable,
-        newAvailable: mut.movement.newAvailable,
-        stockDelta: mut.movement.quantityDelta,
+        previousAvailable: isMulti ? totalPrevAvailable : primaryMov.previousAvailable,
+        newAvailable: isMulti ? totalNewAvailable : primaryMov.newAvailable,
+        stockDelta: totalStockDelta,
         reason: cleanReason.slice(0, 300),
         customerNote: customerNote.trim().slice(0, 160) || undefined,
         paymentMode: transactionType === 'correction' ? 'adjustment' : paymentMode,
@@ -1214,19 +1335,25 @@ class SqlitePreviewFallbackStore implements AppDataStore {
         customerAddress: customerAddress.trim().slice(0, 240) || undefined,
         customerState: customerState.trim().slice(0, 60) || undefined,
         discountPercent: cleanDiscPct,
-        discountAmountInr,
-        subtotalInr,
-        gstRate: effectiveGstRate,
+        discountAmountInr: totalDiscountAmountInr,
+        subtotalInr: totalSubtotalInr,
+        gstRate: summaryGstRate,
         gstApplied: effectiveGstApplied,
-        gstInr,
+        gstInr: totalGstInr,
         roundOffInr,
         finalTotalInr,
-        itemsSnapshot: transactionType === 'correction' ? [] : [lineSnapshot],
+        itemsSnapshot: transactionType === 'correction' ? [] : lineSnapshots,
         createdAt: now,
       };
       legacyDb.insertOfflineSaleRow(saleRecord);
       legacyDb.db.exec('COMMIT');
-      return { saleRecord, item: mut.item, movement: mut.movement };
+      return {
+        saleRecord,
+        item: primaryItem,
+        items: updatedItems,
+        movement: primaryMov,
+        movements: createdMovements,
+      };
     } catch (err) {
       try {
         legacyDb.db.exec('ROLLBACK');

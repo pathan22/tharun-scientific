@@ -8,13 +8,16 @@ import {
 import {
   AlertTriangle,
   Camera,
+  CheckCircle2,
   Flashlight,
   ImagePlus,
   RefreshCw,
   SwitchCamera,
   X,
+  XCircle,
 } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { ContinuousScanGate } from '../../utils/offlineSaleCart';
 
 interface NativeDetectedBarcode {
   rawValue?: string;
@@ -29,12 +32,49 @@ interface TorchMediaTrackCapabilities extends MediaTrackCapabilities {
   torch?: boolean;
 }
 
+export interface CameraScanFeedback {
+  code: string;
+  message: string;
+  ok: boolean;
+  seq: number;
+}
+
 interface CameraBarcodeScannerProps {
   active: boolean;
   onDetected: (code: string, format?: string) => void;
   onClose: () => void;
   title?: string;
   subtitle?: string;
+  continuous?: boolean;
+  cooldownMs?: number;
+  interScanDelayMs?: number;
+  scanFeedback?: CameraScanFeedback | null;
+  scannedCountLabel?: string;
+}
+
+function playScanFeedbackSound(ok = true): void {
+  try {
+    const AudioCtx =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+    if (!AudioCtx) return;
+    const ctx = new AudioCtx();
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = 'sine';
+    osc.frequency.setValueAtTime(ok ? 1180 : 340, ctx.currentTime);
+    gain.gain.setValueAtTime(0.08, ctx.currentTime);
+    gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.11);
+    osc.connect(gain);
+    gain.connect(ctx.destination);
+    osc.start();
+    osc.stop(ctx.currentTime + 0.12);
+    setTimeout(() => {
+      void ctx.close().catch(() => {});
+    }, 180);
+  } catch {
+    // WebAudio optional
+  }
 }
 
 const SUPPORTED_ZXING_FORMATS = [
@@ -146,6 +186,11 @@ export function CameraBarcodeScanner({
   onClose,
   title = 'Mobile Camera Barcode Scanner',
   subtitle = 'Point rear camera at EAN-13, EAN-8, UPC-A/E, or Code 128 barcode',
+  continuous = false,
+  cooldownMs = 1800,
+  interScanDelayMs = 400,
+  scanFeedback = null,
+  scannedCountLabel,
 }: CameraBarcodeScannerProps) {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -155,6 +200,9 @@ export function CameraBarcodeScanner({
   const completedRef = useRef(false);
   const onDetectedRef = useRef(onDetected);
   onDetectedRef.current = onDetected;
+  const continuousRef = useRef(continuous);
+  continuousRef.current = continuous;
+  const scanGateRef = useRef(new ContinuousScanGate(cooldownMs, interScanDelayMs));
 
   const [status, setStatus] = useState<'starting' | 'scanning' | 'error'>('starting');
   const [errorInfo, setErrorInfo] = useState<{ title: string; detail: string } | null>(null);
@@ -164,6 +212,11 @@ export function CameraBarcodeScanner({
   const [torchOn, setTorchOn] = useState(false);
   const [restartNonce, setRestartNonce] = useState(0);
   const [photoBusy, setPhotoBusy] = useState(false);
+  const [flashActive, setFlashActive] = useState(false);
+
+  useEffect(() => {
+    scanGateRef.current = new ContinuousScanGate(cooldownMs, interScanDelayMs);
+  }, [cooldownMs, interScanDelayMs]);
 
   const stopCameraResources = useCallback(() => {
     const track = activeTrackRef.current;
@@ -289,14 +342,35 @@ export function CameraBarcodeScanner({
       throw lastErr || new Error('Camera initialization failed.');
     };
 
-    const finishWithDetection = (rawCode: string, formatName?: string) => {
-      if (completedRef.current || cancelled) return;
+    scanGateRef.current.reset();
+
+    const finishWithDetection = (rawCode: string, formatName?: string): boolean => {
+      if (completedRef.current || cancelled) return false;
       const clean = rawCode.trim();
-      if (!clean) return;
+      if (!clean) return false;
+
+      if (continuousRef.current) {
+        if (!scanGateRef.current.shouldAccept(clean)) {
+          return false;
+        }
+        setFlashActive(true);
+        setTimeout(() => setFlashActive(false), 380);
+        try {
+          navigator.vibrate?.(50);
+        } catch {
+          // ignore vibrate unsupported
+        }
+        playScanFeedbackSound(true);
+        onDetectedRef.current(clean, formatName);
+        return false; // keep camera stream active for continuous scanning
+      }
+
       completedRef.current = true;
       if (rafId) cancelAnimationFrame(rafId);
       stopCameraResources();
+      playScanFeedbackSound(true);
       onDetectedRef.current(clean, formatName);
+      return true;
     };
 
     const start = async () => {
@@ -432,18 +506,23 @@ export function CameraBarcodeScanner({
                 const found = await nativeDetector.detect(currentVideo);
                 const hit = found.find((c) => c.rawValue && c.rawValue.trim().length > 0);
                 if (hit?.rawValue) {
-                  finishWithDetection(hit.rawValue, hit.format?.toUpperCase() || 'Barcode');
-                  return;
+                  const shouldStop = finishWithDetection(
+                    hit.rawValue,
+                    hit.format?.toUpperCase() || 'Barcode'
+                  );
+                  if (shouldStop) return;
                 }
               } catch {
                 // fall back to ZXing canvas scan on this frame
               }
             }
 
-            const zxingHit = decodeCanvasFrame();
-            if (zxingHit) {
-              finishWithDetection(zxingHit.text, zxingHit.format);
-              return;
+            if (!cancelled && !completedRef.current) {
+              const zxingHit = decodeCanvasFrame();
+              if (zxingHit) {
+                const shouldStop = finishWithDetection(zxingHit.text, zxingHit.format);
+                if (shouldStop) return;
+              }
             }
           }
 

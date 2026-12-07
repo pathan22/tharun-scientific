@@ -61,9 +61,10 @@ export async function syncProductInventoryOnSave(
 }
 
 export async function recordOfflineSaleOrAdjustmentTransaction(params: {
-  productIdOrSkuOrBarcode: string;
+  productIdOrSkuOrBarcode?: string;
+  quantity?: number;
+  items?: Array<{ productIdOrSkuOrBarcode: string; quantity: number }>;
   transactionType: OfflineSaleTransactionType;
-  quantity: number;
   correctionDirection?: 'add' | 'deduct';
   paymentMode?: OfflinePaymentMode;
   reason?: string;
@@ -80,7 +81,13 @@ export async function recordOfflineSaleOrAdjustmentTransaction(params: {
   customerGstin?: string;
   customerAddress?: string;
   customerState?: string;
-}): Promise<{ saleRecord: OfflineSaleRecord; item: InventoryItem; movement: StockMovement }> {
+}): Promise<{
+  saleRecord: OfflineSaleRecord;
+  item: InventoryItem;
+  items?: InventoryItem[];
+  movement: StockMovement;
+  movements?: StockMovement[];
+}> {
   return getDataStore().recordOfflineSaleAtomic(params);
 }
 

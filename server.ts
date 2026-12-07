@@ -4744,8 +4744,15 @@ async function startServer() {
         sku?: string;
         barcode?: string;
         identifier?: string;
-        transactionType?: OfflineSaleTransactionType;
         quantity?: number;
+        items?: Array<{
+          productId?: string;
+          sku?: string;
+          barcode?: string;
+          identifier?: string;
+          quantity?: number;
+        }>;
+        transactionType?: OfflineSaleTransactionType;
         correctionDirection?: 'add' | 'deduct';
         paymentMode?: OfflinePaymentMode;
         reason?: string;
@@ -4762,6 +4769,21 @@ async function startServer() {
         customerState?: string;
       };
 
+      const normalizedItems = Array.isArray(body.items)
+        ? body.items
+            .map((entry) => ({
+              productIdOrSkuOrBarcode: (
+                entry?.identifier ||
+                entry?.productId ||
+                entry?.sku ||
+                entry?.barcode ||
+                ''
+              ).trim(),
+              quantity: Number(entry?.quantity),
+            }))
+            .filter((entry) => entry.productIdOrSkuOrBarcode || Number.isFinite(entry.quantity))
+        : [];
+
       const identifier = (
         body.identifier ||
         body.productId ||
@@ -4769,8 +4791,9 @@ async function startServer() {
         body.barcode ||
         ''
       ).trim();
-      if (!identifier) {
-        res.status(400).json({ error: 'Select a product by name, SKU, or barcode.' });
+
+      if (normalizedItems.length === 0 && !identifier) {
+        res.status(400).json({ error: 'Select at least one product by name, SKU, or barcode.' });
         return;
       }
 
@@ -4790,9 +4813,10 @@ async function startServer() {
 
       try {
         const result = await recordOfflineSaleOrAdjustmentTransaction({
-          productIdOrSkuOrBarcode: identifier,
+          productIdOrSkuOrBarcode: identifier || undefined,
+          quantity: body.quantity !== undefined ? Number(body.quantity) : undefined,
+          items: normalizedItems.length > 0 ? normalizedItems : undefined,
           transactionType: txType,
-          quantity: Number(body.quantity),
           correctionDirection: body.correctionDirection === 'deduct' ? 'deduct' : 'add',
           paymentMode,
           reason: body.reason || '',
@@ -4836,7 +4860,9 @@ async function startServer() {
           ok: true,
           saleRecord: result.saleRecord,
           item: result.item,
+          items: result.items || [result.item],
           movement: result.movement,
+          movements: result.movements || [result.movement],
           summary,
           offlineSales,
         });
@@ -5049,7 +5075,7 @@ async function startServer() {
   // ADMIN-ONLY AI STOCK MANAGER APIs (Backend-authenticated)
   // ==========================================
   app.post('/api/admin/ai-stock/chat', aiRateLimit, async (req: AdminRequest, res) => {
-    if (!process.env.GEMINI_API_KEY) {
+    if (!(process.env.GEMINI_API_KEY || '').trim()) {
       res.status(503).json({
         error: 'Gemini API key is not configured on the server. Set GEMINI_API_KEY in Settings > Secrets.',
       });
@@ -5433,7 +5459,7 @@ async function startServer() {
         return;
       }
 
-      if (!process.env.GEMINI_API_KEY) {
+      if (!(process.env.GEMINI_API_KEY || '').trim()) {
         res.status(503).json({
           error: 'Gemini API key is not configured on the server. Please configure GEMINI_API_KEY in Settings > Secrets.',
         });

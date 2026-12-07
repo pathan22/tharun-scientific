@@ -2440,9 +2440,10 @@ export class FirestoreDataStore {
   }
 
   async recordOfflineSaleAtomic(params: {
-    productIdOrSkuOrBarcode: string;
+    productIdOrSkuOrBarcode?: string;
+    quantity?: number;
+    items?: Array<{ productIdOrSkuOrBarcode: string; quantity: number }>;
     transactionType: OfflineSaleTransactionType;
-    quantity: number;
     correctionDirection?: 'add' | 'deduct';
     paymentMode?: OfflinePaymentMode;
     reason?: string;
@@ -2459,11 +2460,18 @@ export class FirestoreDataStore {
     customerGstin?: string;
     customerAddress?: string;
     customerState?: string;
-  }): Promise<{ saleRecord: OfflineSaleRecord; item: InventoryItem; movement: StockMovement }> {
+  }): Promise<{
+    saleRecord: OfflineSaleRecord;
+    item: InventoryItem;
+    items?: InventoryItem[];
+    movement: StockMovement;
+    movements?: StockMovement[];
+  }> {
     const {
-      productIdOrSkuOrBarcode,
+      productIdOrSkuOrBarcode = '',
+      quantity = 0,
+      items: rawItems,
       transactionType,
-      quantity,
       correctionDirection = 'add',
       paymentMode = 'cash',
       reason = '',
@@ -2485,21 +2493,69 @@ export class FirestoreDataStore {
     if (!['sale', 'return', 'correction'].includes(transactionType)) {
       throw new DataStoreError('Invalid offline transaction type.', 400);
     }
-    if (!Number.isFinite(quantity) || !Number.isInteger(quantity) || quantity <= 0) {
-      throw new DataStoreError('Quantity must be a positive whole number.', 400);
+
+    const inputEntries =
+      Array.isArray(rawItems) && rawItems.length > 0
+        ? rawItems
+        : [{ productIdOrSkuOrBarcode, quantity }];
+
+    if (inputEntries.length === 0) {
+      throw new DataStoreError('Add at least one product to record this transaction.', 400);
     }
-    if (quantity > 100000) {
-      throw new DataStoreError('Quantity exceeds maximum single transaction limit.', 400);
+    if (inputEntries.length > 200) {
+      throw new DataStoreError('Maximum 200 line entries per offline transaction.', 400);
     }
+
+    const mergedByProductId = new Map<string, { prod: Product; quantity: number }>();
+    for (const entry of inputEntries) {
+      const ident = String(entry?.productIdOrSkuOrBarcode || '').trim();
+      const qty = Number(entry?.quantity);
+      if (!ident) {
+        throw new DataStoreError('Each line item must specify a product SKU, barcode, or ID.', 400);
+      }
+      if (!Number.isFinite(qty) || !Number.isInteger(qty) || qty <= 0) {
+        throw new DataStoreError('Quantity for every product must be a positive whole number.', 400);
+      }
+      if (qty > 100000) {
+        throw new DataStoreError('Quantity exceeds maximum single transaction limit.', 400);
+      }
+      const foundProd = await this.findProductByIdentifier(ident);
+      if (!foundProd) {
+        throw new DataStoreError(`Product "${ident}" not found in database.`, 404);
+      }
+      const existingEntry = mergedByProductId.get(foundProd.id);
+      if (existingEntry) {
+        const nextMergedQty = existingEntry.quantity + qty;
+        if (nextMergedQty > 100000) {
+          throw new DataStoreError(
+            `Combined quantity for ${foundProd.name} (${foundProd.sku}) exceeds limit.`,
+            400
+          );
+        }
+        existingEntry.quantity = nextMergedQty;
+      } else {
+        mergedByProductId.set(foundProd.id, { prod: foundProd, quantity: qty });
+      }
+    }
+
+    const mergedLines = Array.from(mergedByProductId.values());
+    if (mergedLines.length > 120) {
+      throw new DataStoreError(
+        'Maximum 120 distinct products allowed per single atomic counter invoice.',
+        400
+      );
+    }
+    if (transactionType !== 'sale' && mergedLines.length > 1) {
+      throw new DataStoreError(
+        'Returns and stock corrections must be recorded one SKU at a time.',
+        400
+      );
+    }
+
     const cleanDiscPct =
       transactionType === 'sale'
         ? roundCurrency(Math.max(0, Math.min(100, Number(discountPercent) || 0)))
         : 0;
-
-    const foundProd = await this.findProductByIdentifier(productIdOrSkuOrBarcode);
-    if (!foundProd) {
-      throw new DataStoreError(`Product "${productIdOrSkuOrBarcode}" not found in database.`, 404);
-    }
 
     const operation =
       transactionType === 'sale'
@@ -2526,12 +2582,17 @@ export class FirestoreDataStore {
       ? `OFF-INV-${formatIstDateCompact()}-${String(Math.floor(1000 + Math.random() * 9000))}`
       : '';
 
-    let out: { saleRecord: OfflineSaleRecord; item: InventoryItem; movement: StockMovement } | null =
-      null;
+    let out: {
+      saleRecord: OfflineSaleRecord;
+      item: InventoryItem;
+      items: InventoryItem[];
+      movement: StockMovement;
+      movements: StockMovement[];
+    } | null = null;
 
     await this.fs.runTransaction(async (tx) => {
-      const prodRef = this.fs.collection('products').doc(foundProd.id);
-      const invRef = this.fs.collection('inventory').doc(foundProd.id);
+      const prodRefs = mergedLines.map((line) => this.fs.collection('products').doc(line.prod.id));
+      const invRefs = mergedLines.map((line) => this.fs.collection('inventory').doc(line.prod.id));
       const refSaleRef = relatedSaleId.trim()
         ? this.fs.collection('offline_sales').doc(relatedSaleId.trim())
         : null;
@@ -2539,16 +2600,14 @@ export class FirestoreDataStore {
         ? this.fs.collection('invoice_number_index').doc(candidateInvoiceNumber.toLowerCase())
         : null;
 
-      const [prodSnap, invSnap, refSaleSnap, invIdxSnap] = await Promise.all([
-        tx.get(prodRef),
-        tx.get(invRef),
+      // Firestore requires ALL tx.get() calls to complete before any writes.
+      const [prodSnaps, invSnaps, refSaleSnap, invIdxSnap] = await Promise.all([
+        Promise.all(prodRefs.map((ref) => tx.get(ref))),
+        Promise.all(invRefs.map((ref) => tx.get(ref))),
         refSaleRef ? tx.get(refSaleRef) : Promise.resolve(null),
         invIdxRef ? tx.get(invIdxRef) : Promise.resolve(null),
       ]);
 
-      if (!prodSnap.exists) {
-        throw new DataStoreError(`Product "${productIdOrSkuOrBarcode}" not found.`, 404);
-      }
       if (refSaleRef && !refSaleSnap?.exists) {
         throw new DataStoreError('Referenced offline sale record not found.', 404);
       }
@@ -2558,114 +2617,206 @@ export class FirestoreDataStore {
           409
         );
       }
+
       const relatedReceipt = refSaleSnap?.data()?.receiptNumber
         ? String(refSaleSnap.data()!.receiptNumber)
         : '';
 
-      const prod = cleanProductFromData(prodSnap.data() || {}, foundProd.id);
-      const existing = buildOrderFromItemInventory(
-        prod,
-        invSnap.exists ? invSnap.data() : undefined
-      );
+      const preparedLines: Array<{
+        prod: Product;
+        prodRef: FirebaseFirestore.DocumentReference;
+        invRef: FirebaseFirestore.DocumentReference;
+        existing: InventoryItem;
+        lineQty: number;
+        newTotal: number;
+        newAvailable: number;
+        nextStatus: Product['availability'];
+      }> = [];
 
-      let newTotal = existing.totalQuantity;
-      if (operation === 'stock_out') {
-        if (quantity > existing.availableQuantity) {
+      // Validate every single product and stock sufficiency before performing any write.
+      for (let i = 0; i < mergedLines.length; i++) {
+        const line = mergedLines[i];
+        const prodSnap = prodSnaps[i];
+        const invSnap = invSnaps[i];
+        if (!prodSnap.exists) {
           throw new DataStoreError(
-            `Insufficient available stock for ${existing.productName} (${existing.sku}). Requested ${quantity}, available ${existing.availableQuantity}.`,
-            400
+            `Product "${line.prod.name}" (${line.prod.sku}) was not found.`,
+            404
           );
         }
-        newTotal = existing.totalQuantity - quantity;
-      } else {
-        newTotal = existing.totalQuantity + quantity;
+
+        const prod = cleanProductFromData(prodSnap.data() || {}, line.prod.id);
+        const existing = buildOrderFromItemInventory(
+          prod,
+          invSnap.exists ? invSnap.data() : undefined
+        );
+
+        let newTotal = existing.totalQuantity;
+        if (operation === 'stock_out') {
+          if (line.quantity > existing.availableQuantity) {
+            throw new DataStoreError(
+              `Insufficient available stock for ${existing.productName} (${existing.sku}). Requested ${line.quantity}, available ${existing.availableQuantity}.`,
+              400
+            );
+          }
+          newTotal = existing.totalQuantity - line.quantity;
+        } else {
+          newTotal = existing.totalQuantity + line.quantity;
+        }
+
+        const newAvailable = Math.max(0, newTotal - existing.reservedQuantity);
+        const nextStatus = computeInventoryStatus(newAvailable, existing.minThreshold);
+
+        preparedLines.push({
+          prod,
+          prodRef: prodRefs[i],
+          invRef: invRefs[i],
+          existing,
+          lineQty: line.quantity,
+          newTotal,
+          newAvailable,
+          nextStatus,
+        });
       }
 
-      const newAvailable = Math.max(0, newTotal - existing.reservedQuantity);
-      const nextStatus = computeInventoryStatus(newAvailable, existing.minThreshold);
       const now = new Date().toISOString();
       const performedBy = adminUsername ? `${adminUsername} (${adminEmail})` : adminEmail;
+      const totalQty = preparedLines.reduce((acc, l) => acc + l.lineQty, 0);
+      const isMulti = preparedLines.length > 1;
+
       const cleanReason =
         reason.trim() ||
         (transactionType === 'sale'
-          ? `Quick Offline Sale (${paymentMode.toUpperCase()})`
+          ? isMulti
+            ? `Quick Offline Sale (${paymentMode.toUpperCase()} · ${preparedLines.length} SKUs)`
+            : `Quick Offline Sale (${paymentMode.toUpperCase()})`
           : transactionType === 'return'
           ? relatedReceipt
             ? `Customer return for ${relatedReceipt}`
             : 'Offline customer return'
-          : `Stock mistake correction (${correctionDirection === 'deduct' ? '-' : '+'}${quantity})`);
+          : `Stock mistake correction (${correctionDirection === 'deduct' ? '-' : '+'}${totalQty})`);
 
-      tx.set(invRef, {
-        productId: prod.id,
-        sku: prod.sku,
-        totalQuantity: newTotal,
-        reservedQuantity: existing.reservedQuantity,
-        availableQuantity: newAvailable,
-        minThreshold: existing.minThreshold,
-        status: nextStatus,
-        lastUpdatedBy: performedBy,
-        updatedAt: now,
-      });
-      tx.update(prodRef, {
-        stockQuantity: newAvailable,
-        availability: nextStatus,
-        updatedAt: now,
-      });
+      const updatedItems: InventoryItem[] = [];
+      const createdMovements: StockMovement[] = [];
+      const lineSnapshots: OfflineSaleLineSnapshot[] = [];
 
-      const movement: StockMovement = {
-        id: `mov-${Date.now()}-${crypto.randomUUID().slice(0, 6)}`,
-        productId: prod.id,
-        sku: prod.sku,
-        productName: prod.name,
-        movementType,
-        quantityDelta: newTotal - existing.totalQuantity,
-        previousTotal: existing.totalQuantity,
-        newTotal,
-        previousAvailable: existing.availableQuantity,
-        newAvailable,
-        reason: cleanReason.slice(0, 300),
-        referenceId: receiptNumber,
-        source: 'offline_sale',
-        performedBy,
-        createdAt: now,
-      };
-      tx.set(this.fs.collection('stock_movements').doc(movement.id), stripUndefined({ ...movement }));
-
-      const unitPriceInr = roundCurrency(Math.max(0, prod.priceInr));
-      const grossInr = roundCurrency(unitPriceInr * quantity);
-      const discountAmountInr =
-        cleanDiscPct > 0 ? roundCurrency((grossInr * cleanDiscPct) / 100) : 0;
-      const subtotalInr =
-        transactionType === 'correction' ? 0 : roundCurrency(Math.max(0, grossInr - discountAmountInr));
+      let totalGrossInr = 0;
+      let totalDiscountAmountInr = 0;
+      let totalSubtotalInr = 0;
+      let totalGstInr = 0;
+      let totalPrevAvailable = 0;
+      let totalNewAvailable = 0;
+      let totalStockDelta = 0;
       const effectiveGstApplied = Boolean(applyGst && transactionType === 'sale');
-      const effectiveGstRate = effectiveGstApplied ? normalizeGstRate(prod.gstRate, 0) : 0;
-      const gstInr =
-        effectiveGstApplied && effectiveGstRate > 0 && transactionType === 'sale'
-          ? roundCurrency((subtotalInr * effectiveGstRate) / 100)
-          : 0;
-      const rawTotal = roundCurrency(subtotalInr + gstInr);
-      const finalTotalInr =
-        transactionType === 'correction' ? 0 : Math.round(rawTotal);
+
+      for (const prep of preparedLines) {
+        const { prod, prodRef, invRef, existing, lineQty, newTotal, newAvailable, nextStatus } = prep;
+
+        tx.set(invRef, {
+          productId: prod.id,
+          sku: prod.sku,
+          totalQuantity: newTotal,
+          reservedQuantity: existing.reservedQuantity,
+          availableQuantity: newAvailable,
+          minThreshold: existing.minThreshold,
+          status: nextStatus,
+          lastUpdatedBy: performedBy,
+          updatedAt: now,
+        });
+        tx.update(prodRef, {
+          stockQuantity: newAvailable,
+          availability: nextStatus,
+          updatedAt: now,
+        });
+
+        const movement: StockMovement = {
+          id: `mov-${Date.now()}-${crypto.randomUUID().slice(0, 6)}`,
+          productId: prod.id,
+          sku: prod.sku,
+          productName: prod.name,
+          movementType,
+          quantityDelta: newTotal - existing.totalQuantity,
+          previousTotal: existing.totalQuantity,
+          newTotal,
+          previousAvailable: existing.availableQuantity,
+          newAvailable,
+          reason: cleanReason.slice(0, 300),
+          referenceId: receiptNumber,
+          source: 'offline_sale',
+          performedBy,
+          createdAt: now,
+        };
+        tx.set(this.fs.collection('stock_movements').doc(movement.id), stripUndefined({ ...movement }));
+
+        updatedItems.push({
+          ...existing,
+          totalQuantity: newTotal,
+          availableQuantity: newAvailable,
+          status: nextStatus,
+          lastUpdatedBy: performedBy,
+          updatedAt: now,
+        });
+        createdMovements.push(movement);
+
+        const unitPriceInr = roundCurrency(Math.max(0, prod.priceInr));
+        const grossInr = roundCurrency(unitPriceInr * lineQty);
+        const lineDiscAmt =
+          cleanDiscPct > 0 ? roundCurrency((grossInr * cleanDiscPct) / 100) : 0;
+        const lineTaxableInr =
+          transactionType === 'correction'
+            ? 0
+            : roundCurrency(Math.max(0, grossInr - lineDiscAmt));
+        const lineGstRate = effectiveGstApplied ? normalizeGstRate(prod.gstRate, 0) : 0;
+        const lineGstInr =
+          effectiveGstApplied && lineGstRate > 0 && transactionType === 'sale'
+            ? roundCurrency((lineTaxableInr * lineGstRate) / 100)
+            : 0;
+
+        totalGrossInr = roundCurrency(totalGrossInr + grossInr);
+        totalDiscountAmountInr = roundCurrency(totalDiscountAmountInr + lineDiscAmt);
+        totalSubtotalInr = roundCurrency(totalSubtotalInr + lineTaxableInr);
+        totalGstInr = roundCurrency(totalGstInr + lineGstInr);
+        totalPrevAvailable += existing.availableQuantity;
+        totalNewAvailable += newAvailable;
+        totalStockDelta += movement.quantityDelta;
+
+        if (transactionType !== 'correction') {
+          lineSnapshots.push({
+            productId: prod.id,
+            sku: prod.sku,
+            hsnCode: prod.hsnCode || undefined,
+            name: prod.name,
+            brand: prod.brand || '-',
+            packagingSize: prod.packagingSize || '1 PK',
+            quantity: lineQty,
+            unitPriceInr,
+            discountPercent: cleanDiscPct,
+            discountAmountInr: lineDiscAmt,
+            taxableAmountInr: lineTaxableInr,
+            gstRate: lineGstRate,
+            gstAmountInr: lineGstInr,
+            lineTotalInr: roundCurrency(lineTaxableInr + lineGstInr),
+          });
+        }
+      }
+
+      const rawTotal = roundCurrency(totalSubtotalInr + totalGstInr);
+      const finalTotalInr = transactionType === 'correction' ? 0 : Math.round(rawTotal);
       const roundOffInr =
         transactionType === 'correction' ? 0 : roundCurrency(finalTotalInr - rawTotal);
 
-      const lineSnapshot: OfflineSaleLineSnapshot = {
-        productId: prod.id,
-        sku: prod.sku,
-        hsnCode: prod.hsnCode || undefined,
-        name: prod.name,
-        brand: prod.brand || '-',
-        packagingSize: prod.packagingSize || '1 PK',
-        quantity,
-        unitPriceInr,
-        discountPercent: cleanDiscPct,
-        discountAmountInr,
-        taxableAmountInr: subtotalInr,
-        gstRate: effectiveGstRate,
-        gstAmountInr: gstInr,
-        lineTotalInr: roundCurrency(subtotalInr + gstInr),
-      };
+      const distinctGstRates = Array.from(
+        new Set(lineSnapshots.filter((l) => l.gstRate > 0).map((l) => l.gstRate))
+      );
+      const summaryGstRate = !effectiveGstApplied
+        ? 0
+        : distinctGstRates.length === 1
+        ? distinctGstRates[0]
+        : totalSubtotalInr > 0
+        ? roundCurrency((totalGstInr / totalSubtotalInr) * 100)
+        : 0;
 
+      const primary = preparedLines[0];
       const saleId = `offsale-${Date.now()}-${crypto.randomUUID().slice(0, 6)}`;
       if (invIdxRef && candidateInvoiceNumber) {
         tx.set(invIdxRef, {
@@ -2675,20 +2826,34 @@ export class FirestoreDataStore {
         });
       }
 
+      const summaryProductName = isMulti
+        ? `${primary.prod.name} + ${preparedLines.length - 1} more item${
+            preparedLines.length - 1 === 1 ? '' : 's'
+          }`
+        : primary.prod.name;
+      const summarySku = isMulti
+        ? `MULTI (${preparedLines.length} SKUs)`
+        : primary.prod.sku;
+      const summaryUnitPrice = isMulti
+        ? totalQty > 0
+          ? roundCurrency(totalGrossInr / totalQty)
+          : 0
+        : roundCurrency(Math.max(0, primary.prod.priceInr));
+
       const saleRecord: OfflineSaleRecord = {
         id: saleId,
         receiptNumber,
         transactionType,
-        productId: prod.id,
-        sku: prod.sku,
-        barcode: prod.barcode,
-        productName: prod.name,
-        unitPriceInr,
-        quantity,
+        productId: primary.prod.id,
+        sku: summarySku,
+        barcode: isMulti ? undefined : primary.prod.barcode,
+        productName: summaryProductName,
+        unitPriceInr: summaryUnitPrice,
+        quantity: totalQty,
         totalAmountInr: transactionType === 'correction' ? 0 : finalTotalInr,
-        previousAvailable: existing.availableQuantity,
-        newAvailable,
-        stockDelta: movement.quantityDelta,
+        previousAvailable: isMulti ? totalPrevAvailable : primary.existing.availableQuantity,
+        newAvailable: isMulti ? totalNewAvailable : primary.newAvailable,
+        stockDelta: totalStockDelta,
         reason: cleanReason.slice(0, 300),
         customerNote: customerNote.trim().slice(0, 160) || undefined,
         paymentMode: transactionType === 'correction' ? 'adjustment' : paymentMode,
@@ -2706,29 +2871,24 @@ export class FirestoreDataStore {
         customerAddress: customerAddress.trim().slice(0, 240) || undefined,
         customerState: customerState.trim().slice(0, 60) || undefined,
         discountPercent: cleanDiscPct,
-        discountAmountInr,
-        subtotalInr,
-        gstRate: effectiveGstRate,
+        discountAmountInr: totalDiscountAmountInr,
+        subtotalInr: totalSubtotalInr,
+        gstRate: summaryGstRate,
         gstApplied: effectiveGstApplied,
-        gstInr,
+        gstInr: totalGstInr,
         roundOffInr,
         finalTotalInr,
-        itemsSnapshot: transactionType === 'correction' ? [] : [lineSnapshot],
+        itemsSnapshot: transactionType === 'correction' ? [] : lineSnapshots,
         createdAt: now,
       };
       tx.set(this.fs.collection('offline_sales').doc(saleRecord.id), stripUndefined({ ...saleRecord }));
 
       out = {
         saleRecord,
-        item: {
-          ...existing,
-          totalQuantity: newTotal,
-          availableQuantity: newAvailable,
-          status: nextStatus,
-          lastUpdatedBy: performedBy,
-          updatedAt: now,
-        },
-        movement,
+        item: updatedItems[0],
+        items: updatedItems,
+        movement: createdMovements[0],
+        movements: createdMovements,
       };
     });
 

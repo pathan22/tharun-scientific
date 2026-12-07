@@ -117,6 +117,8 @@ export function AdminAiStockManager({
     return () => clearTimeout(t);
   }, [cooldownSec]);
 
+  const [busyStatus, setBusyStatus] = useState<string>('Querying live inventory, orders & invoices...');
+
   const sendMessage = async (textToSend: string) => {
     const trimmed = textToSend.trim();
     if (!trimmed || busy || cooldownSec > 0) return;
@@ -130,34 +132,61 @@ export function AdminAiStockManager({
     setMessages((prev) => [...prev, { role: 'user', text: trimmed }]);
     setInput('');
     setBusy(true);
+    setBusyStatus('Querying live inventory, orders & invoices...');
+
+    const attemptAdminChat = async () => {
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 38_000);
+      try {
+        const res = await adminFetch('/api/admin/ai-stock/chat', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          signal: controller.signal,
+          body: JSON.stringify({ message: trimmed, history }),
+        });
+
+        const rawText = await res.text();
+        let data: {
+          reply?: string;
+          pendingProposals?: AiStockProposal[];
+          pendingActions?: AiAdminAction[];
+          referencedInventory?: InventoryItem[];
+          referencedInvoices?: AiInvoiceReference[];
+          referencedOrders?: ReferencedOrderCard[];
+          error?: string;
+          retryAfterSeconds?: number;
+        } = {};
+        try {
+          data = rawText ? (JSON.parse(rawText) as typeof data) : {};
+        } catch {
+          data = { error: `Unexpected server response (HTTP ${res.status}).` };
+        }
+        return { res, data };
+      } finally {
+        clearTimeout(timeoutId);
+      }
+    };
 
     try {
-      const res = await adminFetch('/api/admin/ai-stock/chat', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ message: trimmed, history }),
-      });
+      let attempt = await attemptAdminChat();
+      const isTransientRetryable =
+        !attempt.res.ok &&
+        [502, 503, 504].includes(attempt.res.status) &&
+        !(attempt.data.error || '').toLowerCase().includes('api key');
 
-      const rawText = await res.text();
-      let data: {
-        reply?: string;
-        pendingProposals?: AiStockProposal[];
-        pendingActions?: AiAdminAction[];
-        referencedInventory?: InventoryItem[];
-        referencedInvoices?: AiInvoiceReference[];
-        referencedOrders?: ReferencedOrderCard[];
-        error?: string;
-        retryAfterSeconds?: number;
-      } = {};
-      try {
-        data = rawText ? (JSON.parse(rawText) as typeof data) : {};
-      } catch {
-        data = { error: `Unexpected server response (HTTP ${res.status}).` };
+      if (isTransientRetryable) {
+        setBusyStatus('AI service busy — retrying automatically with backup model...');
+        await new Promise((resolve) => setTimeout(resolve, 900));
+        attempt = await attemptAdminChat();
       }
 
+      const { res, data } = attempt;
       if (!res.ok) {
-        if (res.status === 429) {
-          const waitSec = Math.max(3, Math.min(30, Number(data.retryAfterSeconds) || 5));
+        if (res.status === 429 || res.status === 503 || res.status === 504) {
+          const waitSec = Math.max(
+            2,
+            Math.min(30, Number(data.retryAfterSeconds) || (res.status === 429 ? 5 : 3))
+          );
           setCooldownSec(waitSec);
         }
         throw new Error(data.error || `Tharun AI Assistant request failed (HTTP ${res.status}).`);
@@ -176,11 +205,16 @@ export function AdminAiStockManager({
         },
       ]);
     } catch (err) {
+      const isAbort = err instanceof DOMException && err.name === 'AbortError';
       setMessages((prev) => [
         ...prev,
         {
           role: 'assistant',
-          text: err instanceof Error ? err.message : 'Unable to reach Tharun AI Assistant.',
+          text: isAbort
+            ? 'AI request timed out while waiting for server response. Please click Retry.'
+            : err instanceof Error
+            ? err.message
+            : 'Unable to reach Tharun AI Assistant.',
           isError: true,
           retryPrompt: trimmed,
         },
@@ -770,7 +804,7 @@ export function AdminAiStockManager({
 
           {busy && (
             <div className="inline-block bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl px-4 py-2.5 text-xs text-slate-500 dark:text-slate-400">
-              Querying live catalogue, orders, invoices &amp; inventory...
+              {busyStatus}
             </div>
           )}
         </div>

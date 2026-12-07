@@ -1,8 +1,39 @@
-import { type GenerateContentResponse, GoogleGenAI } from '@google/genai';
+import { type GenerateContentResponse, GoogleGenAI, ThinkingLevel } from '@google/genai';
 
 export const GEMINI_MODEL = 'gemini-4-hydrogen';
 export const GEMINI_FALLBACK_MODEL = 'gemini-3.1-flash-lite';
 export const GEMINI_TEXT_MODELS = [GEMINI_MODEL, GEMINI_FALLBACK_MODEL] as const;
+
+const MODEL_COOLDOWN_MS = 45_000;
+const DEFAULT_CALL_TIMEOUT_MS = 22_000;
+const modelDegradedUntil = new Map<string, number>();
+
+export function markModelDegraded(model: string, durationMs = MODEL_COOLDOWN_MS): void {
+  modelDegradedUntil.set(model, Date.now() + durationMs);
+}
+
+export function clearModelCooldown(model?: string): void {
+  if (model) {
+    modelDegradedUntil.delete(model);
+  } else {
+    modelDegradedUntil.clear();
+  }
+}
+
+export function getOrderedGeminiModels(now = Date.now()): string[] {
+  const healthy: string[] = [];
+  const degraded: string[] = [];
+  for (const model of GEMINI_TEXT_MODELS) {
+    const until = modelDegradedUntil.get(model) || 0;
+    if (until > now) {
+      degraded.push(model);
+    } else {
+      if (until > 0) modelDegradedUntil.delete(model);
+      healthy.push(model);
+    }
+  }
+  return [...healthy, ...degraded];
+}
 
 export function getServerGeminiClient(): GoogleGenAI {
   const apiKey = (process.env.GEMINI_API_KEY || '').trim();
@@ -79,60 +110,120 @@ function isModelUnavailableError(err: unknown): boolean {
   return (
     lower.includes('not_found') ||
     lower.includes('unavailable') ||
+    lower.includes('high demand') ||
     lower.includes('overloaded') ||
     lower.includes('timeout') ||
+    lower.includes('aborted') ||
     lower.includes('econnreset') ||
     lower.includes('fetch failed')
   );
 }
 
+function isAuthOrConfigError(err: unknown): boolean {
+  const status = getErrorStatusCode(err);
+  if (status === 401 || status === 403) return true;
+  const lower = getRawErrorText(err).toLowerCase();
+  return (
+    lower.includes('api_key_invalid') ||
+    lower.includes('api key not valid') ||
+    lower.includes('permission_denied') ||
+    lower.includes('gemini_api_key is not configured')
+  );
+}
+
+async function runWithTimeout<T>(
+  operation: (signal: AbortSignal) => Promise<T>,
+  timeoutMs = DEFAULT_CALL_TIMEOUT_MS
+): Promise<T> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => {
+    controller.abort(new Error(`AI request timed out after ${Math.round(timeoutMs / 1000)}s`));
+  }, timeoutMs);
+  try {
+    return await operation(controller.signal);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function prepareModelRequest(
+  rawReq: Parameters<GoogleGenAI['models']['generateContent']>[0],
+  model: string,
+  abortSignal: AbortSignal
+): Parameters<GoogleGenAI['models']['generateContent']>[0] {
+  const existingConfig = (rawReq.config || {}) as Record<string, unknown>;
+  const hasThinking = 'thinkingConfig' in existingConfig;
+  const nextConfig: Record<string, unknown> = {
+    ...existingConfig,
+    abortSignal: existingConfig.abortSignal || abortSignal,
+  };
+  if (model === GEMINI_MODEL && !hasThinking) {
+    nextConfig.thinkingConfig = { thinkingLevel: ThinkingLevel.LOW };
+  }
+  return {
+    ...rawReq,
+    model,
+    config: nextConfig as Parameters<GoogleGenAI['models']['generateContent']>[0]['config'],
+  };
+}
+
 /**
- * Invokes Gemini `generateContent` starting with primary model (`gemini-4-hydrogen`)
- * and falling back once to `gemini-3.1-flash-lite` on rate-limit/quota (429) or
- * temporary unavailability (404/503), without spamming repeated retries into a 429 limit.
+ * Invokes Gemini `generateContent` using healthy model ordering (`gemini-4-hydrogen`
+ * with low thinking latency, promoting `gemini-3.1-flash-lite` to first-choice during
+ * transient 503/429 high-demand windows) and retries transient failures with short jittered backoff.
  */
 export async function generateContentWithFallback(
   ai: GoogleGenAI,
   buildRequest: (
     model: string
-  ) => Parameters<GoogleGenAI['models']['generateContent']>[0]
+  ) => Parameters<GoogleGenAI['models']['generateContent']>[0],
+  options?: { timeoutMs?: number }
 ): Promise<GenerateContentResponse> {
+  const orderedModels = getOrderedGeminiModels();
+  const timeoutMs = Math.max(5_000, Math.min(45_000, options?.timeoutMs ?? DEFAULT_CALL_TIMEOUT_MS));
   let lastError: unknown;
 
-  for (let idx = 0; idx < GEMINI_TEXT_MODELS.length; idx++) {
-    const model = GEMINI_TEXT_MODELS[idx];
-    const hasNextModel = idx < GEMINI_TEXT_MODELS.length - 1;
+  for (let idx = 0; idx < orderedModels.length; idx++) {
+    const model = orderedModels[idx];
+    const hasNextModel = idx < orderedModels.length - 1;
+    const attemptsForModel = hasNextModel ? 1 : 2;
 
-    try {
-      return await ai.models.generateContent(buildRequest(model));
-    } catch (err) {
-      lastError = err;
-      const is429 = isRateLimitOrQuotaError(err);
-      const isTransientServer = isModelUnavailableError(err);
-
-      // Do not retry non-transient auth/validation errors
-      if (!is429 && !isTransientServer) {
-        throw err;
-      }
-
-      // Immediately switch to the next free-tier model if available
-      if (hasNextModel) {
-        continue;
-      }
-
-      // Only perform a single short wait + retry on the final model when NOT a daily/zero quota exhaustion
-      if (is429) {
-        const retrySec = extractRetryAfterSeconds(err);
-        if (!isDailyOrHardQuotaError(err) && retrySec && retrySec <= 3) {
-          await new Promise((resolve) => setTimeout(resolve, retrySec * 1000 + 150));
-          return await ai.models.generateContent(buildRequest(model));
+    for (let attempt = 1; attempt <= attemptsForModel; attempt++) {
+      try {
+        const res = await runWithTimeout(
+          (signal) => ai.models.generateContent(prepareModelRequest(buildRequest(model), model, signal)),
+          timeoutMs
+        );
+        modelDegradedUntil.delete(model);
+        return res;
+      } catch (err) {
+        lastError = err;
+        if (isAuthOrConfigError(err)) {
+          throw err;
         }
-        throw err;
-      }
+        const is429 = isRateLimitOrQuotaError(err);
+        const isTransient = isModelUnavailableError(err);
 
-      if (isTransientServer) {
-        await new Promise((resolve) => setTimeout(resolve, 750));
-        return await ai.models.generateContent(buildRequest(model));
+        if (!is429 && !isTransient) {
+          throw err;
+        }
+
+        const isHardDaily = is429 && isDailyOrHardQuotaError(err);
+        markModelDegraded(model, isHardDaily ? 120_000 : MODEL_COOLDOWN_MS);
+
+        if (attempt < attemptsForModel) {
+          if (is429) {
+            const retrySec = extractRetryAfterSeconds(err);
+            if (!isHardDaily && retrySec && retrySec <= 4) {
+              await new Promise((resolve) => setTimeout(resolve, retrySec * 1000 + 150));
+              continue;
+            }
+            break;
+          }
+          const jitter = Math.floor(Math.random() * 250);
+          await new Promise((resolve) => setTimeout(resolve, 600 + jitter));
+          continue;
+        }
       }
     }
   }
@@ -141,7 +232,7 @@ export async function generateContentWithFallback(
 }
 
 /**
- * Legacy helper for batch operations (e.g. PDF catalogue parsing).
+ * Helper for batch operations (e.g. PDF catalogue parsing).
  * Avoids retry storms on 429 while still retrying transient 5xx/network glitches.
  */
 export async function callGeminiWithRetry<T>(
@@ -212,6 +303,7 @@ export function formatGeminiHttpError(err: unknown): {
     }
     return {
       status: 429,
+      retryAfterSeconds: 5,
       message: 'AI rate limit or quota reached temporarily. Please wait a moment and try again.',
     };
   }
@@ -235,15 +327,29 @@ export function formatGeminiHttpError(err: unknown): {
       message: 'Configured AI model is currently unavailable. Please contact the store administrator.',
     };
   }
-  if (code === 503 || lower.includes('unavailable') || lower.includes('overloaded')) {
+  if (
+    code === 503 ||
+    lower.includes('unavailable') ||
+    lower.includes('overloaded') ||
+    lower.includes('high demand')
+  ) {
     return {
       status: 503,
+      retryAfterSeconds: 4,
       message: 'AI service is temporarily busy. Please try again in a few seconds.',
     };
   }
-  if (lower.includes('fetch failed') || lower.includes('econnreset') || lower.includes('timeout')) {
+  if (
+    code === 504 ||
+    lower.includes('fetch failed') ||
+    lower.includes('econnreset') ||
+    lower.includes('timeout') ||
+    lower.includes('timed out') ||
+    lower.includes('aborted')
+  ) {
     return {
       status: 504,
+      retryAfterSeconds: 3,
       message: 'Network timeout while contacting the AI service. Please try again.',
     };
   }

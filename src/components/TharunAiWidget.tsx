@@ -33,6 +33,7 @@ export function TharunAiWidget() {
   const [open, setOpen] = useState(false);
   const [input, setInput] = useState('');
   const [busy, setBusy] = useState(false);
+  const [busyStatus, setBusyStatus] = useState<string>('Checking live Tharun Scientific catalogue...');
   const [cooldownSec, setCooldownSec] = useState(0);
   const [messages, setMessages] = useState<ChatMessage[]>([
     {
@@ -72,33 +73,72 @@ export function TharunAiWidget() {
     setMessages((prev) => [...prev, { role: 'user', text: trimmed }]);
     setInput('');
     setBusy(true);
+    setBusyStatus('Checking live Tharun Scientific catalogue...');
 
-    try {
-      const res = await fetch('/api/ai/chat', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          message: trimmed,
-          history: priorHistory,
-        }),
-      });
-
-      const rawText = await res.text();
-      let data: {
+    const attemptChatRequest = async (): Promise<{
+      res: Response;
+      data: {
         reply?: string;
         recommendedProducts?: RecommendedProduct[];
         error?: string;
         retryAfterSeconds?: number;
-      } = {};
+      };
+    }> => {
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 35_000);
       try {
-        data = rawText ? (JSON.parse(rawText) as typeof data) : {};
-      } catch {
-        data = { error: res.ok ? 'Received malformed AI response.' : `Service error (HTTP ${res.status}). Please retry.` };
+        const res = await fetch('/api/ai/chat', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          signal: controller.signal,
+          body: JSON.stringify({
+            message: trimmed,
+            history: priorHistory,
+          }),
+        });
+        const rawText = await res.text();
+        let data: {
+          reply?: string;
+          recommendedProducts?: RecommendedProduct[];
+          error?: string;
+          retryAfterSeconds?: number;
+        } = {};
+        try {
+          data = rawText ? (JSON.parse(rawText) as typeof data) : {};
+        } catch {
+          data = {
+            error: res.ok
+              ? 'Received malformed AI response.'
+              : `Service error (HTTP ${res.status}). Please retry.`,
+          };
+        }
+        return { res, data };
+      } finally {
+        clearTimeout(timeoutId);
+      }
+    };
+
+    try {
+      let attempt = await attemptChatRequest();
+      const isTransientRetryable =
+        !attempt.res.ok &&
+        [502, 503, 504].includes(attempt.res.status) &&
+        !(attempt.data.error || '').toLowerCase().includes('api key') &&
+        !(attempt.data.error || '').toLowerCase().includes('disabled');
+
+      if (isTransientRetryable) {
+        setBusyStatus('AI high demand detected — switching to backup capacity...');
+        await new Promise((resolve) => setTimeout(resolve, 900));
+        attempt = await attemptChatRequest();
       }
 
+      const { res, data } = attempt;
       if (!res.ok) {
-        if (res.status === 429) {
-          const waitSec = Math.max(3, Math.min(30, Number(data.retryAfterSeconds) || 5));
+        if (res.status === 429 || res.status === 503 || res.status === 504) {
+          const waitSec = Math.max(
+            2,
+            Math.min(30, Number(data.retryAfterSeconds) || (res.status === 429 ? 5 : 3))
+          );
           setCooldownSec(waitSec);
         }
         throw new Error(data.error || `Assistant service unavailable (HTTP ${res.status}).`);
@@ -113,14 +153,16 @@ export function TharunAiWidget() {
         },
       ]);
     } catch (err) {
+      const isAbort = err instanceof DOMException && err.name === 'AbortError';
       setMessages((prev) => [
         ...prev,
         {
           role: 'assistant',
-          text:
-            err instanceof Error
-              ? err.message
-              : 'Unable to reach Tharun AI Assistant right now.',
+          text: isAbort
+            ? 'AI request timed out while waiting for response. Please tap Retry.'
+            : err instanceof Error
+            ? err.message
+            : 'Unable to reach Tharun AI Assistant right now.',
           isError: true,
           retryPrompt: trimmed,
         },
@@ -236,7 +278,7 @@ export function TharunAiWidget() {
 
             {busy && (
               <div className="text-xs text-slate-500 dark:text-slate-400 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl px-3.5 py-2.5 inline-block">
-                Checking live Tharun Scientific catalogue...
+                {busyStatus}
               </div>
             )}
           </div>

@@ -647,7 +647,10 @@ export async function runAdminAiStockChat(params: {
             continue;
           }
           if (q) {
-            const hay = `${s.invoiceNumber || ''} ${s.receiptNumber} ${s.productName} ${s.sku} ${s.customerName || ''} ${s.customerPhone || ''}`.toLowerCase();
+            const snapshotText = (s.itemsSnapshot || [])
+              .map((line) => `${line.name} ${line.sku}`)
+              .join(' ');
+            const hay = `${s.invoiceNumber || ''} ${s.receiptNumber} ${s.productName} ${s.sku} ${snapshotText} ${s.customerName || ''} ${s.customerPhone || ''}`.toLowerCase();
             if (!hay.includes(q)) continue;
           }
           const ref = formatOfflineInvoiceRef(s);
