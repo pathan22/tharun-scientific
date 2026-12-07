@@ -1659,7 +1659,13 @@ async function startServer() {
       }
 
       try {
-        const result = await handleGoogleDriveOAuthCallback({ code, state });
+        const forwardedProto = (req.headers['x-forwarded-proto'] as string | undefined)
+          ?.split(',')[0]
+          ?.trim();
+        const proto = forwardedProto || req.protocol;
+        const host = req.get('host');
+        const reqOrigin = host ? `${proto}://${host}` : undefined;
+        const result = await handleGoogleDriveOAuthCallback({ code, state, reqOrigin });
         await getDataStore().insertAuditLog({
           id: `aud-${Date.now()}-${crypto.randomUUID().slice(0, 6)}`,
           actorEmail: result.connectedEmail,

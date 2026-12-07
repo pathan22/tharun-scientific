@@ -32,8 +32,29 @@ export interface R2TransportClient {
   send(command: unknown): Promise<unknown>;
 }
 
+function cleanEnvValue(raw: string | undefined): string {
+  const trimmed = (raw || '').trim();
+  if (
+    (trimmed.startsWith('"') && trimmed.endsWith('"')) ||
+    (trimmed.startsWith("'") && trimmed.endsWith("'"))
+  ) {
+    return trimmed.slice(1, -1).trim();
+  }
+  return trimmed;
+}
+
+function normalizeR2AccountId(raw: string | undefined): string {
+  let val = cleanEnvValue(raw);
+  val = val.replace(/^https?:\/\//i, '').replace(/\/.*$/, '');
+  const r2SuffixMatch = val.match(/^([a-zA-Z0-9_-]+)\.r2\.cloudflarestorage\.com$/i);
+  if (r2SuffixMatch) {
+    val = r2SuffixMatch[1];
+  }
+  return val.trim();
+}
+
 export function getR2Config(): R2Config {
-  const rawBaseInput = (process.env.R2_PUBLIC_BASE_URL || '').trim().replace(/\/+$/, '');
+  const rawBaseInput = cleanEnvValue(process.env.R2_PUBLIC_BASE_URL).replace(/\/+$/, '');
   const rawBaseUrl =
     rawBaseInput && !/^https?:\/\//i.test(rawBaseInput)
       ? `https://${rawBaseInput}`
@@ -44,12 +65,12 @@ export function getR2Config(): R2Config {
     : 300;
 
   return {
-    accountId: (process.env.R2_ACCOUNT_ID || '').trim(),
-    accessKeyId: (process.env.R2_ACCESS_KEY_ID || '').trim(),
-    secretAccessKey: (process.env.R2_SECRET_ACCESS_KEY || '').trim(),
-    publicBucket: (process.env.R2_PUBLIC_BUCKET || '').trim(),
+    accountId: normalizeR2AccountId(process.env.R2_ACCOUNT_ID),
+    accessKeyId: cleanEnvValue(process.env.R2_ACCESS_KEY_ID),
+    secretAccessKey: cleanEnvValue(process.env.R2_SECRET_ACCESS_KEY),
+    publicBucket: cleanEnvValue(process.env.R2_PUBLIC_BUCKET),
     publicBaseUrl: rawBaseUrl,
-    privateBucket: (process.env.R2_PRIVATE_BUCKET || '').trim(),
+    privateBucket: cleanEnvValue(process.env.R2_PRIVATE_BUCKET),
     signedUrlTtlSeconds,
   };
 }
@@ -353,6 +374,34 @@ export async function listR2BucketObjects(
   return items;
 }
 
+function formatR2ProbeError(err: unknown, bucketType: 'public' | 'private', bucketName: string): string {
+  const anyErr = err as {
+    name?: string;
+    message?: string;
+    Code?: string;
+    code?: string;
+    $metadata?: { httpStatusCode?: number };
+  };
+  const status = anyErr?.$metadata?.httpStatusCode;
+  const code = anyErr?.Code || anyErr?.code || (anyErr?.name && anyErr.name !== 'Error' && anyErr.name !== 'Unknown' ? anyErr.name : '');
+  const rawMessage = err instanceof Error ? err.message : String(err || '');
+
+  if (rawMessage && rawMessage !== 'UnknownError') {
+    return status ? `${rawMessage} (HTTP ${status})` : rawMessage;
+  }
+
+  if (status === 403 || code === 'AccessDenied' || code === 'InvalidAccessKeyId' || code === 'SignatureDoesNotMatch') {
+    return `R2 access denied for bucket "${bucketName}" (HTTP ${status || 403}${code ? `, ${code}` : ''}). Verify R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY, R2_ACCOUNT_ID, and Object Read & Write token permissions.`;
+  }
+  if (status === 404 || code === 'NoSuchBucket') {
+    return `R2 ${bucketType} bucket "${bucketName}" was not found (HTTP 404). Verify the exact bucket name in Cloudflare R2.`;
+  }
+  if (status) {
+    return `R2 ${bucketType} bucket "${bucketName}" returned HTTP ${status}${code ? ` (${code})` : ''}. Verify R2_ACCOUNT_ID and API token credentials.`;
+  }
+  return `Unable to access R2 ${bucketType} bucket "${bucketName}" (${code || 'UnknownError'}).`;
+}
+
 export async function checkR2BucketHealth(
   bucketType: 'public' | 'private'
 ): Promise<StorageBucketStats> {
@@ -376,22 +425,40 @@ export async function checkR2BucketHealth(
 
   try {
     const client = getS3Client();
-    await Promise.race([
-      client.send(new HeadBucketCommand({ Bucket: bucketName })),
-      new Promise<never>((_, reject) =>
-        setTimeout(() => reject(new Error('R2 HeadBucket probe timed out after 5s')), 5000)
-      ),
-    ]);
+    let headError: unknown = null;
+    try {
+      await Promise.race([
+        client.send(new HeadBucketCommand({ Bucket: bucketName })),
+        new Promise<never>((_, reject) =>
+          setTimeout(() => reject(new Error('R2 HeadBucket probe timed out after 5s')), 5000)
+        ),
+      ]);
+    } catch (err) {
+      headError = err;
+    }
 
-    const objects = await listR2BucketObjects(bucketType);
-    const totalBytes = objects.reduce((acc, o) => acc + o.sizeBytes, 0);
-    return {
-      bucketName,
-      configured: true,
-      accessible: true,
-      objectCount: objects.length,
-      totalBytes,
-    };
+    // Also run ListObjectsV2: it works with bucket-scoped R2 Object Read & Write tokens
+    // even when HeadBucket returns 403/UnknownError, and surfaces detailed S3 XML errors if invalid.
+    try {
+      const objects = await Promise.race([
+        listR2BucketObjects(bucketType),
+        new Promise<never>((_, reject) =>
+          setTimeout(() => reject(new Error('R2 ListObjectsV2 probe timed out after 8s')), 8000)
+        ),
+      ]);
+      const totalBytes = objects.reduce((acc, o) => acc + o.sizeBytes, 0);
+      return {
+        bucketName,
+        configured: true,
+        accessible: true,
+        objectCount: objects.length,
+        totalBytes,
+      };
+    } catch (listErr) {
+      throw headError && (!(listErr instanceof Error) || listErr.message === 'UnknownError')
+        ? headError
+        : listErr;
+    }
   } catch (err) {
     return {
       bucketName,
@@ -399,7 +466,7 @@ export async function checkR2BucketHealth(
       accessible: false,
       objectCount: 0,
       totalBytes: 0,
-      error: err instanceof Error ? err.message : `Unable to access R2 ${bucketType} bucket.`,
+      error: formatR2ProbeError(err, bucketType, bucketName),
     };
   }
 }

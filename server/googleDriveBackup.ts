@@ -115,13 +115,17 @@ export function setDriveClientFactoryForTesting(
   retryBaseDelayMs = options?.retryBaseDelayMs ?? 600;
 }
 
-export function isGoogleDriveOAuthConfigured(): boolean {
+export function isGoogleDriveOAuthConfigured(redirectFallback?: string): boolean {
   if (testOAuthAdapterOverride) return true;
-  return Boolean(
+  const hasClient = Boolean(
     (process.env.GOOGLE_DRIVE_CLIENT_ID || '').trim() &&
-      (process.env.GOOGLE_DRIVE_CLIENT_SECRET || '').trim() &&
-      (process.env.GOOGLE_DRIVE_REDIRECT_URI || '').trim()
+      (process.env.GOOGLE_DRIVE_CLIENT_SECRET || '').trim()
   );
+  if (!hasClient) return false;
+  if (redirectFallback === undefined) {
+    return true;
+  }
+  return Boolean((process.env.GOOGLE_DRIVE_REDIRECT_URI || redirectFallback || '').trim());
 }
 
 export function isEncryptionKeyConfigured(): boolean {
@@ -226,7 +230,7 @@ export async function withRetryBackoff<T>(
   throw lastError;
 }
 
-function createGoogleOAuthClient(redirectOverride?: string) {
+function createGoogleOAuthClient(redirectOverride?: string, requireRedirect = true) {
   const clientId = (process.env.GOOGLE_DRIVE_CLIENT_ID || '').trim();
   const clientSecret = (process.env.GOOGLE_DRIVE_CLIENT_SECRET || '').trim();
   const redirectUri = (
@@ -234,13 +238,13 @@ function createGoogleOAuthClient(redirectOverride?: string) {
     redirectOverride ||
     ''
   ).trim();
-  if (!clientId || !clientSecret || !redirectUri) {
+  if (!clientId || !clientSecret || (requireRedirect && !redirectUri)) {
     throw new DataStoreError(
-      'Google Drive OAuth is not configured (set GOOGLE_DRIVE_CLIENT_ID, GOOGLE_DRIVE_CLIENT_SECRET, GOOGLE_DRIVE_REDIRECT_URI).',
+      'Google Drive OAuth is not configured (set GOOGLE_DRIVE_CLIENT_ID, GOOGLE_DRIVE_CLIENT_SECRET, and GOOGLE_DRIVE_REDIRECT_URI).',
       503
     );
   }
-  return new google.auth.OAuth2(clientId, clientSecret, redirectUri);
+  return new google.auth.OAuth2(clientId, clientSecret, redirectUri || undefined);
 }
 
 function createRealDriveAdapter(oauth2Client: InstanceType<typeof google.auth.OAuth2>): DriveTransportAdapter {
@@ -466,7 +470,7 @@ function getOAuthAdapter(redirectOverride?: string): OAuthExchangeAdapter {
 
     async revokeToken(token: string) {
       try {
-        const oauth2 = createGoogleOAuthClient(redirectOverride);
+        const oauth2 = createGoogleOAuthClient(redirectOverride, false);
         await oauth2.revokeToken(token);
       } catch {
         // Best-effort revocation
@@ -474,7 +478,7 @@ function getOAuthAdapter(redirectOverride?: string): OAuthExchangeAdapter {
     },
 
     createDriveAdapter(refreshToken: string) {
-      const oauth2 = createGoogleOAuthClient(redirectOverride);
+      const oauth2 = createGoogleOAuthClient(redirectOverride, false);
       oauth2.setCredentials({ refresh_token: refreshToken });
       return createRealDriveAdapter(oauth2);
     },
@@ -489,9 +493,9 @@ export async function createGoogleDriveAuthUrl(
     ? `${reqOrigin.replace(/\/+$/, '')}/api/admin/backups/google-drive/callback`
     : undefined;
   const adapter = getOAuthAdapter(redirectFallback);
-  if (!testOAuthAdapterOverride && !isGoogleDriveOAuthConfigured()) {
+  if (!testOAuthAdapterOverride && !isGoogleDriveOAuthConfigured(redirectFallback)) {
     throw new DataStoreError(
-      'Google Drive OAuth environment variables (GOOGLE_DRIVE_CLIENT_ID, GOOGLE_DRIVE_CLIENT_SECRET, GOOGLE_DRIVE_REDIRECT_URI) are not configured.',
+      'Google Drive OAuth environment variables (GOOGLE_DRIVE_CLIENT_ID and GOOGLE_DRIVE_CLIENT_SECRET) are not configured.',
       503
     );
   }
@@ -533,6 +537,7 @@ async function ensureFolder(
 export async function handleGoogleDriveOAuthCallback(params: {
   code: string;
   state: string;
+  reqOrigin?: string;
 }): Promise<{
   connectedEmail: string;
   rootFolderId: string;
@@ -569,7 +574,10 @@ export async function handleGoogleDriveOAuthCallback(params: {
     );
   }
 
-  const adapter = getOAuthAdapter();
+  const redirectFallback = params.reqOrigin
+    ? `${params.reqOrigin.replace(/\/+$/, '')}/api/admin/backups/google-drive/callback`
+    : undefined;
+  const adapter = getOAuthAdapter(redirectFallback);
   const tokens = await adapter.exchangeCode(params.code);
   const userInfo = await adapter.getVerifiedUserEmail(tokens);
 
