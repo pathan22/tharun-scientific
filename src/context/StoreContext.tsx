@@ -150,6 +150,7 @@ interface AdminAuthState {
   adminEmail?: string;
   adminUsername?: string;
   loading: boolean;
+  error?: string;
 }
 
 interface StoreContextValue {
@@ -371,12 +372,24 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
           adminEmail: data.adminEmail,
           adminUsername: data.adminUsername,
           loading: false,
+          error: undefined,
         });
       } else {
-        setAdminAuth((prev) => ({ ...prev, loading: false }));
+        let errorMsg = `Unable to check administrator status (HTTP ${res.status}).`;
+        try {
+          const errData = (await res.json()) as { error?: string };
+          if (errData?.error) errorMsg = errData.error;
+        } catch {
+          // ignore non-JSON error body
+        }
+        setAdminAuth((prev) => ({ ...prev, loading: false, error: errorMsg }));
       }
     } catch {
-      setAdminAuth((prev) => ({ ...prev, loading: false }));
+      setAdminAuth((prev) => ({
+        ...prev,
+        loading: false,
+        error: 'Unable to reach backend server to check administrator status.',
+      }));
     }
   }, [adminToken]);
 
@@ -390,6 +403,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       adminEmail: email,
       adminUsername: username !== undefined ? username : prev.adminUsername,
       loading: false,
+      error: undefined,
     }));
   }, []);
 
@@ -470,58 +484,59 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     }
     try {
       const idToken = await current.getIdToken(Boolean(options?.forceTokenRefresh));
+
+      if (current.email) {
+        try {
+          const syncedProfile = await ensureUserProfile(
+            current.uid,
+            current.displayName || current.email.split('@')[0] || 'Customer',
+            current.email
+          );
+          setProfile(syncedProfile);
+        } catch (profErr) {
+          console.warn('Customer profile sync deferred:', profErr);
+        }
+      }
+
       if (current.emailVerified) {
-        const prof = await ensureUserProfile(
-          current.uid,
-          current.displayName || 'Customer',
-          current.email || ''
-        );
-        setProfile(prof);
-        await fetch('/api/customers/sync', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${idToken}`,
-            'X-Requested-With': 'XMLHttpRequest',
-          },
-          body: JSON.stringify({
-            displayName: prof.displayName,
-            phone: prof.phone || '',
-            institutionName: prof.institutionName || '',
-            gstNumber: prof.gstNumber || '',
-          }),
-        });
-        const [addrs, ordRes] = await Promise.all([
+        const [addrsResult, ordResResult] = await Promise.allSettled([
           fetchUserAddresses(current.uid),
           fetch('/api/orders/mine', {
             headers: { Authorization: `Bearer ${idToken}` },
           }),
         ]);
-        setAddresses(addrs);
-        if (ordRes.ok) {
-          const ordData = (await ordRes.json()) as { orders: Order[] };
+        if (addrsResult.status === 'fulfilled') {
+          setAddresses(addrsResult.value);
+        }
+        if (ordResResult.status === 'fulfilled' && ordResResult.value.ok) {
+          const ordData = (await ordResResult.value.json()) as { orders: Order[] };
           setOrders(ordData.orders || []);
         }
       }
-      const cloudCart = await fetchUserCart(current.uid);
-      const guestCart = readGuestCart();
-      if (guestCart.length > 0) {
-        const merged = new Map<string, CartItem>();
-        cloudCart.forEach((item) => merged.set(item.productId, item));
-        for (const g of guestCart) {
-          const existing = merged.get(g.productId);
-          const nextQty = Math.min(99, (existing?.quantity || 0) + g.quantity);
-          merged.set(g.productId, {
-            productId: g.productId,
-            quantity: nextQty,
-            updatedAt: new Date().toISOString(),
-          });
-          await setUserCartItem(current.uid, g.productId, nextQty);
+
+      try {
+        const cloudCart = await fetchUserCart(current.uid);
+        const guestCart = readGuestCart();
+        if (guestCart.length > 0) {
+          const merged = new Map<string, CartItem>();
+          cloudCart.forEach((item) => merged.set(item.productId, item));
+          for (const g of guestCart) {
+            const existing = merged.get(g.productId);
+            const nextQty = Math.min(99, (existing?.quantity || 0) + g.quantity);
+            merged.set(g.productId, {
+              productId: g.productId,
+              quantity: nextQty,
+              updatedAt: new Date().toISOString(),
+            });
+            await setUserCartItem(current.uid, g.productId, nextQty);
+          }
+          writeGuestCart([]);
+          setCart(Array.from(merged.values()));
+        } else {
+          setCart(cloudCart);
         }
-        writeGuestCart([]);
-        setCart(Array.from(merged.values()));
-      } else {
-        setCart(cloudCart);
+      } catch (cartErr) {
+        console.warn('Failed to sync cloud cart:', cartErr);
       }
     } catch (err) {
       console.error('Failed to sync account data:', err);
@@ -590,6 +605,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
           await updateProfile(cred.user, { displayName: name.trim() });
         }
         await sendEmailVerification(cred.user);
+        await refreshAccountData({ forceTokenRefresh: true });
         showToast(
           'Account created. Please check your inbox to verify your email before placing orders.',
           'info'
@@ -598,7 +614,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         throw new Error(formatFirebaseAuthError(err, 'Registration failed.'));
       }
     },
-    [showToast]
+    [refreshAccountData, showToast]
   );
 
   const resetPassword = useCallback(

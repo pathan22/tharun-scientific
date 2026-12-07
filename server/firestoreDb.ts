@@ -12,6 +12,7 @@ import type {
   AvailabilityStatus,
   BackupLogEntry,
   Banner,
+  CartItem,
   CatalogueDocumentRecord,
   Category,
   CustomerEnquiry,
@@ -26,6 +27,7 @@ import type {
   OrderStatus,
   Product,
   Review,
+  SavedAddress,
   StockImportPreviewRow,
   StockMovement,
   StockMovementSource,
@@ -1240,6 +1242,132 @@ export class FirestoreDataStore {
       },
       { merge: true }
     );
+  }
+
+  async updateCustomerProfileFields(
+    uid: string,
+    updates: {
+      displayName: string;
+      email: string;
+      phone?: string;
+      institutionName?: string;
+      gstNumber?: string;
+    }
+  ): Promise<UserProfile> {
+    const ref = this.fs.collection('users').doc(uid);
+    const now = new Date().toISOString();
+    return this.fs.runTransaction(async (tx) => {
+      const snap = await tx.get(ref);
+      const prev = snap.exists ? snap.data() || {} : {};
+      const nextProfile: UserProfile = {
+        uid,
+        displayName: updates.displayName.trim() || String(prev.displayName || 'Customer'),
+        email: updates.email.trim() || String(prev.email || ''),
+        phone: (updates.phone ?? '').trim() || undefined,
+        institutionName: (updates.institutionName ?? '').trim() || undefined,
+        gstNumber: (updates.gstNumber ?? '').trim() || undefined,
+        isDisabled: Boolean(prev.isDisabled),
+        createdAt: String(prev.createdAt || now),
+        updatedAt: now,
+      };
+      tx.set(
+        ref,
+        {
+          uid: nextProfile.uid,
+          displayName: nextProfile.displayName,
+          email: nextProfile.email,
+          phone: nextProfile.phone ?? '',
+          institutionName: nextProfile.institutionName ?? '',
+          gstNumber: nextProfile.gstNumber ?? '',
+          isDisabled: nextProfile.isDisabled,
+          createdAt: nextProfile.createdAt,
+          updatedAt: nextProfile.updatedAt,
+        },
+        { merge: true }
+      );
+      return nextProfile;
+    });
+  }
+
+  async listUserAddresses(uid: string): Promise<SavedAddress[]> {
+    const snap = await this.fs.collection('users').doc(uid).collection('addresses').get();
+    return snap.docs
+      .map((d) => {
+        const r = d.data();
+        return {
+          id: String(r.id || d.id),
+          userId: String(r.userId || uid),
+          label: String(r.label || ''),
+          recipientName: String(r.recipientName || ''),
+          phone: String(r.phone || ''),
+          line1: String(r.line1 || ''),
+          line2: r.line2 ? String(r.line2) : undefined,
+          city: String(r.city || ''),
+          state: String(r.state || ''),
+          pinCode: String(r.pinCode || ''),
+          isDefault: Boolean(r.isDefault),
+          createdAt: String(r.createdAt || ''),
+        } as SavedAddress;
+      })
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  }
+
+  async saveUserAddress(uid: string, address: SavedAddress): Promise<SavedAddress> {
+    const cleanId = address.id.replace(/[^a-zA-Z0-9_-]/g, '-').slice(0, 64) || `addr-${Date.now()}`;
+    const record: SavedAddress = {
+      ...address,
+      id: cleanId,
+      userId: uid,
+      createdAt: address.createdAt || new Date().toISOString(),
+    };
+    await this.fs
+      .collection('users')
+      .doc(uid)
+      .collection('addresses')
+      .doc(cleanId)
+      .set(stripUndefined({ ...record }));
+    return record;
+  }
+
+  async deleteUserAddress(uid: string, addressId: string): Promise<void> {
+    const cleanId = addressId.replace(/[^a-zA-Z0-9_-]/g, '-');
+    if (!cleanId) return;
+    await this.fs.collection('users').doc(uid).collection('addresses').doc(cleanId).delete();
+  }
+
+  async listUserCart(uid: string): Promise<CartItem[]> {
+    const snap = await this.fs.collection('users').doc(uid).collection('cart').get();
+    return snap.docs.map((d) => {
+      const r = d.data();
+      return {
+        productId: String(r.productId || d.id),
+        quantity: Math.max(1, Math.floor(Number(r.quantity) || 1)),
+        updatedAt: String(r.updatedAt || ''),
+      } as CartItem;
+    });
+  }
+
+  async setUserCartItem(uid: string, productId: string, quantity: number): Promise<void> {
+    const cleanProdId = productId.replace(/[^a-zA-Z0-9_-]/g, '-');
+    if (!cleanProdId) return;
+    const ref = this.fs.collection('users').doc(uid).collection('cart').doc(cleanProdId);
+    if (quantity <= 0) {
+      await ref.delete();
+      return;
+    }
+    await ref.set({
+      productId: cleanProdId,
+      quantity: Math.min(999, Math.max(1, Math.floor(quantity))),
+      updatedAt: new Date().toISOString(),
+    });
+  }
+
+  async clearUserCart(uid: string): Promise<void> {
+    const snap = await this.fs.collection('users').doc(uid).collection('cart').get();
+    if (snap.empty) return;
+    const batch = this.fs.batch();
+    snap.docs.forEach((d) => batch.delete(d.ref));
+    await batch.commit();
   }
 
   // ---- Orders & Invoices ----

@@ -29,6 +29,7 @@ import type {
   AuditLogEntry,
   BackupLogEntry,
   Banner,
+  CartItem,
   Category,
   CustomerEnquiry,
   InventoryItem,
@@ -41,6 +42,7 @@ import type {
   OrderStatus,
   Product,
   Review,
+  SavedAddress,
   StockImportPreviewRow,
   StockMovement,
   StockMovementSource,
@@ -109,6 +111,13 @@ export type AppDataStore = Pick<
   | 'upsertCustomerRow'
   | 'listCustomers'
   | 'setCustomerDisabled'
+  | 'updateCustomerProfileFields'
+  | 'listUserAddresses'
+  | 'saveUserAddress'
+  | 'deleteUserAddress'
+  | 'listUserCart'
+  | 'setUserCartItem'
+  | 'clearUserCart'
   | 'isInvoiceNumberTaken'
   | 'listInvoiceAuditLogs'
   | 'insertInvoiceAuditLog'
@@ -184,6 +193,19 @@ class SqlitePreviewFallbackStore implements AppDataStore {
       CREATE TABLE IF NOT EXISTS backup_oauth_states (
         nonce TEXT PRIMARY KEY,
         jsonPayload TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS customer_addresses (
+        id TEXT PRIMARY KEY,
+        userId TEXT NOT NULL,
+        createdAt TEXT NOT NULL,
+        jsonPayload TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS customer_cart (
+        userId TEXT NOT NULL,
+        productId TEXT NOT NULL,
+        quantity INTEGER NOT NULL,
+        updatedAt TEXT NOT NULL,
+        PRIMARY KEY (userId, productId)
       );
     `);
     this.extraTablesInitialized = true;
@@ -396,6 +418,122 @@ class SqlitePreviewFallbackStore implements AppDataStore {
 
   async setCustomerDisabled(uid: string, disabled: boolean): Promise<void> {
     legacyDb.setCustomerDisabled(uid, disabled);
+  }
+
+  async updateCustomerProfileFields(
+    uid: string,
+    updates: {
+      displayName: string;
+      email: string;
+      phone?: string;
+      institutionName?: string;
+      gstNumber?: string;
+    }
+  ): Promise<UserProfile> {
+    const prev = await this.getCustomerByUid(uid);
+    const now = new Date().toISOString();
+    const nextProfile: UserProfile = {
+      uid,
+      displayName: updates.displayName.trim() || prev?.displayName || 'Customer',
+      email: updates.email.trim() || prev?.email || '',
+      phone: (updates.phone ?? '').trim() || undefined,
+      institutionName: (updates.institutionName ?? '').trim() || undefined,
+      gstNumber: (updates.gstNumber ?? '').trim() || undefined,
+      isDisabled: Boolean(prev?.isDisabled),
+      createdAt: prev?.createdAt || now,
+      updatedAt: now,
+    };
+    legacyDb.db
+      .prepare(
+        `INSERT INTO customers (uid, displayName, email, phone, institutionName, gstNumber, isDisabled, createdAt, updatedAt)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(uid) DO UPDATE SET
+           displayName = excluded.displayName,
+           email = excluded.email,
+           phone = excluded.phone,
+           institutionName = excluded.institutionName,
+           gstNumber = excluded.gstNumber,
+           updatedAt = excluded.updatedAt`
+      )
+      .run(
+        nextProfile.uid,
+        nextProfile.displayName,
+        nextProfile.email,
+        nextProfile.phone || '',
+        nextProfile.institutionName || '',
+        nextProfile.gstNumber || '',
+        nextProfile.isDisabled ? 1 : 0,
+        nextProfile.createdAt,
+        nextProfile.updatedAt
+      );
+    return nextProfile;
+  }
+
+  async listUserAddresses(uid: string): Promise<SavedAddress[]> {
+    this.ensureExtraTables();
+    const rows = legacyDb.db
+      .prepare('SELECT jsonPayload FROM customer_addresses WHERE userId = ? ORDER BY createdAt DESC')
+      .all(uid) as Array<{ jsonPayload: string }>;
+    return rows.map((r) => JSON.parse(r.jsonPayload) as SavedAddress);
+  }
+
+  async saveUserAddress(uid: string, address: SavedAddress): Promise<SavedAddress> {
+    this.ensureExtraTables();
+    const cleanId = address.id.replace(/[^a-zA-Z0-9_-]/g, '-').slice(0, 64) || `addr-${Date.now()}`;
+    const record: SavedAddress = {
+      ...address,
+      id: cleanId,
+      userId: uid,
+      createdAt: address.createdAt || new Date().toISOString(),
+    };
+    legacyDb.db
+      .prepare(
+        'INSERT OR REPLACE INTO customer_addresses (id, userId, createdAt, jsonPayload) VALUES (?, ?, ?, ?)'
+      )
+      .run(cleanId, uid, record.createdAt, JSON.stringify(record));
+    return record;
+  }
+
+  async deleteUserAddress(uid: string, addressId: string): Promise<void> {
+    this.ensureExtraTables();
+    const cleanId = addressId.replace(/[^a-zA-Z0-9_-]/g, '-');
+    legacyDb.db
+      .prepare('DELETE FROM customer_addresses WHERE id = ? AND userId = ?')
+      .run(cleanId, uid);
+  }
+
+  async listUserCart(uid: string): Promise<CartItem[]> {
+    this.ensureExtraTables();
+    const rows = legacyDb.db
+      .prepare('SELECT productId, quantity, updatedAt FROM customer_cart WHERE userId = ?')
+      .all(uid) as Array<{ productId: string; quantity: number; updatedAt: string }>;
+    return rows.map((r) => ({
+      productId: String(r.productId),
+      quantity: Math.max(1, Number(r.quantity) || 1),
+      updatedAt: String(r.updatedAt),
+    }));
+  }
+
+  async setUserCartItem(uid: string, productId: string, quantity: number): Promise<void> {
+    this.ensureExtraTables();
+    const cleanProdId = productId.replace(/[^a-zA-Z0-9_-]/g, '-');
+    if (!cleanProdId) return;
+    if (quantity <= 0) {
+      legacyDb.db
+        .prepare('DELETE FROM customer_cart WHERE userId = ? AND productId = ?')
+        .run(uid, cleanProdId);
+      return;
+    }
+    legacyDb.db
+      .prepare(
+        'INSERT OR REPLACE INTO customer_cart (userId, productId, quantity, updatedAt) VALUES (?, ?, ?, ?)'
+      )
+      .run(uid, cleanProdId, Math.min(999, Math.max(1, Math.floor(quantity))), new Date().toISOString());
+  }
+
+  async clearUserCart(uid: string): Promise<void> {
+    this.ensureExtraTables();
+    legacyDb.db.prepare('DELETE FROM customer_cart WHERE userId = ?').run(uid);
   }
 
   async isInvoiceNumberTaken(invoiceNumber: string, excludeOrderId?: string): Promise<boolean> {

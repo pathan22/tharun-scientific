@@ -21,6 +21,7 @@ import {
   getConfiguredDatabaseId,
   getConfiguredProjectId,
   OWNER_GOOGLE_EMAIL,
+  validateFirebaseAdminConfig,
   verifyFirebaseIdToken,
 } from './server/firebaseAdmin.ts';
 import {
@@ -132,6 +133,7 @@ import type {
   OrderStatus,
   Product,
   SafetyClassification,
+  SavedAddress,
   StockImportPreviewRow,
   StoreSettings,
   ThemeMode,
@@ -383,13 +385,18 @@ async function startServer() {
 
   app.get('/api/health', (_req, res) => {
     const dbMode = getDbEngineMode();
-    res.status(dbMode === 'misconfigured_production' ? 503 : 200).json({
-      ok: dbMode !== 'misconfigured_production',
+    const adminCheck = validateFirebaseAdminConfig();
+    const healthy =
+      dbMode !== 'misconfigured_production' &&
+      (dbMode !== 'firestore' || adminCheck.valid);
+    res.status(healthy ? 200 : 503).json({
+      ok: healthy,
       service: 'tharun-scientific-api',
       dbMode,
       projectId: getConfiguredProjectId(),
       databaseId: getConfiguredDatabaseId(),
       r2Configured: isR2Configured(),
+      ...(adminCheck.valid ? {} : { firebaseConfigError: adminCheck.error }),
     });
   });
 
@@ -533,9 +540,17 @@ async function startServer() {
         return;
       }
       const now = new Date().toISOString();
+      const resolvedDisplayName = (
+        (typeof displayName === 'string' && displayName.trim()) ||
+        existing?.displayName ||
+        verified.displayName ||
+        verified.email.split('@')[0]
+      )
+        .trim()
+        .slice(0, 120);
       await store.upsertCustomerRow({
         uid: verified.uid,
-        displayName: (displayName || verified.displayName || verified.email.split('@')[0]).trim().slice(0, 120),
+        displayName: resolvedDisplayName,
         email: verified.email,
         phone: (phone || '').trim().slice(0, 24),
         institutionName: (institutionName || '').trim().slice(0, 160),
@@ -543,6 +558,185 @@ async function startServer() {
         createdAt: existing?.createdAt || now,
         updatedAt: now,
       });
+      res.json({ ok: true, profile: await store.getCustomerByUid(verified.uid) });
+    })
+  );
+
+  app.put(
+    '/api/account/profile',
+    verifyCsrfProtection,
+    asyncHandler(async (req, res) => {
+      const verified = await verifyFirebaseCustomerToken(req.headers.authorization);
+      if (!verified.ok || !verified.uid || !verified.email) {
+        res.status(401).json({ error: 'Valid customer authentication required.' });
+        return;
+      }
+      if (!verified.emailVerified) {
+        res.status(403).json({ error: 'Please verify your email address before updating your profile.' });
+        return;
+      }
+      const store = getDataStore();
+      const existing = await store.getCustomerByUid(verified.uid);
+      if (existing?.isDisabled) {
+        res.status(403).json({ error: 'This customer account has been disabled by the store administrator.' });
+        return;
+      }
+      const body = req.body as Record<string, unknown>;
+      const displayName = String(body.displayName || '').trim().slice(0, 120);
+      if (!displayName) {
+        res.status(400).json({ error: 'Full name is required.' });
+        return;
+      }
+      const profile = await store.updateCustomerProfileFields(verified.uid, {
+        displayName,
+        email: verified.email,
+        phone: typeof body.phone === 'string' ? body.phone.trim().slice(0, 24) : undefined,
+        institutionName:
+          typeof body.institutionName === 'string' ? body.institutionName.trim().slice(0, 160) : undefined,
+        gstNumber: typeof body.gstNumber === 'string' ? body.gstNumber.trim().slice(0, 32) : undefined,
+      });
+      res.json({ ok: true, profile });
+    })
+  );
+
+  app.get(
+    '/api/account/addresses',
+    asyncHandler(async (req, res) => {
+      const verified = await verifyFirebaseCustomerToken(req.headers.authorization);
+      if (!verified.ok || !verified.uid) {
+        res.status(401).json({ error: 'Sign in required to view saved addresses.' });
+        return;
+      }
+      if (!verified.emailVerified) {
+        res.json({ ok: true, addresses: [] });
+        return;
+      }
+      res.json({ ok: true, addresses: await getDataStore().listUserAddresses(verified.uid) });
+    })
+  );
+
+  app.post(
+    '/api/account/addresses',
+    verifyCsrfProtection,
+    asyncHandler(async (req, res) => {
+      const verified = await verifyFirebaseCustomerToken(req.headers.authorization);
+      if (!verified.ok || !verified.uid) {
+        res.status(401).json({ error: 'Valid customer authentication required.' });
+        return;
+      }
+      if (!verified.emailVerified) {
+        res.status(403).json({ error: 'Please verify your email address before saving delivery addresses.' });
+        return;
+      }
+      const store = getDataStore();
+      const existing = await store.getCustomerByUid(verified.uid);
+      if (existing?.isDisabled) {
+        res.status(403).json({ error: 'This customer account has been disabled by the store administrator.' });
+        return;
+      }
+      const body = req.body as Partial<SavedAddress>;
+      const label = String(body.label || '').trim().slice(0, 40);
+      const recipientName = String(body.recipientName || '').trim().slice(0, 120);
+      const phone = String(body.phone || '').trim().slice(0, 24);
+      const line1 = String(body.line1 || '').trim().slice(0, 200);
+      const line2 = typeof body.line2 === 'string' ? body.line2.trim().slice(0, 200) : undefined;
+      const city = String(body.city || '').trim().slice(0, 80);
+      const state = String(body.state || '').trim().slice(0, 80);
+      const pinCode = String(body.pinCode || '').trim();
+      if (!label || !recipientName || phone.length < 6 || line1.length < 2 || city.length < 2 || state.length < 2) {
+        res.status(400).json({ error: 'Please complete all required address fields.' });
+        return;
+      }
+      if (!/^[0-9]{6}$/.test(pinCode)) {
+        res.status(400).json({ error: 'PIN Code must be 6 digits.' });
+        return;
+      }
+      const saved = await store.saveUserAddress(verified.uid, {
+        id: typeof body.id === 'string' && body.id.trim() ? body.id.trim() : `addr-${Date.now()}`,
+        userId: verified.uid,
+        label,
+        recipientName,
+        phone,
+        line1,
+        line2: line2 || undefined,
+        city,
+        state,
+        pinCode,
+        isDefault: Boolean(body.isDefault),
+        createdAt: typeof body.createdAt === 'string' && body.createdAt.trim()
+          ? body.createdAt.trim().slice(0, 40)
+          : new Date().toISOString(),
+      });
+      res.json({ ok: true, address: saved });
+    })
+  );
+
+  app.delete(
+    '/api/account/addresses/:addressId',
+    verifyCsrfProtection,
+    asyncHandler(async (req, res) => {
+      const verified = await verifyFirebaseCustomerToken(req.headers.authorization);
+      if (!verified.ok || !verified.uid) {
+        res.status(401).json({ error: 'Valid customer authentication required.' });
+        return;
+      }
+      if (!verified.emailVerified) {
+        res.status(403).json({ error: 'Please verify your email address before modifying addresses.' });
+        return;
+      }
+      const addressId = String(req.params.addressId || '').trim();
+      if (!addressId) {
+        res.status(400).json({ error: 'Address ID is required.' });
+        return;
+      }
+      await getDataStore().deleteUserAddress(verified.uid, addressId);
+      res.json({ ok: true });
+    })
+  );
+
+  app.get(
+    '/api/account/cart',
+    asyncHandler(async (req, res) => {
+      const verified = await verifyFirebaseCustomerToken(req.headers.authorization);
+      if (!verified.ok || !verified.uid) {
+        res.status(401).json({ error: 'Sign in required to load your cart.' });
+        return;
+      }
+      res.json({ ok: true, items: await getDataStore().listUserCart(verified.uid) });
+    })
+  );
+
+  app.put(
+    '/api/account/cart',
+    verifyCsrfProtection,
+    asyncHandler(async (req, res) => {
+      const verified = await verifyFirebaseCustomerToken(req.headers.authorization);
+      if (!verified.ok || !verified.uid) {
+        res.status(401).json({ error: 'Sign in required to update your cart.' });
+        return;
+      }
+      const body = req.body as { productId?: unknown; quantity?: unknown };
+      const productId = String(body.productId || '').trim().slice(0, 128);
+      const quantity = Math.floor(Number(body.quantity ?? 0));
+      if (!productId || !Number.isFinite(quantity)) {
+        res.status(400).json({ error: 'Valid productId and quantity are required.' });
+        return;
+      }
+      await getDataStore().setUserCartItem(verified.uid, productId, quantity);
+      res.json({ ok: true });
+    })
+  );
+
+  app.delete(
+    '/api/account/cart',
+    verifyCsrfProtection,
+    asyncHandler(async (req, res) => {
+      const verified = await verifyFirebaseCustomerToken(req.headers.authorization);
+      if (!verified.ok || !verified.uid) {
+        res.status(401).json({ error: 'Sign in required to clear your cart.' });
+        return;
+      }
+      await getDataStore().clearUserCart(verified.uid);
       res.json({ ok: true });
     })
   );

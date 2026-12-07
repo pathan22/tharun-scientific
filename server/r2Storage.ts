@@ -33,7 +33,11 @@ export interface R2TransportClient {
 }
 
 export function getR2Config(): R2Config {
-  const rawBaseUrl = (process.env.R2_PUBLIC_BASE_URL || '').trim().replace(/\/+$/, '');
+  const rawBaseInput = (process.env.R2_PUBLIC_BASE_URL || '').trim().replace(/\/+$/, '');
+  const rawBaseUrl =
+    rawBaseInput && !/^https?:\/\//i.test(rawBaseInput)
+      ? `https://${rawBaseInput}`
+      : rawBaseInput;
   const rawTtl = Number(process.env.R2_SIGNED_URL_TTL_SECONDS || 300);
   const signedUrlTtlSeconds = Number.isFinite(rawTtl)
     ? Math.max(60, Math.min(3600, Math.floor(rawTtl)))

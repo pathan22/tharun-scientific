@@ -234,6 +234,15 @@ export function AdminLoginPage() {
           </div>
         </div>
 
+        {adminAuth.error && (
+          <div
+            role="alert"
+            className="p-3.5 rounded-xl bg-amber-50 dark:bg-amber-950/60 border border-amber-200 dark:border-amber-800/70 text-xs text-amber-950 dark:text-amber-200 font-medium"
+          >
+            {adminAuth.error}
+          </div>
+        )}
+
         {errorMsg && (
           <div
             role="alert"

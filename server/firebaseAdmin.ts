@@ -25,21 +25,43 @@ export type FirebaseCredentialSource =
   | 'firestore_emulator'
   | 'unconfigured';
 
+function unwrapOuterQuotes(raw: string): string {
+  const trimmed = raw.trim();
+  if (
+    trimmed.length >= 2 &&
+    ((trimmed.startsWith("'") && trimmed.endsWith("'")) ||
+      (trimmed.startsWith('"') && trimmed.endsWith('"')))
+  ) {
+    return trimmed.slice(1, -1).trim();
+  }
+  return trimmed;
+}
+
 function parseServiceAccountFromEnv(): ServiceAccount | null {
-  const rawJson = (process.env.FIREBASE_SERVICE_ACCOUNT_JSON || '').trim();
+  const rawJson = unwrapOuterQuotes(process.env.FIREBASE_SERVICE_ACCOUNT_JSON || '');
   if (rawJson) {
     let decoded = rawJson;
     if (!decoded.startsWith('{')) {
       try {
-        decoded = Buffer.from(rawJson, 'base64').toString('utf8');
+        decoded = unwrapOuterQuotes(Buffer.from(rawJson, 'base64').toString('utf8'));
       } catch {
         // leave as-is and let JSON.parse report error
       }
     }
-    const parsed = JSON.parse(decoded) as Record<string, unknown>;
-    const projectId = String(parsed.project_id || parsed.projectId || process.env.FIREBASE_PROJECT_ID || 'tharun-scientific').trim();
+    let parsed: Record<string, unknown>;
+    try {
+      parsed = JSON.parse(decoded) as Record<string, unknown>;
+    } catch {
+      throw new Error(
+        'FIREBASE_SERVICE_ACCOUNT_JSON is set but could not be parsed as valid JSON. Paste the raw single-line JSON (or base64-encoded JSON) without extra surrounding quotes.'
+      );
+    }
+    const projectId = String(
+      parsed.project_id || parsed.projectId || process.env.FIREBASE_PROJECT_ID || 'tharun-scientific'
+    ).trim();
     const clientEmail = String(parsed.client_email || parsed.clientEmail || '').trim();
     const privateKey = String(parsed.private_key || parsed.privateKey || '')
+      .replace(/\\\\n/g, '\n')
       .replace(/\\n/g, '\n')
       .trim();
     if (!clientEmail || !privateKey) {
@@ -51,8 +73,8 @@ function parseServiceAccountFromEnv(): ServiceAccount | null {
   const clientEmail = (process.env.FIREBASE_CLIENT_EMAIL || '').trim();
   const rawKey = (process.env.FIREBASE_PRIVATE_KEY || '').trim();
   if (clientEmail && rawKey) {
-    const cleanedKey = rawKey
-      .replace(/^["']|["']$/g, '')
+    const cleanedKey = unwrapOuterQuotes(rawKey)
+      .replace(/\\\\n/g, '\n')
       .replace(/\\n/g, '\n')
       .trim();
     return {
@@ -66,11 +88,27 @@ function parseServiceAccountFromEnv(): ServiceAccount | null {
 }
 
 export function getConfiguredProjectId(): string {
-  return (
+  const explicit = (
     process.env.FIREBASE_PROJECT_ID ||
     process.env.GOOGLE_CLOUD_PROJECT ||
-    'tharun-scientific'
+    ''
   ).trim();
+  if (explicit) return explicit;
+
+  const rawJson = unwrapOuterQuotes(process.env.FIREBASE_SERVICE_ACCOUNT_JSON || '');
+  if (rawJson) {
+    try {
+      const decoded = rawJson.startsWith('{')
+        ? rawJson
+        : Buffer.from(rawJson, 'base64').toString('utf8');
+      const parsed = JSON.parse(decoded) as Record<string, unknown>;
+      const pid = String(parsed.project_id || parsed.projectId || '').trim();
+      if (pid) return pid;
+    } catch {
+      // ignore invalid JSON here; parseServiceAccountFromEnv surfaces details
+    }
+  }
+  return 'tharun-scientific';
 }
 
 export function normalizeFirestoreDatabaseId(raw?: string | null): string {
@@ -108,6 +146,41 @@ export function getFirebaseCredentialSource(): FirebaseCredentialSource {
 
 export function isFirebaseAdminConfigured(): boolean {
   return getFirebaseCredentialSource() !== 'unconfigured';
+}
+
+export function validateFirebaseAdminConfig(): {
+  configured: boolean;
+  valid: boolean;
+  source: FirebaseCredentialSource;
+  error?: string;
+} {
+  const source = getFirebaseCredentialSource();
+  if (source === 'unconfigured') {
+    return {
+      configured: false,
+      valid: false,
+      source,
+      error:
+        'Firebase Admin SDK credentials are missing (set FIREBASE_SERVICE_ACCOUNT_JSON or FIREBASE_PROJECT_ID + FIREBASE_CLIENT_EMAIL + FIREBASE_PRIVATE_KEY).',
+    };
+  }
+  if (source === 'service_account_json' || source === 'env_client_email_key') {
+    try {
+      const sa = parseServiceAccountFromEnv();
+      if (!sa) {
+        return { configured: false, valid: false, source, error: 'Missing Firebase Admin credentials.' };
+      }
+      return { configured: true, valid: true, source };
+    } catch (err) {
+      return {
+        configured: true,
+        valid: false,
+        source,
+        error: err instanceof Error ? err.message : 'Invalid Firebase Admin credentials.',
+      };
+    }
+  }
+  return { configured: true, valid: true, source };
 }
 
 let cachedApp: App | null = null;

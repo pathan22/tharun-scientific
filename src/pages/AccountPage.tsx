@@ -31,6 +31,7 @@ import {
 } from '../lib/firebase';
 import {
   deleteUserAddress,
+  formatFirestoreErrorMessage,
   saveUserAddress,
   updateUserProfile,
 } from '../lib/firestoreService';
@@ -210,11 +211,12 @@ export function AccountPage() {
         phone: phone.trim(),
         institutionName: institutionName.trim(),
         gstNumber: gstNumber.trim(),
+        email: user.email || '',
       });
       await refreshAccountData();
       showToast('Profile updated.', 'success');
     } catch (err) {
-      showToast(err instanceof Error ? err.message : 'Failed to update profile.', 'error');
+      showToast(formatFirestoreErrorMessage(err, 'Failed to update profile.'), 'error');
     } finally {
       setSavingProfile(false);
     }
@@ -247,7 +249,7 @@ export function AccountPage() {
       await refreshAccountData();
       showToast('Address saved.', 'success');
     } catch (err) {
-      showToast(err instanceof Error ? err.message : 'Failed to save address.', 'error');
+      showToast(formatFirestoreErrorMessage(err, 'Failed to save address.'), 'error');
     }
   };
 
@@ -1114,8 +1116,13 @@ export function AccountPage() {
                   <button
                     type="button"
                     onClick={async () => {
-                      await deleteUserAddress(user.uid, a.id);
-                      await refreshAccountData();
+                      try {
+                        await deleteUserAddress(user.uid, a.id);
+                        await refreshAccountData();
+                        showToast('Address deleted.', 'info');
+                      } catch (err) {
+                        showToast(formatFirestoreErrorMessage(err, 'Failed to delete address.'), 'error');
+                      }
                     }}
                     aria-label="Delete address"
                     className="p-2 text-slate-400 hover:text-rose-600 dark:hover:text-rose-400 cursor-pointer"
