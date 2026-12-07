@@ -6,7 +6,7 @@ service cloud.firestore {
     // 1. Global Safety Net (Default Deny — locks server-only collections such as
     // admin_accounts, admin_sessions, audit_logs, backup_logs, backup_oauth_states,
     // inventory, stock_movements, offline_sales, ai_stock_proposals, uploaded_assets,
-    // catalogue_documents, sku_index, barcode_index, invoice_number_index)
+    // catalogue_documents, sku_index, barcode_index, invoice_number_index, r2_cleanup_tasks)
     match /{document=**} {
       allow read, write: if false;
     }
@@ -175,6 +175,12 @@ service cloud.firestore {
         data.status in ['Pending', 'Confirmed', 'Processing', 'Shipped', 'Delivered', 'Cancelled'] &&
         (!('complianceDocumentRef' in data) || (data.complianceDocumentRef is string && data.complianceDocumentRef.size() <= 300)) &&
         (!('notes' in data) || (data.notes is string && data.notes.size() <= 500)) &&
+        (!('isDeleted' in data) || data.isDeleted is bool) &&
+        (!('deletedAt' in data) || (data.deletedAt is string && data.deletedAt.size() <= 40)) &&
+        (!('deletedBy' in data) || (data.deletedBy is string && data.deletedBy.size() <= 180)) &&
+        (!('deleteReason' in data) || (data.deleteReason is string && data.deleteReason.size() <= 400)) &&
+        (!('restoredAt' in data) || (data.restoredAt is string && data.restoredAt.size() <= 40)) &&
+        (!('restoredBy' in data) || (data.restoredBy is string && data.restoredBy.size() <= 180)) &&
         data.createdAt is string && data.createdAt.size() <= 40 &&
         data.updatedAt is string && data.updatedAt.size() <= 40;
     }

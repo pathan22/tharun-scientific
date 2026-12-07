@@ -143,9 +143,28 @@ export function resolvePublicR2UrlToStorageKey(assetUrl: string): string | null 
   const cfg = getR2Config();
   const clean = String(assetUrl || '').trim();
   if (!clean || !cfg.publicBaseUrl) return null;
+
+  let rawKey = '';
   const prefix = `${cfg.publicBaseUrl}/`;
-  if (!clean.startsWith(prefix)) return null;
-  const rawKey = clean.slice(prefix.length).split('?')[0].split('#')[0];
+  if (clean.startsWith(prefix)) {
+    rawKey = clean.slice(prefix.length).split('?')[0].split('#')[0];
+  } else {
+    try {
+      const baseParsed = new URL(cfg.publicBaseUrl);
+      const assetParsed = new URL(clean);
+      const basePath = baseParsed.pathname.replace(/\/+$/, '');
+      const expectedPrefix = `${basePath}/`;
+      if (
+        assetParsed.origin.toLowerCase() === baseParsed.origin.toLowerCase() &&
+        assetParsed.pathname.startsWith(expectedPrefix)
+      ) {
+        rawKey = assetParsed.pathname.slice(expectedPrefix.length);
+      }
+    } catch {
+      return null;
+    }
+  }
+  if (!rawKey) return null;
   try {
     return sanitizeStorageKey(decodeURIComponent(rawKey));
   } catch {
@@ -321,7 +340,11 @@ export async function deleteR2Object(
 ): Promise<void> {
   const cfg = getR2Config();
   const bucket = bucketType === 'public' ? cfg.publicBucket : cfg.privateBucket;
-  if (!bucket) return;
+  if (!bucket) {
+    throw new Error(
+      `Cloudflare R2 ${bucketType} bucket is not configured (${bucketType === 'public' ? 'R2_PUBLIC_BUCKET' : 'R2_PRIVATE_BUCKET'}).`
+    );
+  }
   const key = sanitizeStorageKey(storageKey);
   await getS3Client().send(new DeleteObjectCommand({ Bucket: bucket, Key: key }));
 }

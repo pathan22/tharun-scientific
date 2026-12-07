@@ -34,7 +34,12 @@ import {
   isTrustedPublicR2Url,
   r2ObjectExists,
   resolvePublicR2UrlToStorageKey,
+  uploadPrivateFileToR2,
 } from './server/r2Storage.ts';
+import {
+  deleteProductSynchronized,
+  retryR2CleanupTask,
+} from './server/productCleanup.ts';
 import {
   createGoogleDriveAuthUrl,
   disconnectGoogleDrive,
@@ -55,7 +60,7 @@ import {
 } from './server/barcodePdf.ts';
 import { buildTaxInvoicePdf } from './server/invoicePdf.ts';
 import { encodeCode128B } from './src/utils/code128.ts';
-import { formatStateWithCode } from './src/utils/invoice.ts';
+import { buildOfflineSaleOrderSnapshot, formatStateWithCode } from './src/utils/invoice.ts';
 import {
   calculateOrderPricing,
   normalizeDeliveryCharge,
@@ -101,7 +106,9 @@ import {
   normalizeChatHistory,
 } from './server/aiUtils.ts';
 import {
+  cancelAiAdminAction,
   cancelAiStockProposal,
+  confirmAiAdminAction,
   confirmAiStockProposal,
   runAdminAiStockChat,
 } from './server/aiInventory.ts';
@@ -406,6 +413,7 @@ async function startServer() {
   app.get(
     '/api/store/bootstrap',
     asyncHandler(async (_req, res) => {
+      res.setHeader('Cache-Control', 'no-store');
       const store = getDataStore();
       const [products, categories, banners, reviews, settings, websiteContent, ai] =
         await Promise.all([
@@ -432,6 +440,7 @@ async function startServer() {
   app.get(
     '/api/products',
     asyncHandler(async (_req, res) => {
+      res.setHeader('Cache-Control', 'no-store');
       const products = await getDataStore().listProducts();
       res.json({ products, total: products.length });
     })
@@ -440,6 +449,7 @@ async function startServer() {
   app.get(
     '/api/products/search',
     asyncHandler(async (req, res) => {
+      res.setHeader('Cache-Control', 'no-store');
       const q = typeof req.query.q === 'string' ? req.query.q.trim() : '';
       const category = typeof req.query.category === 'string' ? req.query.category.trim() : 'all';
       const brand = typeof req.query.brand === 'string' ? req.query.brand.trim() : 'all';
@@ -1036,7 +1046,7 @@ async function startServer() {
       const store = getDataStore();
       const orderId = String(req.params.id);
       const order = await store.getOrderById(orderId);
-      if (!order || order.userId !== verified.uid) {
+      if (!order || order.userId !== verified.uid || order.isDeleted) {
         res.status(404).json({ error: 'Order not found.' });
         return;
       }
@@ -1151,7 +1161,7 @@ async function startServer() {
 
       const store = getDataStore();
       const order = await store.getOrderById(String(req.params.id));
-      if (!order || order.userId !== verified.uid) {
+      if (!order || order.userId !== verified.uid || order.isDeleted) {
         res.status(404).json({ error: 'Order not found.' });
         return;
       }
@@ -1200,7 +1210,7 @@ async function startServer() {
 
       const store = getDataStore();
       const order = await store.getOrderById(String(req.params.id));
-      if (!order || order.userId !== verified.uid) {
+      if (!order || order.userId !== verified.uid || order.isDeleted) {
         res.status(404).json({ error: 'Order not found.' });
         return;
       }
@@ -1238,7 +1248,7 @@ async function startServer() {
       }
       const store = getDataStore();
       const order = await store.getOrderById(String(req.params.id));
-      if (!order || order.userId !== verified.uid) {
+      if (!order || order.userId !== verified.uid || order.isDeleted) {
         res.status(404).json({ error: 'Order not found.' });
         return;
       }
@@ -1935,6 +1945,7 @@ async function startServer() {
   app.get(
     '/api/admin/dashboard',
     asyncHandler(async (_req: AdminRequest, res) => {
+      res.setHeader('Cache-Control', 'no-store');
       const store = getDataStore();
       const [
         products,
@@ -1955,6 +1966,7 @@ async function startServer() {
         uploadedAssets,
         auditLogs,
         offlineSales,
+        r2CleanupTasks,
       ] = await Promise.all([
         store.listProducts(),
         store.listOrders(),
@@ -1974,12 +1986,14 @@ async function startServer() {
         store.listUploadedAssets(),
         store.listAuditLogs(),
         store.listOfflineSales(200),
+        store.listR2CleanupTasks(),
       ]);
 
-      const activeOrders = orders.filter((o) => o.status !== 'Cancelled');
-      const totalSales = activeOrders.reduce((acc, o) => acc + o.totalInr, 0);
-      const pendingOrders = orders.filter((o) => o.status === 'Pending').length;
-      const completedOrders = orders.filter((o) => o.status === 'Delivered').length;
+      const activeOrders = orders.filter((o) => !o.isDeleted);
+      const revenueOrders = activeOrders.filter((o) => o.status !== 'Cancelled');
+      const totalSales = revenueOrders.reduce((acc, o) => acc + o.totalInr, 0);
+      const pendingOrders = activeOrders.filter((o) => o.status === 'Pending').length;
+      const completedOrders = activeOrders.filter((o) => o.status === 'Delivered').length;
       const lowStockProducts = products.filter(
         (p) => p.availability === 'low_stock' || p.availability === 'out_of_stock' || p.stockQuantity <= 5
       );
@@ -1988,14 +2002,14 @@ async function startServer() {
         metrics: {
           totalProducts: products.length,
           totalCustomers: customers.length,
-          totalOrders: orders.length,
+          totalOrders: activeOrders.length,
           pendingOrders,
           completedOrders,
           totalSales,
           lowStockCount: inventorySummary.lowStockCount + inventorySummary.outOfStockCount,
         },
         lowStockProducts,
-        recentOrders: orders.slice(0, 8),
+        recentOrders: activeOrders.slice(0, 8),
         products,
         categories,
         banners,
@@ -2014,6 +2028,7 @@ async function startServer() {
         stockMovements,
         inventoryImportBatches,
         offlineSales,
+        r2CleanupTasks,
       });
     })
   );
@@ -2719,10 +2734,148 @@ async function startServer() {
   app.delete(
     '/api/admin/products/:id',
     asyncHandler(async (req: AdminRequest, res) => {
-      const id = String(req.params.id);
-      await getDataStore().deleteProductRow(id);
-      await recordAuditLog(req, 'PRODUCT_DELETED', 'product', id, `Deleted product ${id}`);
-      res.json({ ok: true });
+      const id = String(req.params.id || '').trim();
+      const adminEmail = req.adminUser?.email || 'admin';
+      const result = await deleteProductSynchronized({ productId: id, adminEmail });
+
+      if (result.status === 'not_found') {
+        res.status(404).json({ error: result.error || 'Product not found.' });
+        return;
+      }
+
+      const deletedSummary =
+        result.deletedObjects.map((o) => `${o.bucketType}:${o.storageKey}`).join(', ') || 'none';
+      const skippedSummary =
+        result.skippedSharedObjects.map((s) => `${s.bucketType}:${s.storageKey}`).join(', ') || 'none';
+
+      if (result.status === 'pending_r2_cleanup') {
+        const failedSummary = result.failedObjects
+          .map((f) => `${f.bucketType}:${f.storageKey} (${f.lastError || 'error'})`)
+          .join(', ');
+        await recordAuditLog(
+          req,
+          'PRODUCT_DELETE_R2_FAILED',
+          'product',
+          id,
+          `R2 cleanup failed for ${result.productName} (${result.productSku}). Product preserved pending retry (task ${result.task?.id}). Failed R2 keys: [${failedSummary}] | Deleted R2 keys: [${deletedSummary}] | Shared preserved: [${skippedSummary}]`
+        );
+        res.status(502).json({
+          ok: false,
+          status: 'pending_r2_cleanup',
+          error: result.error,
+          productId: result.productId,
+          productName: result.productName,
+          productSku: result.productSku,
+          deletedObjects: result.deletedObjects,
+          skippedSharedObjects: result.skippedSharedObjects,
+          failedObjects: result.failedObjects,
+          task: result.task,
+        });
+        return;
+      }
+
+      await recordAuditLog(
+        req,
+        'PRODUCT_DELETED',
+        'product',
+        id,
+        `Deleted product ${result.productName} (${result.productSku}). R2 removed (${result.deletedObjects.length}): [${deletedSummary}] | Shared preserved (${result.skippedSharedObjects.length}): [${skippedSummary}] | Assets cleaned: ${result.deletedAssetIds.length}`
+      );
+      res.json({
+        ok: true,
+        status: 'deleted',
+        productId: result.productId,
+        productName: result.productName,
+        productSku: result.productSku,
+        deletedObjects: result.deletedObjects,
+        skippedSharedObjects: result.skippedSharedObjects,
+        deletedAssetIds: result.deletedAssetIds,
+        task: result.task,
+      });
+    })
+  );
+
+  app.get(
+    '/api/admin/r2-cleanup-tasks',
+    asyncHandler(async (req: AdminRequest, res) => {
+      res.setHeader('Cache-Control', 'no-store');
+      const statusParam = typeof req.query.status === 'string' ? req.query.status : undefined;
+      const status =
+        statusParam === 'pending_retry' || statusParam === 'resolved' ? statusParam : undefined;
+      const tasks = await getDataStore().listR2CleanupTasks(status);
+      res.json({ ok: true, tasks });
+    })
+  );
+
+  app.post(
+    '/api/admin/r2-cleanup-tasks/:taskId/retry',
+    asyncHandler(async (req: AdminRequest, res) => {
+      const taskId = String(req.params.taskId || '').trim();
+      const adminEmail = req.adminUser?.email || 'admin';
+      const result = await retryR2CleanupTask({ taskId, adminEmail });
+
+      if (result.status === 'not_found') {
+        res.status(404).json({ error: result.error || 'R2 cleanup task not found.' });
+        return;
+      }
+
+      const deletedSummary =
+        result.deletedObjects.map((o) => `${o.bucketType}:${o.storageKey}`).join(', ') || 'none';
+      const skippedSummary =
+        result.skippedSharedObjects.map((s) => `${s.bucketType}:${s.storageKey}`).join(', ') || 'none';
+
+      if (result.status === 'pending_r2_cleanup') {
+        const failedSummary = result.failedObjects
+          .map((f) => `${f.bucketType}:${f.storageKey} (${f.lastError || 'error'})`)
+          .join(', ');
+        await recordAuditLog(
+          req,
+          'PRODUCT_R2_CLEANUP_RETRY_FAILED',
+          'product',
+          result.productId,
+          `R2 cleanup retry #${result.task?.attemptCount || 1} failed for ${result.productName} (${result.productSku}). Remaining failed: [${failedSummary}]`
+        );
+        res.status(502).json({
+          ok: false,
+          status: 'pending_r2_cleanup',
+          error: result.error,
+          productId: result.productId,
+          productName: result.productName,
+          productSku: result.productSku,
+          deletedObjects: result.deletedObjects,
+          skippedSharedObjects: result.skippedSharedObjects,
+          failedObjects: result.failedObjects,
+          task: result.task,
+        });
+        return;
+      }
+
+      await recordAuditLog(
+        req,
+        'PRODUCT_R2_CLEANUP_RETRY_SUCCEEDED',
+        'product',
+        result.productId,
+        `Resolved R2 cleanup task ${taskId} and deleted product ${result.productName} (${result.productSku}). R2 removed (${result.deletedObjects.length}): [${deletedSummary}] | Shared preserved (${result.skippedSharedObjects.length}): [${skippedSummary}]`
+      );
+      await recordAuditLog(
+        req,
+        'PRODUCT_DELETED',
+        'product',
+        result.productId,
+        `Deleted product ${result.productName} (${result.productSku}) after R2 cleanup retry ${taskId}.`
+      );
+
+      res.json({
+        ok: true,
+        status: 'deleted',
+        productId: result.productId,
+        productName: result.productName,
+        productSku: result.productSku,
+        deletedObjects: result.deletedObjects,
+        skippedSharedObjects: result.skippedSharedObjects,
+        deletedAssetIds: result.deletedAssetIds,
+        task: result.task,
+      });
     })
   );
 
@@ -3227,6 +3380,10 @@ async function startServer() {
         res.status(404).json({ error: 'Order not found.' });
         return;
       }
+      if (existing.isDeleted) {
+        res.status(400).json({ error: 'Restore this archived order before modifying its status.' });
+        return;
+      }
       const { status, paymentStatus, trackingNumber, carrierName, trackingUrl } = req.body as {
         status?: OrderStatus;
         paymentStatus?: Order['paymentStatus'];
@@ -3266,6 +3423,65 @@ async function startServer() {
           return;
         }
         res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to update order.' });
+      }
+    })
+  );
+
+  // Admin: Soft-delete / archive an order (preserves order & invoice record for recovery)
+  app.delete(
+    '/api/admin/orders/:id',
+    asyncHandler(async (req: AdminRequest, res) => {
+      const store = getDataStore();
+      const id = String(req.params.id);
+      const reason = String(
+        (req.body as { reason?: string } | undefined)?.reason || req.query.reason || ''
+      )
+        .trim()
+        .slice(0, 300);
+      const adminEmail = req.adminUser?.email || 'admin';
+      try {
+        const order = await store.softDeleteOrderAtomic(id, adminEmail, reason);
+        await recordAuditLog(
+          req,
+          'ORDER_SOFT_DELETED',
+          'order',
+          order.orderNumber,
+          `Archived order ${order.orderNumber} (inv ${order.invoiceNumber || order.orderNumber})${reason ? ` · Reason: ${reason}` : ''}`
+        );
+        res.json({ ok: true, order });
+      } catch (err) {
+        if (err instanceof DataStoreError) {
+          res.status(err.status).json({ error: err.message });
+          return;
+        }
+        res.status(500).json({ error: err instanceof Error ? err.message : 'Unable to archive order.' });
+      }
+    })
+  );
+
+  // Admin: Restore a soft-deleted / archived order
+  app.post(
+    '/api/admin/orders/:id/restore',
+    asyncHandler(async (req: AdminRequest, res) => {
+      const store = getDataStore();
+      const id = String(req.params.id);
+      const adminEmail = req.adminUser?.email || 'admin';
+      try {
+        const order = await store.restoreOrderAtomic(id, adminEmail);
+        await recordAuditLog(
+          req,
+          'ORDER_RESTORED',
+          'order',
+          order.orderNumber,
+          `Restored archived order ${order.orderNumber} from bin.`
+        );
+        res.json({ ok: true, order });
+      } catch (err) {
+        if (err instanceof DataStoreError) {
+          res.status(err.status).json({ error: err.message });
+          return;
+        }
+        res.status(500).json({ error: err instanceof Error ? err.message : 'Unable to restore order.' });
       }
     })
   );
@@ -3388,6 +3604,13 @@ async function startServer() {
         ]);
         const pdfBytes = await buildTaxInvoicePdf(order, settings, websiteContent);
         const safeFileInv = (order.invoiceNumber || order.orderNumber).replace(/[^a-zA-Z0-9_-]/g, '-');
+        if (isR2Configured()) {
+          uploadPrivateFileToR2({
+            storageKey: `invoices/online/${safeFileInv}.pdf`,
+            buffer: Buffer.from(pdfBytes),
+            contentType: 'application/pdf',
+          }).catch(() => {});
+        }
         const disposition = req.query.disposition === 'inline' ? 'inline' : 'attachment';
 
         res.setHeader('Content-Type', 'application/pdf');
@@ -3753,7 +3976,9 @@ async function startServer() {
   app.get(
     '/api/admin/orders/export',
     asyncHandler(async (req: AdminRequest, res) => {
-      const orders = await getDataStore().listOrders();
+      const includeArchived = String(req.query.includeArchived || '').toLowerCase() === 'true';
+      const allOrders = await getDataStore().listOrders();
+      const orders = includeArchived ? allOrders : allOrders.filter((o) => !o.isDeleted);
       const headers = [
         'OrderNumber',
         'Date',
@@ -4352,6 +4577,7 @@ async function startServer() {
   app.get(
     '/api/admin/barcodes/lookup/:code',
     asyncHandler(async (req: AdminRequest, res) => {
+      res.setHeader('Cache-Control', 'no-store');
       const store = getDataStore();
       const code = decodeURIComponent(String(req.params.code || '')).trim();
       if (!code) {
@@ -4525,6 +4751,15 @@ async function startServer() {
         reason?: string;
         customerNote?: string;
         relatedSaleId?: string;
+        discountPercent?: number;
+        applyGst?: boolean;
+        generateInvoice?: boolean;
+        customerName?: string;
+        customerPhone?: string;
+        customerEmail?: string;
+        customerGstin?: string;
+        customerAddress?: string;
+        customerState?: string;
       };
 
       const identifier = (
@@ -4565,6 +4800,16 @@ async function startServer() {
           relatedSaleId: body.relatedSaleId || '',
           adminEmail,
           adminUsername,
+          discountPercent:
+            body.discountPercent !== undefined ? Number(body.discountPercent) : undefined,
+          applyGst: Boolean(body.applyGst),
+          generateInvoice: body.generateInvoice !== false,
+          customerName: body.customerName || '',
+          customerPhone: body.customerPhone || '',
+          customerEmail: body.customerEmail || '',
+          customerGstin: body.customerGstin || '',
+          customerAddress: body.customerAddress || '',
+          customerState: body.customerState || '',
         });
 
         const actionLabel =
@@ -4578,7 +4823,7 @@ async function startServer() {
           req,
           actionLabel,
           'offline_sale',
-          result.saleRecord.receiptNumber,
+          result.saleRecord.invoiceNumber || result.saleRecord.receiptNumber,
           `${result.saleRecord.productName} (${result.saleRecord.sku}) qty:${result.saleRecord.quantity} stock:${result.saleRecord.previousAvailable}->${result.saleRecord.newAvailable} (${result.saleRecord.reason})`
         );
 
@@ -4602,6 +4847,93 @@ async function startServer() {
         }
         res.status(500).json({
           error: err instanceof Error ? err.message : 'Unable to record offline sale transaction.',
+        });
+      }
+    })
+  );
+
+  // Admin: Generate/retrieve offline sale invoice (idempotent)
+  app.post(
+    '/api/admin/offline-sales/:id/invoice',
+    asyncHandler(async (req: AdminRequest, res) => {
+      const store = getDataStore();
+      const saleId = String(req.params.id);
+      const adminEmail = req.adminUser?.email || 'admin';
+      try {
+        const { sale, created } = await store.ensureOfflineSaleInvoiceAtomic(saleId, adminEmail);
+        if (created) {
+          await recordAuditLog(
+            req,
+            'OFFLINE_INVOICE_GENERATED',
+            'offline_sale',
+            sale.invoiceNumber || sale.receiptNumber,
+            `Generated offline invoice ${sale.invoiceNumber} for ${sale.productName} (qty=${sale.quantity})`
+          );
+        }
+        res.json({ ok: true, sale, created });
+      } catch (err) {
+        if (err instanceof DataStoreError) {
+          res.status(err.status).json({ error: err.message });
+          return;
+        }
+        res.status(500).json({
+          error: err instanceof Error ? err.message : 'Unable to generate offline invoice.',
+        });
+      }
+    })
+  );
+
+  // Admin: Download / stream A4 PDF for offline counter sale
+  app.get(
+    '/api/admin/offline-sales/:id/invoice.pdf',
+    asyncHandler(async (req: AdminRequest, res) => {
+      const store = getDataStore();
+      const saleId = String(req.params.id);
+      const adminEmail = req.adminUser?.email || 'admin';
+      try {
+        const { sale, created } = await store.ensureOfflineSaleInvoiceAtomic(saleId, adminEmail);
+        if (created) {
+          await recordAuditLog(
+            req,
+            'OFFLINE_INVOICE_GENERATED',
+            'offline_sale',
+            sale.invoiceNumber || sale.receiptNumber,
+            `Generated offline invoice ${sale.invoiceNumber} on PDF download`
+          );
+        }
+        const [settings, websiteContent] = await Promise.all([
+          store.getStoreSettingsRow(),
+          store.getWebsiteContentRow(),
+        ]);
+        const orderSnapshot = buildOfflineSaleOrderSnapshot(sale, settings);
+        const pdfBytes = await buildTaxInvoicePdf(orderSnapshot, settings, websiteContent);
+        const safeFileInv = (sale.invoiceNumber || sale.receiptNumber).replace(/[^a-zA-Z0-9_-]/g, '-');
+        if (isR2Configured() && !sale.invoicePdfStorageKey) {
+          const storageKey = `invoices/offline/${safeFileInv}.pdf`;
+          uploadPrivateFileToR2({
+            storageKey,
+            buffer: Buffer.from(pdfBytes),
+            contentType: 'application/pdf',
+          })
+            .then(() => store.setOfflineSaleInvoicePdfKey(sale.id, storageKey))
+            .catch(() => {});
+        }
+        const disposition = req.query.disposition === 'inline' ? 'inline' : 'attachment';
+        res.setHeader('Content-Type', 'application/pdf');
+        res.setHeader(
+          'Content-Disposition',
+          `${disposition}; filename="Invoice-${safeFileInv}.pdf"`
+        );
+        res.setHeader('X-Content-Type-Options', 'nosniff');
+        res.setHeader('Cache-Control', 'private, no-store');
+        res.send(Buffer.from(pdfBytes));
+      } catch (err) {
+        if (err instanceof DataStoreError) {
+          res.status(err.status).json({ error: err.message });
+          return;
+        }
+        res.status(500).json({
+          error: err instanceof Error ? err.message : 'Unable to generate offline invoice PDF.',
         });
       }
     })
@@ -4807,6 +5139,80 @@ async function startServer() {
         }
         res.status(500).json({
           error: err instanceof Error ? err.message : 'Unable to cancel proposal.',
+        });
+      }
+    })
+  );
+
+  // Admin AI Assistant: Confirm & cancel catalog/order mutation actions
+  app.post(
+    '/api/admin/ai-assistant/confirm',
+    asyncHandler(async (req: AdminRequest, res) => {
+      const { actionId } = req.body as { actionId?: string };
+      if (!actionId) {
+        res.status(400).json({ error: 'actionId is required.' });
+        return;
+      }
+      try {
+        const adminEmail = req.adminUser?.email || 'admin';
+        const result = await confirmAiAdminAction(actionId, adminEmail);
+        const auditActionMap = {
+          add_product: 'AI_PRODUCT_CREATED',
+          update_product: 'AI_PRODUCT_UPDATED',
+          delete_order: 'AI_ORDER_SOFT_DELETED',
+          restore_order: 'AI_ORDER_RESTORED',
+          update_order_status: 'AI_ORDER_STATUS_UPDATED',
+        } as const;
+        const targetType =
+          result.action.actionType === 'add_product' || result.action.actionType === 'update_product'
+            ? 'product'
+            : 'order';
+        const targetId =
+          result.product?.sku || result.order?.orderNumber || result.action.targetId || actionId;
+
+        await recordAuditLog(
+          req,
+          auditActionMap[result.action.actionType] || 'AI_ACTION_CONFIRMED',
+          targetType,
+          targetId,
+          result.action.summary
+        );
+
+        res.json({
+          ok: true,
+          ...result,
+          summary: await getInventorySummary(),
+        });
+      } catch (err) {
+        if (err instanceof DataStoreError || err instanceof InventoryError) {
+          res.status(err.status).json({ error: err.message });
+          return;
+        }
+        res.status(500).json({
+          error: err instanceof Error ? err.message : 'Unable to confirm AI action.',
+        });
+      }
+    })
+  );
+
+  app.post(
+    '/api/admin/ai-assistant/cancel',
+    asyncHandler(async (req: AdminRequest, res) => {
+      const { actionId } = req.body as { actionId?: string };
+      if (!actionId) {
+        res.status(400).json({ error: 'actionId is required.' });
+        return;
+      }
+      try {
+        const action = await cancelAiAdminAction(actionId);
+        res.json({ ok: true, action });
+      } catch (err) {
+        if (err instanceof DataStoreError || err instanceof InventoryError) {
+          res.status(err.status).json({ error: err.message });
+          return;
+        }
+        res.status(500).json({
+          error: err instanceof Error ? err.message : 'Unable to cancel AI action.',
         });
       }
     })

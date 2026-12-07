@@ -9,8 +9,10 @@ import {
 import {
   normalizeDeliveryCharge,
   normalizeGstRate,
+  roundCurrency,
 } from '../src/utils/pricing.ts';
 import type {
+  AiAdminAction,
   AiSettings,
   AuditLogEntry,
   Banner,
@@ -18,9 +20,11 @@ import type {
   Category,
   CustomerEnquiry,
   InvoiceAuditEntry,
+  OfflineSaleLineSnapshot,
   OfflineSaleRecord,
   Order,
   Product,
+  R2CleanupTask,
   Review,
   StoreSettings,
   UnansweredQuestion,
@@ -240,6 +244,12 @@ db.exec(`
     trackingUrl TEXT DEFAULT '',
     complianceDocumentRef TEXT DEFAULT '',
     notes TEXT DEFAULT '',
+    isDeleted INTEGER NOT NULL DEFAULT 0,
+    deletedAt TEXT DEFAULT '',
+    deletedBy TEXT DEFAULT '',
+    deleteReason TEXT DEFAULT '',
+    restoredAt TEXT DEFAULT '',
+    restoredBy TEXT DEFAULT '',
     createdAt TEXT NOT NULL,
     updatedAt TEXT NOT NULL
   );
@@ -320,6 +330,14 @@ db.exec(`
   CREATE TABLE IF NOT EXISTS server_config (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS r2_cleanup_tasks (
+    id TEXT PRIMARY KEY,
+    productId TEXT NOT NULL,
+    status TEXT NOT NULL,
+    updatedAt TEXT NOT NULL,
+    jsonPayload TEXT NOT NULL
   );
 
   CREATE TABLE IF NOT EXISTS inventory (
@@ -408,10 +426,39 @@ db.exec(`
     relatedSaleId TEXT DEFAULT '',
     adminEmail TEXT NOT NULL,
     adminUsername TEXT DEFAULT '',
+    invoiceNumber TEXT DEFAULT '',
+    invoiceDate TEXT DEFAULT '',
+    invoiceGeneratedAt TEXT DEFAULT '',
+    invoiceGeneratedBy TEXT DEFAULT '',
+    invoicePdfStorageKey TEXT DEFAULT '',
+    customerName TEXT DEFAULT '',
+    customerPhone TEXT DEFAULT '',
+    customerEmail TEXT DEFAULT '',
+    customerGstin TEXT DEFAULT '',
+    customerAddress TEXT DEFAULT '',
+    customerState TEXT DEFAULT '',
+    discountPercent REAL DEFAULT 0,
+    discountAmountInr REAL DEFAULT 0,
+    subtotalInr REAL DEFAULT 0,
+    gstRate REAL DEFAULT 0,
+    gstApplied INTEGER NOT NULL DEFAULT 0,
+    gstInr REAL DEFAULT 0,
+    roundOffInr REAL DEFAULT 0,
+    finalTotalInr REAL DEFAULT 0,
+    itemsSnapshotJson TEXT DEFAULT '[]',
     createdAt TEXT NOT NULL
   );
 
   CREATE INDEX IF NOT EXISTS idx_offline_sales_created ON offline_sales(createdAt DESC);
+
+  CREATE TABLE IF NOT EXISTS ai_admin_actions (
+    id TEXT PRIMARY KEY,
+    actionType TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending',
+    createdAt TEXT NOT NULL,
+    expiresAt TEXT NOT NULL,
+    jsonPayload TEXT NOT NULL
+  );
 `);
 
 try {
@@ -464,6 +511,32 @@ for (const alterSql of [
   `ALTER TABLE products ADD COLUMN gstRate REAL NOT NULL DEFAULT 18;`,
   `ALTER TABLE products ADD COLUMN deliveryChargeInr REAL NOT NULL DEFAULT 0;`,
   `ALTER TABLE products ADD COLUMN freeDelivery INTEGER NOT NULL DEFAULT 0;`,
+  `ALTER TABLE orders ADD COLUMN isDeleted INTEGER NOT NULL DEFAULT 0;`,
+  `ALTER TABLE orders ADD COLUMN deletedAt TEXT DEFAULT '';`,
+  `ALTER TABLE orders ADD COLUMN deletedBy TEXT DEFAULT '';`,
+  `ALTER TABLE orders ADD COLUMN deleteReason TEXT DEFAULT '';`,
+  `ALTER TABLE orders ADD COLUMN restoredAt TEXT DEFAULT '';`,
+  `ALTER TABLE orders ADD COLUMN restoredBy TEXT DEFAULT '';`,
+  `ALTER TABLE offline_sales ADD COLUMN invoiceNumber TEXT DEFAULT '';`,
+  `ALTER TABLE offline_sales ADD COLUMN invoiceDate TEXT DEFAULT '';`,
+  `ALTER TABLE offline_sales ADD COLUMN invoiceGeneratedAt TEXT DEFAULT '';`,
+  `ALTER TABLE offline_sales ADD COLUMN invoiceGeneratedBy TEXT DEFAULT '';`,
+  `ALTER TABLE offline_sales ADD COLUMN invoicePdfStorageKey TEXT DEFAULT '';`,
+  `ALTER TABLE offline_sales ADD COLUMN customerName TEXT DEFAULT '';`,
+  `ALTER TABLE offline_sales ADD COLUMN customerPhone TEXT DEFAULT '';`,
+  `ALTER TABLE offline_sales ADD COLUMN customerEmail TEXT DEFAULT '';`,
+  `ALTER TABLE offline_sales ADD COLUMN customerGstin TEXT DEFAULT '';`,
+  `ALTER TABLE offline_sales ADD COLUMN customerAddress TEXT DEFAULT '';`,
+  `ALTER TABLE offline_sales ADD COLUMN customerState TEXT DEFAULT '';`,
+  `ALTER TABLE offline_sales ADD COLUMN discountPercent REAL DEFAULT 0;`,
+  `ALTER TABLE offline_sales ADD COLUMN discountAmountInr REAL DEFAULT 0;`,
+  `ALTER TABLE offline_sales ADD COLUMN subtotalInr REAL DEFAULT 0;`,
+  `ALTER TABLE offline_sales ADD COLUMN gstRate REAL DEFAULT 0;`,
+  `ALTER TABLE offline_sales ADD COLUMN gstApplied INTEGER NOT NULL DEFAULT 0;`,
+  `ALTER TABLE offline_sales ADD COLUMN gstInr REAL DEFAULT 0;`,
+  `ALTER TABLE offline_sales ADD COLUMN roundOffInr REAL DEFAULT 0;`,
+  `ALTER TABLE offline_sales ADD COLUMN finalTotalInr REAL DEFAULT 0;`,
+  `ALTER TABLE offline_sales ADD COLUMN itemsSnapshotJson TEXT DEFAULT '[]';`,
 ]) {
   try {
     db.exec(alterSql);
@@ -797,7 +870,22 @@ export function findProductByIdentifier(identifier: string): Product | null {
        LIMIT 1`
     )
     .get(needle, needle, needle) as Record<string, unknown> | undefined;
-  return row ? rowToProduct(row) : null;
+  if (row) return rowToProduct(row);
+
+  if (/^\d{12,13}$/.test(needle)) {
+    const alt = needle.length === 13 && needle.startsWith('0') ? needle.slice(1) : needle.length === 12 ? `0${needle}` : '';
+    if (alt) {
+      const altRow = db
+        .prepare(
+          `SELECT * FROM products
+           WHERE (TRIM(COALESCE(barcode, '')) != '' AND TRIM(barcode) = ?)
+           LIMIT 1`
+        )
+        .get(alt) as Record<string, unknown> | undefined;
+      if (altRow) return rowToProduct(altRow);
+    }
+  }
+  return null;
 }
 
 export function normalizeBarcodeString(raw: string): string {
@@ -1506,16 +1594,26 @@ function rowToOrder(r: Record<string, unknown>, includeAudit = false): Order {
     trackingUrl: r.trackingUrl ? String(r.trackingUrl) : undefined,
     complianceDocumentRef: r.complianceDocumentRef ? String(r.complianceDocumentRef) : undefined,
     notes: r.notes ? String(r.notes) : undefined,
+    isDeleted: Boolean(r.isDeleted),
+    deletedAt: r.deletedAt ? String(r.deletedAt) : undefined,
+    deletedBy: r.deletedBy ? String(r.deletedBy) : undefined,
+    deleteReason: r.deleteReason ? String(r.deleteReason) : undefined,
+    restoredAt: r.restoredAt ? String(r.restoredAt) : undefined,
+    restoredBy: r.restoredBy ? String(r.restoredBy) : undefined,
     invoiceAuditHistory: includeAudit ? listInvoiceAuditLogs(id) : undefined,
     createdAt: String(r.createdAt),
     updatedAt: String(r.updatedAt),
   };
 }
 
-export function isInvoiceNumberTaken(invoiceNumber: string, excludeOrderId?: string): boolean {
+export function isInvoiceNumberTaken(
+  invoiceNumber: string,
+  excludeOrderId?: string,
+  excludeOfflineSaleId?: string
+): boolean {
   const clean = invoiceNumber.trim();
   if (!clean) return false;
-  const row = excludeOrderId
+  const orderRow = excludeOrderId
     ? (db
         .prepare(
           "SELECT id FROM orders WHERE TRIM(COALESCE(invoiceNumber, '')) != '' AND LOWER(TRIM(invoiceNumber)) = LOWER(?) AND id != ? LIMIT 1"
@@ -1526,7 +1624,20 @@ export function isInvoiceNumberTaken(invoiceNumber: string, excludeOrderId?: str
           "SELECT id FROM orders WHERE TRIM(COALESCE(invoiceNumber, '')) != '' AND LOWER(TRIM(invoiceNumber)) = LOWER(?) LIMIT 1"
         )
         .get(clean) as { id: string } | undefined);
-  return Boolean(row);
+  if (orderRow) return true;
+
+  const offRow = excludeOfflineSaleId
+    ? (db
+        .prepare(
+          "SELECT id FROM offline_sales WHERE TRIM(COALESCE(invoiceNumber, '')) != '' AND LOWER(TRIM(invoiceNumber)) = LOWER(?) AND id != ? LIMIT 1"
+        )
+        .get(clean, excludeOfflineSaleId) as { id: string } | undefined)
+    : (db
+        .prepare(
+          "SELECT id FROM offline_sales WHERE TRIM(COALESCE(invoiceNumber, '')) != '' AND LOWER(TRIM(invoiceNumber)) = LOWER(?) LIMIT 1"
+        )
+        .get(clean) as { id: string } | undefined);
+  return Boolean(offRow);
 }
 
 export function insertOrderRow(o: Order): void {
@@ -1540,8 +1651,10 @@ export function insertOrderRow(o: Order): void {
       roundOffInr, totalInr, receivedAmountInr, youSavedInr, invoiceTerms,
       paymentMethod, paymentStatus, paymentReferenceId, paymentProofUrl,
       paymentProofFile, paymentProofUploadedAt, paymentVerificationNote, status,
-      trackingNumber, carrierName, trackingUrl, complianceDocumentRef, notes, createdAt, updatedAt
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      trackingNumber, carrierName, trackingUrl, complianceDocumentRef, notes,
+      isDeleted, deletedAt, deletedBy, deleteReason, restoredAt, restoredBy,
+      createdAt, updatedAt
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `).run(
     o.id,
     o.orderNumber,
@@ -1583,6 +1696,12 @@ export function insertOrderRow(o: Order): void {
     o.trackingUrl || '',
     o.complianceDocumentRef || '',
     o.notes || '',
+    o.isDeleted ? 1 : 0,
+    o.deletedAt || '',
+    o.deletedBy || '',
+    o.deleteReason || '',
+    o.restoredAt || '',
+    o.restoredBy || '',
     o.createdAt || new Date().toISOString(),
     o.updatedAt || o.createdAt || new Date().toISOString()
   );
@@ -1590,7 +1709,9 @@ export function insertOrderRow(o: Order): void {
 
 export function listOrders(userId?: string): Order[] {
   const rows = userId
-    ? (db.prepare('SELECT * FROM orders WHERE userId = ? ORDER BY createdAt DESC').all(userId) as Record<string, unknown>[])
+    ? (db
+        .prepare('SELECT * FROM orders WHERE userId = ? AND COALESCE(isDeleted, 0) = 0 ORDER BY createdAt DESC')
+        .all(userId) as Record<string, unknown>[])
     : (db.prepare('SELECT * FROM orders ORDER BY createdAt DESC').all() as Record<string, unknown>[]);
   return rows.map((r) => rowToOrder(r, !userId));
 }
@@ -1817,6 +1938,31 @@ export function updateOrderAdminRow(
   );
 }
 
+export function softDeleteOrderRow(id: string, adminEmail: string, reason = ''): void {
+  const now = new Date().toISOString();
+  db.prepare(`
+    UPDATE orders SET
+      isDeleted = 1,
+      deletedAt = ?,
+      deletedBy = ?,
+      deleteReason = ?,
+      updatedAt = ?
+    WHERE id = ?
+  `).run(now, adminEmail, reason.trim().slice(0, 300), now, id);
+}
+
+export function restoreOrderRow(id: string, adminEmail: string): void {
+  const now = new Date().toISOString();
+  db.prepare(`
+    UPDATE orders SET
+      isDeleted = 0,
+      restoredAt = ?,
+      restoredBy = ?,
+      updatedAt = ?
+    WHERE id = ?
+  `).run(now, adminEmail, now, id);
+}
+
 export function insertCatalogueDocument(doc: CatalogueDocumentRecord): void {
   db.prepare(`
     INSERT INTO catalogue_documents (
@@ -1995,6 +2141,16 @@ export function listAuditLogs(): AuditLogEntry[] {
 }
 
 function rowToOfflineSale(r: Record<string, unknown>): OfflineSaleRecord {
+  let itemsSnapshot: OfflineSaleLineSnapshot[] | undefined;
+  try {
+    const parsed = JSON.parse(String(r.itemsSnapshotJson || '[]'));
+    if (Array.isArray(parsed) && parsed.length > 0) {
+      itemsSnapshot = parsed as OfflineSaleLineSnapshot[];
+    }
+  } catch {
+    itemsSnapshot = undefined;
+  }
+
   return {
     id: String(r.id),
     receiptNumber: String(r.receiptNumber),
@@ -2015,6 +2171,37 @@ function rowToOfflineSale(r: Record<string, unknown>): OfflineSaleRecord {
     relatedSaleId: r.relatedSaleId ? String(r.relatedSaleId) : undefined,
     adminEmail: String(r.adminEmail),
     adminUsername: r.adminUsername ? String(r.adminUsername) : undefined,
+    invoiceNumber: r.invoiceNumber ? String(r.invoiceNumber) : undefined,
+    invoiceDate: r.invoiceDate ? String(r.invoiceDate) : undefined,
+    invoiceGeneratedAt: r.invoiceGeneratedAt ? String(r.invoiceGeneratedAt) : undefined,
+    invoiceGeneratedBy: r.invoiceGeneratedBy ? String(r.invoiceGeneratedBy) : undefined,
+    invoicePdfStorageKey: r.invoicePdfStorageKey ? String(r.invoicePdfStorageKey) : undefined,
+    customerName: r.customerName ? String(r.customerName) : undefined,
+    customerPhone: r.customerPhone ? String(r.customerPhone) : undefined,
+    customerEmail: r.customerEmail ? String(r.customerEmail) : undefined,
+    customerGstin: r.customerGstin ? String(r.customerGstin) : undefined,
+    customerAddress: r.customerAddress ? String(r.customerAddress) : undefined,
+    customerState: r.customerState ? String(r.customerState) : undefined,
+    discountPercent:
+      r.discountPercent !== null && r.discountPercent !== undefined
+        ? Number(r.discountPercent)
+        : undefined,
+    discountAmountInr:
+      r.discountAmountInr !== null && r.discountAmountInr !== undefined
+        ? Number(r.discountAmountInr)
+        : undefined,
+    subtotalInr:
+      r.subtotalInr !== null && r.subtotalInr !== undefined ? Number(r.subtotalInr) : undefined,
+    gstRate: r.gstRate !== null && r.gstRate !== undefined ? Number(r.gstRate) : undefined,
+    gstApplied: Boolean(r.gstApplied),
+    gstInr: r.gstInr !== null && r.gstInr !== undefined ? Number(r.gstInr) : undefined,
+    roundOffInr:
+      r.roundOffInr !== null && r.roundOffInr !== undefined ? Number(r.roundOffInr) : undefined,
+    finalTotalInr:
+      r.finalTotalInr !== null && r.finalTotalInr !== undefined
+        ? Number(r.finalTotalInr)
+        : undefined,
+    itemsSnapshot,
     createdAt: String(r.createdAt),
   };
 }
@@ -2025,8 +2212,13 @@ export function insertOfflineSaleRow(s: OfflineSaleRecord): void {
       id, receiptNumber, transactionType, productId, sku, barcode, productName,
       unitPriceInr, quantity, totalAmountInr, previousAvailable, newAvailable,
       stockDelta, reason, customerNote, paymentMode, relatedSaleId,
-      adminEmail, adminUsername, createdAt
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      adminEmail, adminUsername,
+      invoiceNumber, invoiceDate, invoiceGeneratedAt, invoiceGeneratedBy, invoicePdfStorageKey,
+      customerName, customerPhone, customerEmail, customerGstin, customerAddress, customerState,
+      discountPercent, discountAmountInr, subtotalInr, gstRate, gstApplied, gstInr,
+      roundOffInr, finalTotalInr, itemsSnapshotJson,
+      createdAt
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `).run(
     s.id,
     s.receiptNumber,
@@ -2047,7 +2239,58 @@ export function insertOfflineSaleRow(s: OfflineSaleRecord): void {
     s.relatedSaleId || '',
     s.adminEmail,
     s.adminUsername || '',
+    s.invoiceNumber || '',
+    s.invoiceDate || '',
+    s.invoiceGeneratedAt || '',
+    s.invoiceGeneratedBy || '',
+    s.invoicePdfStorageKey || '',
+    s.customerName || '',
+    s.customerPhone || '',
+    s.customerEmail || '',
+    s.customerGstin || '',
+    s.customerAddress || '',
+    s.customerState || '',
+    roundCurrency(s.discountPercent ?? 0),
+    roundCurrency(s.discountAmountInr ?? 0),
+    roundCurrency(s.subtotalInr ?? s.totalAmountInr),
+    roundCurrency(s.gstRate ?? 0),
+    s.gstApplied ? 1 : 0,
+    roundCurrency(s.gstInr ?? 0),
+    roundCurrency(s.roundOffInr ?? 0),
+    roundCurrency(s.finalTotalInr ?? s.totalAmountInr),
+    JSON.stringify(s.itemsSnapshot || []),
     s.createdAt
+  );
+}
+
+export function updateOfflineSaleInvoiceRow(
+  id: string,
+  updates: {
+    invoiceNumber?: string;
+    invoiceDate?: string;
+    invoiceGeneratedAt?: string;
+    invoiceGeneratedBy?: string;
+    invoicePdfStorageKey?: string;
+    itemsSnapshot?: OfflineSaleLineSnapshot[];
+  }
+): void {
+  db.prepare(`
+    UPDATE offline_sales SET
+      invoiceNumber = COALESCE(?, invoiceNumber),
+      invoiceDate = COALESCE(?, invoiceDate),
+      invoiceGeneratedAt = COALESCE(?, invoiceGeneratedAt),
+      invoiceGeneratedBy = COALESCE(?, invoiceGeneratedBy),
+      invoicePdfStorageKey = COALESCE(?, invoicePdfStorageKey),
+      itemsSnapshotJson = COALESCE(?, itemsSnapshotJson)
+    WHERE id = ?
+  `).run(
+    updates.invoiceNumber ?? null,
+    updates.invoiceDate ?? null,
+    updates.invoiceGeneratedAt ?? null,
+    updates.invoiceGeneratedBy ?? null,
+    updates.invoicePdfStorageKey ?? null,
+    updates.itemsSnapshot ? JSON.stringify(updates.itemsSnapshot) : null,
+    id
   );
 }
 
@@ -2064,4 +2307,96 @@ export function getOfflineSaleById(id: string): OfflineSaleRecord | null {
     .prepare('SELECT * FROM offline_sales WHERE id = ?')
     .get(id) as Record<string, unknown> | undefined;
   return row ? rowToOfflineSale(row) : null;
+}
+
+export function insertAiAdminActionRow(action: AiAdminAction): void {
+  db.prepare(`
+    INSERT INTO ai_admin_actions (id, actionType, status, createdAt, expiresAt, jsonPayload)
+    VALUES (?, ?, ?, ?, ?, ?)
+  `).run(
+    action.id,
+    action.actionType,
+    action.status,
+    action.createdAt,
+    action.expiresAt,
+    JSON.stringify(action)
+  );
+}
+
+export function getAiAdminActionRow(id: string): AiAdminAction | null {
+  const r = db
+    .prepare('SELECT jsonPayload FROM ai_admin_actions WHERE id = ? LIMIT 1')
+    .get(id) as { jsonPayload?: string } | undefined;
+  if (!r?.jsonPayload) return null;
+  try {
+    return JSON.parse(r.jsonPayload) as AiAdminAction;
+  } catch {
+    return null;
+  }
+}
+
+export function updateAiAdminActionRow(action: AiAdminAction): void {
+  db.prepare(`
+    UPDATE ai_admin_actions SET status = ?, jsonPayload = ? WHERE id = ?
+  `).run(action.status, JSON.stringify(action), action.id);
+}
+
+export function saveR2CleanupTaskRow(task: R2CleanupTask): void {
+  db.prepare(`
+    INSERT INTO r2_cleanup_tasks (id, productId, status, updatedAt, jsonPayload)
+    VALUES (?, ?, ?, ?, ?)
+    ON CONFLICT(id) DO UPDATE SET
+      productId = excluded.productId,
+      status = excluded.status,
+      updatedAt = excluded.updatedAt,
+      jsonPayload = excluded.jsonPayload
+  `).run(task.id, task.productId, task.status, task.updatedAt, JSON.stringify(task));
+}
+
+export function getR2CleanupTaskByIdRow(id: string): R2CleanupTask | null {
+  const r = db
+    .prepare('SELECT jsonPayload FROM r2_cleanup_tasks WHERE id = ? LIMIT 1')
+    .get(id) as { jsonPayload?: string } | undefined;
+  if (!r?.jsonPayload) return null;
+  try {
+    return JSON.parse(r.jsonPayload) as R2CleanupTask;
+  } catch {
+    return null;
+  }
+}
+
+export function getPendingR2CleanupTaskByProductIdRow(productId: string): R2CleanupTask | null {
+  const r = db
+    .prepare(
+      `SELECT jsonPayload FROM r2_cleanup_tasks
+       WHERE productId = ? AND status = 'pending_retry'
+       ORDER BY updatedAt DESC LIMIT 1`
+    )
+    .get(productId) as { jsonPayload?: string } | undefined;
+  if (!r?.jsonPayload) return null;
+  try {
+    return JSON.parse(r.jsonPayload) as R2CleanupTask;
+  } catch {
+    return null;
+  }
+}
+
+export function listR2CleanupTaskRows(status?: R2CleanupTask['status']): R2CleanupTask[] {
+  const rows = (
+    status
+      ? db
+          .prepare('SELECT jsonPayload FROM r2_cleanup_tasks WHERE status = ? ORDER BY updatedAt DESC LIMIT 200')
+          .all(status)
+      : db.prepare('SELECT jsonPayload FROM r2_cleanup_tasks ORDER BY updatedAt DESC LIMIT 200').all()
+  ) as Array<{ jsonPayload?: string }>;
+  const tasks: R2CleanupTask[] = [];
+  for (const r of rows) {
+    if (!r.jsonPayload) continue;
+    try {
+      tasks.push(JSON.parse(r.jsonPayload) as R2CleanupTask);
+    } catch {
+      // ignore malformed row
+    }
+  }
+  return tasks;
 }

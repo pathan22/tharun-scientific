@@ -460,14 +460,15 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   useEffect(() => {
-    if (!websiteContent.logoUrl) return;
-    let link = document.querySelector<HTMLLinkElement>('link[rel="icon"]');
+    const iconHref = websiteContent.logoUrl?.trim() || '/favicon-32x32.png';
+    let link = document.querySelector<HTMLLinkElement>('link[rel="icon"][type="image/png"]') ||
+      document.querySelector<HTMLLinkElement>('link[rel="icon"]');
     if (!link) {
       link = document.createElement('link');
       link.rel = 'icon';
       document.head.appendChild(link);
     }
-    link.href = websiteContent.logoUrl;
+    link.href = iconHref;
   }, [websiteContent.logoUrl]);
 
   useEffect(() => {

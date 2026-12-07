@@ -18,7 +18,7 @@ export function TaxInvoiceDocument({ order, settings, websiteContent }: TaxInvoi
         {/* Top Title Bar */}
         <div className="relative flex items-center justify-center mb-1.5 min-h-[22px]">
           <h2 className="font-display text-base font-bold tracking-tight text-slate-900">
-            Tax Invoice
+            {data.documentTitle}
           </h2>
           <span className="absolute right-0 text-[9px] font-semibold uppercase tracking-wide text-slate-600">
             ORIGINAL FOR RECIPIENT
@@ -110,6 +110,12 @@ export function TaxInvoiceDocument({ order, settings, websiteContent }: TaxInvoi
                   {data.placeOfSupplyFormatted}
                 </span>
               </div>
+              {data.offlinePaymentMode && (
+                <div className="flex justify-between gap-2">
+                  <span className="text-slate-600">Payment Mode:</span>
+                  <span className="font-semibold text-slate-900">{data.offlinePaymentMode}</span>
+                </div>
+              )}
               {data.poDateFormatted && (
                 <div className="flex justify-between gap-2">
                   <span className="text-slate-600">PO Date:</span>
@@ -126,21 +132,25 @@ export function TaxInvoiceDocument({ order, settings, websiteContent }: TaxInvoi
           </div>
         </div>
 
-        {/* Ship To Box */}
-        <div className="border-x border-b border-slate-800">
-          <div className="bg-slate-100 border-b border-slate-800 px-2 py-1 font-bold text-[11px]">
-            Ship To:
+        {/* Ship To Box (shown for deliveries or when shipping details exist) */}
+        {(!data.isOfflineInvoice || data.shipTo.addressLines.length > 0 || Boolean(data.shipTo.phone)) && (
+          <div className="border-x border-b border-slate-800">
+            <div className="bg-slate-100 border-b border-slate-800 px-2 py-1 font-bold text-[11px]">
+              Ship To:
+            </div>
+            <div className="p-2 space-y-0.5">
+              <div className="font-bold text-slate-900">{data.shipTo.name}</div>
+              {data.shipTo.addressLines.length > 0 && (
+                <div className="text-slate-800">{data.shipTo.addressLines.join(', ')}</div>
+              )}
+              {data.shipTo.phone && (
+                <div>
+                  <span className="font-semibold">Contact No.:</span> {data.shipTo.phone}
+                </div>
+              )}
+            </div>
           </div>
-          <div className="p-2 space-y-0.5">
-            <div className="font-bold text-slate-900">{data.shipTo.name}</div>
-            <div className="text-slate-800">{data.shipTo.addressLines.join(', ')}</div>
-            {data.shipTo.phone && (
-              <div>
-                <span className="font-semibold">Contact No.:</span> {data.shipTo.phone}
-              </div>
-            )}
-          </div>
-        </div>
+        )}
 
         {/* Product Line Items Table */}
         <div className="overflow-x-auto border-x border-b border-slate-800">
@@ -161,7 +171,9 @@ export function TaxInvoiceDocument({ order, settings, websiteContent }: TaxInvoi
                 <th className="border-r border-slate-800 px-1.5 py-1.5 text-right">
                   Discount(₹)
                 </th>
-                <th className="border-r border-slate-800 px-1.5 py-1.5 text-right">GST(₹)</th>
+                {data.hasTaxApplicable && (
+                  <th className="border-r border-slate-800 px-1.5 py-1.5 text-right">GST(₹)</th>
+                )}
                 <th className="px-1.5 py-1.5 text-right">Amount(₹)</th>
               </tr>
             </thead>
@@ -198,10 +210,12 @@ export function TaxInvoiceDocument({ order, settings, websiteContent }: TaxInvoi
                     <div>₹ {formatInvoiceMoney(line.discountAmountInr)}</div>
                     <div className="text-[9px] text-slate-600">({line.discountPercent}%)</div>
                   </td>
-                  <td className="border-r border-slate-800 px-1.5 py-1.5 text-right font-mono tabular-nums">
-                    <div>₹ {formatInvoiceMoney(line.gstAmountInr)}</div>
-                    <div className="text-[9px] text-slate-600">({line.gstRate}%)</div>
-                  </td>
+                  {data.hasTaxApplicable && (
+                    <td className="border-r border-slate-800 px-1.5 py-1.5 text-right font-mono tabular-nums">
+                      <div>₹ {formatInvoiceMoney(line.gstAmountInr)}</div>
+                      <div className="text-[9px] text-slate-600">({line.gstRate}%)</div>
+                    </td>
+                  )}
                   <td className="px-1.5 py-1.5 text-right font-mono tabular-nums font-bold">
                     ₹ {formatInvoiceMoney(line.finalAmountInr)}
                   </td>
@@ -220,9 +234,11 @@ export function TaxInvoiceDocument({ order, settings, websiteContent }: TaxInvoi
                 <td className="border-r border-slate-800 px-1.5 py-1.5 text-right font-mono tabular-nums">
                   ₹ {formatInvoiceMoney(data.totalDiscountInr)}
                 </td>
-                <td className="border-r border-slate-800 px-1.5 py-1.5 text-right font-mono tabular-nums">
-                  ₹ {formatInvoiceMoney(data.totalTaxInr)}
-                </td>
+                {data.hasTaxApplicable && (
+                  <td className="border-r border-slate-800 px-1.5 py-1.5 text-right font-mono tabular-nums">
+                    ₹ {formatInvoiceMoney(data.totalTaxInr)}
+                  </td>
+                )}
                 <td className="px-1.5 py-1.5 text-right font-mono tabular-nums">
                   ₹ {formatInvoiceMoney(totalProductAmount)}
                 </td>
@@ -233,138 +249,164 @@ export function TaxInvoiceDocument({ order, settings, websiteContent }: TaxInvoi
 
         {/* Bottom Split: Tax Summary (Left) + Totals & Amount in Words (Right) */}
         <div className="grid grid-cols-1 sm:grid-cols-12 border-x border-b border-slate-800">
-          {/* Tax Summary */}
+          {/* Tax Summary (or Invoice Summary when tax is not applicable) */}
           <div className="sm:col-span-7 sm:border-r border-b sm:border-b-0 border-slate-800 flex flex-col">
-            <div className="bg-slate-100 border-b border-slate-800 px-2 py-1 font-bold text-[11px]">
-              Tax Summary:{' '}
-              <span className="font-normal text-[10px] text-slate-600">
-                ({data.isInterState ? 'Inter-State · IGST' : 'Intra-State · CGST + SGST'})
-              </span>
-            </div>
-            <div className="overflow-x-auto flex-1">
-              <table className="w-full border-collapse text-[10px]">
-                <thead>
-                  <tr className="bg-slate-50 border-b border-slate-800 text-slate-900">
-                    <th className="border-r border-slate-800 px-1.5 py-1 text-center">HSN/ SAC</th>
-                    <th className="border-r border-slate-800 px-1.5 py-1 text-right">
-                      Taxable amount (₹)
-                    </th>
-                    {!data.isInterState ? (
-                      <>
-                        <th className="border-r border-slate-800 px-1 py-1 text-right">CGST (%)</th>
+            {data.hasTaxApplicable ? (
+              <>
+                <div className="bg-slate-100 border-b border-slate-800 px-2 py-1 font-bold text-[11px]">
+                  Tax Summary:{' '}
+                  <span className="font-normal text-[10px] text-slate-600">
+                    ({data.isInterState ? 'Inter-State · IGST' : 'Intra-State · CGST + SGST'})
+                  </span>
+                </div>
+                <div className="overflow-x-auto flex-1">
+                  <table className="w-full border-collapse text-[10px]">
+                    <thead>
+                      <tr className="bg-slate-50 border-b border-slate-800 text-slate-900">
+                        <th className="border-r border-slate-800 px-1.5 py-1 text-center">HSN/ SAC</th>
                         <th className="border-r border-slate-800 px-1.5 py-1 text-right">
-                          CGST Amt (₹)
+                          Taxable amount (₹)
                         </th>
-                        <th className="border-r border-slate-800 px-1 py-1 text-right">SGST (%)</th>
-                        <th className="border-r border-slate-800 px-1.5 py-1 text-right">
-                          SGST Amt (₹)
-                        </th>
-                      </>
-                    ) : (
-                      <>
-                        <th className="border-r border-slate-800 px-1.5 py-1 text-right">IGST (%)</th>
-                        <th className="border-r border-slate-800 px-1.5 py-1 text-right">
-                          IGST Amt (₹)
-                        </th>
-                      </>
-                    )}
-                    <th className="px-1.5 py-1 text-right">Total Tax (₹)</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {data.taxSummary.map((row) => (
-                    <tr
-                      key={`${row.hsnCode}-${row.gstRate}`}
-                      className="border-b border-slate-400 font-mono tabular-nums"
-                    >
-                      <td className="border-r border-slate-800 px-1.5 py-1 text-center">
-                        {row.hsnCode}
-                      </td>
-                      <td className="border-r border-slate-800 px-1.5 py-1 text-right">
-                        {formatInvoiceMoney(row.taxableAmountInr)}
-                      </td>
-                      {!data.isInterState ? (
-                        <>
-                          <td className="border-r border-slate-800 px-1 py-1 text-right">
-                            {row.cgstRate}%
+                        {!data.isInterState ? (
+                          <>
+                            <th className="border-r border-slate-800 px-1 py-1 text-right">CGST (%)</th>
+                            <th className="border-r border-slate-800 px-1.5 py-1 text-right">
+                              CGST Amt (₹)
+                            </th>
+                            <th className="border-r border-slate-800 px-1 py-1 text-right">SGST (%)</th>
+                            <th className="border-r border-slate-800 px-1.5 py-1 text-right">
+                              SGST Amt (₹)
+                            </th>
+                          </>
+                        ) : (
+                          <>
+                            <th className="border-r border-slate-800 px-1.5 py-1 text-right">IGST (%)</th>
+                            <th className="border-r border-slate-800 px-1.5 py-1 text-right">
+                              IGST Amt (₹)
+                            </th>
+                          </>
+                        )}
+                        <th className="px-1.5 py-1 text-right">Total Tax (₹)</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {data.taxSummary.map((row) => (
+                        <tr
+                          key={`${row.hsnCode}-${row.gstRate}`}
+                          className="border-b border-slate-400 font-mono tabular-nums"
+                        >
+                          <td className="border-r border-slate-800 px-1.5 py-1 text-center">
+                            {row.hsnCode}
                           </td>
                           <td className="border-r border-slate-800 px-1.5 py-1 text-right">
-                            {formatInvoiceMoney(row.cgstAmountInr)}
+                            {formatInvoiceMoney(row.taxableAmountInr)}
                           </td>
-                          <td className="border-r border-slate-800 px-1 py-1 text-right">
-                            {row.sgstRate}%
+                          {!data.isInterState ? (
+                            <>
+                              <td className="border-r border-slate-800 px-1 py-1 text-right">
+                                {row.cgstRate}%
+                              </td>
+                              <td className="border-r border-slate-800 px-1.5 py-1 text-right">
+                                {formatInvoiceMoney(row.cgstAmountInr)}
+                              </td>
+                              <td className="border-r border-slate-800 px-1 py-1 text-right">
+                                {row.sgstRate}%
+                              </td>
+                              <td className="border-r border-slate-800 px-1.5 py-1 text-right">
+                                {formatInvoiceMoney(row.sgstAmountInr)}
+                              </td>
+                            </>
+                          ) : (
+                            <>
+                              <td className="border-r border-slate-800 px-1.5 py-1 text-right">
+                                {row.igstRate}%
+                              </td>
+                              <td className="border-r border-slate-800 px-1.5 py-1 text-right">
+                                {formatInvoiceMoney(row.igstAmountInr)}
+                              </td>
+                            </>
+                          )}
+                          <td className="px-1.5 py-1 text-right font-bold">
+                            {formatInvoiceMoney(row.totalTaxInr)}
                           </td>
-                          <td className="border-r border-slate-800 px-1.5 py-1 text-right">
-                            {formatInvoiceMoney(row.sgstAmountInr)}
-                          </td>
-                        </>
-                      ) : (
-                        <>
-                          <td className="border-r border-slate-800 px-1.5 py-1 text-right">
-                            {row.igstRate}%
-                          </td>
-                          <td className="border-r border-slate-800 px-1.5 py-1 text-right">
-                            {formatInvoiceMoney(row.igstAmountInr)}
-                          </td>
-                        </>
-                      )}
-                      <td className="px-1.5 py-1 text-right font-bold">
-                        {formatInvoiceMoney(row.totalTaxInr)}
-                      </td>
-                    </tr>
-                  ))}
-                  <tr className="bg-slate-100 font-bold font-mono tabular-nums border-t border-slate-800">
-                    <td className="border-r border-slate-800 px-1.5 py-1 text-center">TOTAL</td>
-                    <td className="border-r border-slate-800 px-1.5 py-1 text-right">
-                      {formatInvoiceMoney(data.taxSummaryTotals.taxableAmountInr)}
-                    </td>
-                    {!data.isInterState ? (
-                      <>
-                        <td className="border-r border-slate-800 px-1 py-1" />
+                        </tr>
+                      ))}
+                      <tr className="bg-slate-100 font-bold font-mono tabular-nums border-t border-slate-800">
+                        <td className="border-r border-slate-800 px-1.5 py-1 text-center">TOTAL</td>
                         <td className="border-r border-slate-800 px-1.5 py-1 text-right">
-                          {formatInvoiceMoney(data.taxSummaryTotals.cgstAmountInr)}
+                          {formatInvoiceMoney(data.taxSummaryTotals.taxableAmountInr)}
                         </td>
-                        <td className="border-r border-slate-800 px-1 py-1" />
-                        <td className="border-r border-slate-800 px-1.5 py-1 text-right">
-                          {formatInvoiceMoney(data.taxSummaryTotals.sgstAmountInr)}
+                        {!data.isInterState ? (
+                          <>
+                            <td className="border-r border-slate-800 px-1 py-1" />
+                            <td className="border-r border-slate-800 px-1.5 py-1 text-right">
+                              {formatInvoiceMoney(data.taxSummaryTotals.cgstAmountInr)}
+                            </td>
+                            <td className="border-r border-slate-800 px-1 py-1" />
+                            <td className="border-r border-slate-800 px-1.5 py-1 text-right">
+                              {formatInvoiceMoney(data.taxSummaryTotals.sgstAmountInr)}
+                            </td>
+                          </>
+                        ) : (
+                          <>
+                            <td className="border-r border-slate-800 px-1.5 py-1" />
+                            <td className="border-r border-slate-800 px-1.5 py-1 text-right">
+                              {formatInvoiceMoney(data.taxSummaryTotals.igstAmountInr)}
+                            </td>
+                          </>
+                        )}
+                        <td className="px-1.5 py-1 text-right">
+                          {formatInvoiceMoney(data.taxSummaryTotals.totalTaxInr)}
                         </td>
-                      </>
-                    ) : (
-                      <>
-                        <td className="border-r border-slate-800 px-1.5 py-1" />
-                        <td className="border-r border-slate-800 px-1.5 py-1 text-right">
-                          {formatInvoiceMoney(data.taxSummaryTotals.igstAmountInr)}
-                        </td>
-                      </>
-                    )}
-                    <td className="px-1.5 py-1 text-right">
-                      {formatInvoiceMoney(data.taxSummaryTotals.totalTaxInr)}
-                    </td>
-                  </tr>
-                </tbody>
-              </table>
-            </div>
+                      </tr>
+                    </tbody>
+                  </table>
+                </div>
+              </>
+            ) : (
+              <>
+                <div className="bg-slate-100 border-b border-slate-800 px-2 py-1 font-bold text-[11px]">
+                  Billing &amp; Tax Note:
+                </div>
+                <div className="p-3 text-[10.5px] text-slate-700 space-y-1 flex-1">
+                  <div className="font-semibold text-slate-900">No GST / Tax Applied on This Invoice</div>
+                  <p>
+                    All line items on this invoice are billed without additional GST charges.
+                  </p>
+                </div>
+              </>
+            )}
           </div>
 
           {/* Right: Totals & Amount in Words */}
           <div className="sm:col-span-5 text-[10.5px]">
             <div className="p-2 space-y-1 border-b border-slate-800">
               <div className="flex justify-between">
-                <span>Subtotal (Taxable)</span>
+                <span>{data.hasTaxApplicable ? 'Subtotal (Taxable)' : 'Subtotal'}</span>
                 <span className="font-mono tabular-nums">₹ {formatInvoiceMoney(data.subtotalInr)}</span>
               </div>
-              <div className="flex justify-between">
-                <span>Delivery Charges</span>
-                <span className="font-mono tabular-nums">
-                  {data.isFreeDelivery
-                    ? 'Free Delivery'
-                    : `₹ ${formatInvoiceMoney(data.deliveryChargeInr)}`}
-                </span>
-              </div>
-              <div className="flex justify-between">
-                <span>GST</span>
-                <span className="font-mono tabular-nums">₹ {formatInvoiceMoney(data.totalTaxInr)}</span>
-              </div>
+              {data.totalDiscountInr > 0 && (
+                <div className="flex justify-between text-emerald-800">
+                  <span>Discount Applied</span>
+                  <span className="font-mono tabular-nums">-₹ {formatInvoiceMoney(data.totalDiscountInr)}</span>
+                </div>
+              )}
+              {(!data.isOfflineInvoice || data.deliveryChargeInr > 0) && (
+                <div className="flex justify-between">
+                  <span>Delivery Charges</span>
+                  <span className="font-mono tabular-nums">
+                    {data.isFreeDelivery
+                      ? 'Free Delivery'
+                      : `₹ ${formatInvoiceMoney(data.deliveryChargeInr)}`}
+                  </span>
+                </div>
+              )}
+              {data.hasTaxApplicable && (
+                <div className="flex justify-between">
+                  <span>GST</span>
+                  <span className="font-mono tabular-nums">₹ {formatInvoiceMoney(data.totalTaxInr)}</span>
+                </div>
+              )}
               <div className="flex justify-between">
                 <span>Round Off</span>
                 <span className="font-mono tabular-nums">
@@ -425,7 +467,7 @@ export function TaxInvoiceDocument({ order, settings, websiteContent }: TaxInvoi
         {/* Top Title Bar */}
         <div className="relative flex items-center justify-center mb-1.5 min-h-[22px]">
           <h2 className="font-display text-base font-bold tracking-tight text-slate-900">
-            Tax Invoice
+            {data.documentTitle}
           </h2>
           <span className="absolute right-0 text-[9px] font-semibold uppercase tracking-wide text-slate-600">
             ORIGINAL FOR RECIPIENT

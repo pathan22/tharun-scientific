@@ -1,4 +1,4 @@
-import type { Order, StoreSettings, WebsiteContent } from '../types/store';
+import type { OfflineSaleRecord, Order, StoreSettings, WebsiteContent } from '../types/store';
 import { normalizeGstRate, roundCurrency } from './pricing';
 
 export const INDIAN_GST_STATES: Array<{ code: string; name: string }> = [
@@ -245,6 +245,10 @@ export interface InvoiceTaxSummaryRow {
 }
 
 export interface ResolvedInvoiceData {
+  documentTitle: string;
+  hasTaxApplicable: boolean;
+  isOfflineInvoice: boolean;
+  offlinePaymentMode: string;
   invoiceNumber: string;
   invoiceDateFormatted: string;
   poNumber: string;
@@ -543,8 +547,13 @@ export function buildOrderInvoiceData(
 
   const signatureUrl = settings.invoiceSignatureUrl || '';
   const logoUrl = websiteContent?.logoUrl || '/assets/invoice/ts-logo.png';
+  const hasTaxApplicable = totalTaxInr > 0 || lines.some((l) => l.gstRate > 0);
 
   return {
+    documentTitle: hasTaxApplicable ? 'Tax Invoice' : 'Invoice',
+    hasTaxApplicable,
+    isOfflineInvoice: Boolean(order.isOfflineInvoice),
+    offlinePaymentMode: (order.offlinePaymentMode || '').trim().toUpperCase(),
     invoiceNumber: (order.invoiceNumber || order.orderNumber).trim(),
     invoiceDateFormatted: formatIndianDate(order.invoiceDate || order.createdAt),
     poNumber: (order.poNumber || '').trim(),
@@ -603,5 +612,145 @@ export function buildOrderInvoiceData(
       stampUrl,
       signatureUrl,
     },
+  };
+}
+
+export function buildOfflineSaleOrderSnapshot(
+  sale: OfflineSaleRecord,
+  settings: StoreSettings
+): Order {
+  const customerName = (sale.customerName || '').trim() || 'Counter Sale Customer';
+  const customerPhone = (sale.customerPhone || '').trim();
+  const customerEmail = (sale.customerEmail || '').trim();
+  const customerGstin = (sale.customerGstin || '').trim().toUpperCase();
+  const customerAddress = (sale.customerAddress || '').trim();
+  const customerState = (sale.customerState || '').trim();
+
+  const snapshotLines =
+    Array.isArray(sale.itemsSnapshot) && sale.itemsSnapshot.length > 0
+      ? sale.itemsSnapshot
+      : [
+          (() => {
+            const qty = Math.max(1, Math.floor(Number(sale.quantity) || 1));
+            const unitPrice = roundCurrency(Math.max(0, Number(sale.unitPriceInr) || 0));
+            const gross = roundCurrency(unitPrice * qty);
+            const discPct = roundCurrency(Math.max(0, Math.min(100, Number(sale.discountPercent) || 0)));
+            const discAmt =
+              typeof sale.discountAmountInr === 'number' && sale.discountAmountInr >= 0
+                ? roundCurrency(Math.min(gross, sale.discountAmountInr))
+                : roundCurrency((gross * discPct) / 100);
+            const taxable =
+              typeof sale.subtotalInr === 'number' && sale.subtotalInr >= 0
+                ? roundCurrency(sale.subtotalInr)
+                : roundCurrency(Math.max(0, gross - discAmt));
+            const gstRate = sale.gstApplied ? normalizeGstRate(sale.gstRate, 0) : 0;
+            const gstAmt =
+              typeof sale.gstInr === 'number' && sale.gstInr >= 0
+                ? roundCurrency(sale.gstInr)
+                : roundCurrency((taxable * gstRate) / 100);
+            return {
+              productId: sale.productId,
+              sku: sale.sku,
+              hsnCode: '',
+              name: sale.productName,
+              brand: '-',
+              packagingSize: '1 PK',
+              quantity: qty,
+              unitPriceInr: unitPrice,
+              discountPercent: discPct,
+              discountAmountInr: discAmt,
+              taxableAmountInr: taxable,
+              gstRate,
+              gstAmountInr: gstAmt,
+              lineTotalInr: roundCurrency(taxable + gstAmt),
+            };
+          })(),
+        ];
+
+  const items: Order['items'] = snapshotLines.map((line) => ({
+    productId: line.productId,
+    sku: line.sku,
+    hsnCode: line.hsnCode || '',
+    name: line.name,
+    brand: line.brand || '-',
+    packagingSize: line.packagingSize || '1 PK',
+    safetyClass: 'standard',
+    requiresDocumentation: false,
+    unitPriceInr: roundCurrency(line.unitPriceInr),
+    quantity: line.quantity,
+    discountPercent: roundCurrency(line.discountPercent || 0),
+    discountAmountInr: roundCurrency(line.discountAmountInr || 0),
+    taxableAmountInr: roundCurrency(line.taxableAmountInr),
+    lineTotalInr: roundCurrency(line.taxableAmountInr),
+    gstRate: roundCurrency(line.gstRate || 0),
+    gstAmountInr: roundCurrency(line.gstAmountInr || 0),
+    deliveryChargeInr: 0,
+    freeDelivery: true,
+  }));
+
+  const subtotalInr =
+    typeof sale.subtotalInr === 'number' && Number.isFinite(sale.subtotalInr)
+      ? roundCurrency(sale.subtotalInr)
+      : roundCurrency(items.reduce((acc, i) => acc + (i.taxableAmountInr || 0), 0));
+
+  const gstInr =
+    typeof sale.gstInr === 'number' && Number.isFinite(sale.gstInr)
+      ? roundCurrency(sale.gstInr)
+      : roundCurrency(items.reduce((acc, i) => acc + (i.gstAmountInr || 0), 0));
+
+  const rawTotal = roundCurrency(subtotalInr + gstInr);
+  const totalInr =
+    typeof sale.finalTotalInr === 'number' && Number.isFinite(sale.finalTotalInr)
+      ? roundCurrency(sale.finalTotalInr)
+      : typeof sale.totalAmountInr === 'number' && sale.totalAmountInr > 0
+      ? roundCurrency(sale.totalAmountInr)
+      : roundCurrency(rawTotal);
+
+  const roundOffInr =
+    typeof sale.roundOffInr === 'number' && Number.isFinite(sale.roundOffInr)
+      ? roundCurrency(sale.roundOffInr)
+      : roundCurrency(totalInr - rawTotal);
+
+  const addressSnapshot: Order['shippingAddress'] = {
+    recipientName: customerName,
+    phone: customerPhone,
+    line1: customerAddress,
+    city: '',
+    state: customerState || settings.state || '',
+    pinCode: '',
+  };
+
+  const invoiceNum = (sale.invoiceNumber || sale.receiptNumber).trim();
+  return {
+    id: sale.id,
+    orderNumber: sale.receiptNumber,
+    invoiceNumber: invoiceNum,
+    invoiceDate: sale.invoiceDate || sale.createdAt,
+    userId: 'offline-counter',
+    customerName,
+    customerEmail,
+    customerPhone,
+    billingName: customerName,
+    billingAddress: addressSnapshot,
+    shippingAddress: addressSnapshot,
+    customerGstin: customerGstin || undefined,
+    customerState: customerState || undefined,
+    placeOfSupply: customerState || settings.state || 'Andhra Pradesh',
+    taxMode: 'auto',
+    items,
+    subtotalInr,
+    gstInr,
+    deliveryChargeInr: 0,
+    roundOffInr,
+    totalInr,
+    receivedAmountInr: totalInr,
+    paymentMethod: sale.paymentMode === 'upi' ? 'upi_qr' : 'cod',
+    paymentStatus: 'paid_verified',
+    status: 'Delivered',
+    notes: sale.customerNote || sale.reason || undefined,
+    isOfflineInvoice: true,
+    offlinePaymentMode: sale.paymentMode,
+    createdAt: sale.createdAt,
+    updatedAt: sale.invoiceGeneratedAt || sale.createdAt,
   };
 }

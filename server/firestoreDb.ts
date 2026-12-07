@@ -4,8 +4,9 @@ import {
   INITIAL_CATEGORIES,
   INITIAL_STORE_SETTINGS,
 } from '../src/data/storeDefaults.ts';
-import { normalizeDeliveryCharge, normalizeGstRate } from '../src/utils/pricing.ts';
+import { normalizeDeliveryCharge, normalizeGstRate, roundCurrency } from '../src/utils/pricing.ts';
 import type {
+  AiAdminAction,
   AiSettings,
   AiStockProposal,
   AuditLogEntry,
@@ -20,12 +21,14 @@ import type {
   InventorySummary,
   InvoiceAuditEntry,
   OfflinePaymentMode,
+  OfflineSaleLineSnapshot,
   OfflineSaleRecord,
   OfflineSaleTransactionType,
   Order,
   OrderItem,
   OrderStatus,
   Product,
+  R2CleanupTask,
   Review,
   SavedAddress,
   StockImportPreviewRow,
@@ -403,12 +406,99 @@ function cleanOrderFromData(raw: Record<string, unknown>, idFallback?: string): 
       ? String(raw.complianceDocumentRef)
       : undefined,
     notes: raw.notes ? String(raw.notes) : undefined,
+    isDeleted: Boolean(raw.isDeleted),
+    deletedAt: raw.deletedAt ? String(raw.deletedAt) : undefined,
+    deletedBy: raw.deletedBy ? String(raw.deletedBy) : undefined,
+    deleteReason: raw.deleteReason ? String(raw.deleteReason) : undefined,
+    restoredAt: raw.restoredAt ? String(raw.restoredAt) : undefined,
+    restoredBy: raw.restoredBy ? String(raw.restoredBy) : undefined,
     invoiceAuditHistory: Array.isArray(raw.invoiceAuditHistory)
       ? (raw.invoiceAuditHistory as InvoiceAuditEntry[])
       : undefined,
     createdAt: String(raw.createdAt || ''),
     updatedAt: String(raw.updatedAt || ''),
   };
+}
+
+function cleanOfflineSaleFromData(raw: Record<string, unknown>, idFallback?: string): OfflineSaleRecord {
+  return {
+    id: String(raw.id || idFallback || ''),
+    receiptNumber: String(raw.receiptNumber || ''),
+    transactionType: String(raw.transactionType || 'sale') as OfflineSaleTransactionType,
+    productId: String(raw.productId || ''),
+    sku: String(raw.sku || ''),
+    barcode: raw.barcode ? String(raw.barcode) : undefined,
+    productName: String(raw.productName || ''),
+    unitPriceInr: Number(raw.unitPriceInr || 0),
+    quantity: Number(raw.quantity || 0),
+    totalAmountInr: Number(raw.totalAmountInr || 0),
+    previousAvailable: Number(raw.previousAvailable || 0),
+    newAvailable: Number(raw.newAvailable || 0),
+    stockDelta: Number(raw.stockDelta || 0),
+    reason: String(raw.reason || ''),
+    customerNote: raw.customerNote ? String(raw.customerNote) : undefined,
+    paymentMode: String(raw.paymentMode || 'cash') as OfflinePaymentMode,
+    relatedSaleId: raw.relatedSaleId ? String(raw.relatedSaleId) : undefined,
+    adminEmail: String(raw.adminEmail || ''),
+    adminUsername: rFallbackStr(raw.adminUsername),
+    invoiceNumber: rFallbackStr(raw.invoiceNumber),
+    invoiceDate: rFallbackStr(raw.invoiceDate),
+    invoiceGeneratedAt: rFallbackStr(raw.invoiceGeneratedAt),
+    invoiceGeneratedBy: rFallbackStr(raw.invoiceGeneratedBy),
+    invoicePdfStorageKey: rFallbackStr(raw.invoicePdfStorageKey),
+    customerName: rFallbackStr(raw.customerName),
+    customerPhone: rFallbackStr(raw.customerPhone),
+    customerEmail: rFallbackStr(raw.customerEmail),
+    customerGstin: rFallbackStr(raw.customerGstin),
+    customerAddress: rFallbackStr(raw.customerAddress),
+    customerState: rFallbackStr(raw.customerState),
+    discountPercent:
+      raw.discountPercent !== undefined && raw.discountPercent !== null
+        ? Number(raw.discountPercent)
+        : undefined,
+    discountAmountInr:
+      raw.discountAmountInr !== undefined && raw.discountAmountInr !== null
+        ? Number(raw.discountAmountInr)
+        : undefined,
+    subtotalInr:
+      raw.subtotalInr !== undefined && raw.subtotalInr !== null
+        ? Number(raw.subtotalInr)
+        : undefined,
+    gstRate:
+      raw.gstRate !== undefined && raw.gstRate !== null ? Number(raw.gstRate) : undefined,
+    gstApplied: Boolean(raw.gstApplied),
+    gstInr: raw.gstInr !== undefined && raw.gstInr !== null ? Number(raw.gstInr) : undefined,
+    roundOffInr:
+      raw.roundOffInr !== undefined && raw.roundOffInr !== null
+        ? Number(raw.roundOffInr)
+        : undefined,
+    finalTotalInr:
+      raw.finalTotalInr !== undefined && raw.finalTotalInr !== null
+        ? Number(raw.finalTotalInr)
+        : undefined,
+    itemsSnapshot: Array.isArray(raw.itemsSnapshot)
+      ? (raw.itemsSnapshot as OfflineSaleLineSnapshot[])
+      : undefined,
+    createdAt: String(raw.createdAt || ''),
+  };
+}
+
+function rFallbackStr(v: unknown): string | undefined {
+  if (v === undefined || v === null) return undefined;
+  const s = String(v).trim();
+  return s ? s : undefined;
+}
+
+function formatIstDateCompact(dateInput?: string | Date): string {
+  const dt = dateInput ? new Date(dateInput) : new Date();
+  const safe = Number.isNaN(dt.getTime()) ? new Date() : dt;
+  const fmt = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Kolkata',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).format(safe);
+  return fmt.replace(/-/g, '');
 }
 
 function stripUndefined<T extends Record<string, unknown>>(obj: T): Record<string, unknown> {
@@ -482,6 +572,7 @@ export interface FullBackupSnapshot {
     stock_movements: StockMovement[];
     inventory_import_batches: StockImportBatchRecord[];
     ai_stock_proposals: AiStockProposal[];
+    ai_admin_actions?: AiAdminAction[];
     offline_sales: OfflineSaleRecord[];
     ai_unanswered_questions: UnansweredQuestion[];
     catalogue_documents: CatalogueDocWithStorageKey[];
@@ -669,13 +760,28 @@ export class FirestoreDataStore {
 
     const lower = needle.toLowerCase();
     const products = await this.listProducts();
-    return (
+    const exact =
       products.find(
         (p) =>
           p.sku.trim().toLowerCase() === lower ||
           (p.barcode && normalizeBarcodeString(p.barcode).toLowerCase() === lower)
-      ) || null
-    );
+      ) || null;
+    if (exact) return exact;
+
+    if (/^\d{12,13}$/.test(needle)) {
+      const alt =
+        needle.length === 13 && needle.startsWith('0')
+          ? needle.slice(1)
+          : needle.length === 12
+          ? `0${needle}`
+          : '';
+      if (alt) {
+        return (
+          products.find((p) => p.barcode && normalizeBarcodeString(p.barcode) === alt) || null
+        );
+      }
+    }
+    return null;
   }
 
   async isSkuTaken(sku: string, excludeProductId?: string): Promise<boolean> {
@@ -1371,18 +1477,35 @@ export class FirestoreDataStore {
   }
 
   // ---- Orders & Invoices ----
-  async isInvoiceNumberTaken(invoiceNumber: string, excludeOrderId?: string): Promise<boolean> {
+  async isInvoiceNumberTaken(
+    invoiceNumber: string,
+    excludeOrderId?: string,
+    excludeOfflineSaleId?: string
+  ): Promise<boolean> {
     const clean = invoiceNumber.trim().toLowerCase();
     if (!clean) return false;
     const idxSnap = await this.fs.collection('invoice_number_index').doc(clean).get();
     if (idxSnap.exists) {
-      const ownerId = String(idxSnap.data()?.orderId || '');
-      if (!excludeOrderId || ownerId !== excludeOrderId) return true;
+      const ownerOrderId = String(idxSnap.data()?.orderId || '');
+      const ownerOffId = String(idxSnap.data()?.offlineSaleId || '');
+      const matchesExcludedOrder = Boolean(excludeOrderId && ownerOrderId === excludeOrderId);
+      const matchesExcludedOffline = Boolean(
+        excludeOfflineSaleId && ownerOffId === excludeOfflineSaleId
+      );
+      if (!matchesExcludedOrder && !matchesExcludedOffline) return true;
     }
     const orders = await this.listOrders();
-    return orders.some(
-      (o) =>
-        (o.invoiceNumber || '').trim().toLowerCase() === clean && o.id !== excludeOrderId
+    if (
+      orders.some(
+        (o) => (o.invoiceNumber || '').trim().toLowerCase() === clean && o.id !== excludeOrderId
+      )
+    ) {
+      return true;
+    }
+    const offlineSales = await this.listOfflineSales(500);
+    return offlineSales.some(
+      (s) =>
+        (s.invoiceNumber || '').trim().toLowerCase() === clean && s.id !== excludeOfflineSaleId
     );
   }
 
@@ -1424,6 +1547,7 @@ export class FirestoreDataStore {
       : await this.fs.collection('orders').get();
     const list = snap.docs
       .map((d) => cleanOrderFromData(d.data(), d.id))
+      .filter((ord) => (userId ? !ord.isDeleted : true))
       .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
 
     if (!userId) {
@@ -1862,6 +1986,74 @@ export class FirestoreDataStore {
       );
   }
 
+  async softDeleteOrderAtomic(
+    id: string,
+    adminEmail: string,
+    reason = ''
+  ): Promise<OrderRecordWithProofFile> {
+    const orderRef = this.fs.collection('orders').doc(id);
+    const resultOrder = await this.fs.runTransaction<OrderRecordWithProofFile>(async (tx) => {
+      const snap = await tx.get(orderRef);
+      if (!snap.exists) {
+        throw new DataStoreError('Order not found.', 404);
+      }
+      const existing = cleanOrderFromData(snap.data() || {}, id);
+      if (existing.isDeleted) {
+        throw new DataStoreError('Order is already archived/deleted.', 400);
+      }
+      const now = new Date().toISOString();
+      const cleanReason = reason.trim().slice(0, 300) || undefined;
+      const updates = stripUndefined({
+        isDeleted: true,
+        deletedAt: now,
+        deletedBy: adminEmail,
+        deleteReason: cleanReason || '',
+        updatedAt: now,
+      });
+      tx.update(orderRef, updates);
+      return {
+        ...existing,
+        isDeleted: true,
+        deletedAt: now,
+        deletedBy: adminEmail,
+        deleteReason: cleanReason,
+        updatedAt: now,
+      };
+    });
+    resultOrder.invoiceAuditHistory = await this.listInvoiceAuditLogs(id);
+    return resultOrder;
+  }
+
+  async restoreOrderAtomic(id: string, adminEmail: string): Promise<OrderRecordWithProofFile> {
+    const orderRef = this.fs.collection('orders').doc(id);
+    const resultOrder = await this.fs.runTransaction<OrderRecordWithProofFile>(async (tx) => {
+      const snap = await tx.get(orderRef);
+      if (!snap.exists) {
+        throw new DataStoreError('Order not found.', 404);
+      }
+      const existing = cleanOrderFromData(snap.data() || {}, id);
+      if (!existing.isDeleted) {
+        throw new DataStoreError('Order is already active.', 400);
+      }
+      const now = new Date().toISOString();
+      tx.update(orderRef, {
+        isDeleted: false,
+        restoredAt: now,
+        restoredBy: adminEmail,
+        updatedAt: now,
+      });
+      return {
+        ...existing,
+        isDeleted: false,
+        restoredAt: now,
+        restoredBy: adminEmail,
+        updatedAt: now,
+      };
+    });
+    resultOrder.invoiceAuditHistory = await this.listInvoiceAuditLogs(id);
+    return resultOrder;
+  }
+
   // ---- Inventory, Stock Movements & Import Batches ----
   async syncMissingInventoryRows(): Promise<void> {
     const [prodSnap, invSnap] = await Promise.all([
@@ -2234,29 +2426,7 @@ export class FirestoreDataStore {
   async getOfflineSaleById(id: string): Promise<OfflineSaleRecord | null> {
     const snap = await this.fs.collection('offline_sales').doc(id).get();
     if (!snap.exists) return null;
-    const r = snap.data() || {};
-    return {
-      id: String(r.id || snap.id),
-      receiptNumber: String(r.receiptNumber || ''),
-      transactionType: String(r.transactionType || 'sale') as OfflineSaleTransactionType,
-      productId: String(r.productId || ''),
-      sku: String(r.sku || ''),
-      barcode: r.barcode ? String(r.barcode) : undefined,
-      productName: String(r.productName || ''),
-      unitPriceInr: Number(r.unitPriceInr || 0),
-      quantity: Number(r.quantity || 0),
-      totalAmountInr: Number(r.totalAmountInr || 0),
-      previousAvailable: Number(r.previousAvailable || 0),
-      newAvailable: Number(r.newAvailable || 0),
-      stockDelta: Number(r.stockDelta || 0),
-      reason: String(r.reason || ''),
-      customerNote: r.customerNote ? String(r.customerNote) : undefined,
-      paymentMode: String(r.paymentMode || 'cash') as OfflinePaymentMode,
-      relatedSaleId: r.relatedSaleId ? String(r.relatedSaleId) : undefined,
-      adminEmail: String(r.adminEmail || ''),
-      adminUsername: r.adminUsername ? String(r.adminUsername) : undefined,
-      createdAt: String(r.createdAt || ''),
-    };
+    return cleanOfflineSaleFromData(snap.data() || {}, snap.id);
   }
 
   async listOfflineSales(limit = 200): Promise<OfflineSaleRecord[]> {
@@ -2266,31 +2436,7 @@ export class FirestoreDataStore {
       .orderBy('createdAt', 'desc')
       .limit(safeLimit)
       .get();
-    return snap.docs.map((d) => {
-      const r = d.data();
-      return {
-        id: String(r.id || d.id),
-        receiptNumber: String(r.receiptNumber || ''),
-        transactionType: String(r.transactionType || 'sale') as OfflineSaleTransactionType,
-        productId: String(r.productId || ''),
-        sku: String(r.sku || ''),
-        barcode: r.barcode ? String(r.barcode) : undefined,
-        productName: String(r.productName || ''),
-        unitPriceInr: Number(r.unitPriceInr || 0),
-        quantity: Number(r.quantity || 0),
-        totalAmountInr: Number(r.totalAmountInr || 0),
-        previousAvailable: Number(r.previousAvailable || 0),
-        newAvailable: Number(r.newAvailable || 0),
-        stockDelta: Number(r.stockDelta || 0),
-        reason: String(r.reason || ''),
-        customerNote: r.customerNote ? String(r.customerNote) : undefined,
-        paymentMode: String(r.paymentMode || 'cash') as OfflinePaymentMode,
-        relatedSaleId: r.relatedSaleId ? String(r.relatedSaleId) : undefined,
-        adminEmail: String(r.adminEmail || ''),
-        adminUsername: r.adminUsername ? String(r.adminUsername) : undefined,
-        createdAt: String(r.createdAt || ''),
-      };
-    });
+    return snap.docs.map((d) => cleanOfflineSaleFromData(d.data(), d.id));
   }
 
   async recordOfflineSaleAtomic(params: {
@@ -2304,6 +2450,15 @@ export class FirestoreDataStore {
     relatedSaleId?: string;
     adminEmail: string;
     adminUsername?: string;
+    discountPercent?: number;
+    applyGst?: boolean;
+    generateInvoice?: boolean;
+    customerName?: string;
+    customerPhone?: string;
+    customerEmail?: string;
+    customerGstin?: string;
+    customerAddress?: string;
+    customerState?: string;
   }): Promise<{ saleRecord: OfflineSaleRecord; item: InventoryItem; movement: StockMovement }> {
     const {
       productIdOrSkuOrBarcode,
@@ -2316,6 +2471,15 @@ export class FirestoreDataStore {
       relatedSaleId = '',
       adminEmail,
       adminUsername = '',
+      discountPercent = 0,
+      applyGst = false,
+      generateInvoice = false,
+      customerName = '',
+      customerPhone = '',
+      customerEmail = '',
+      customerGstin = '',
+      customerAddress = '',
+      customerState = '',
     } = params;
 
     if (!['sale', 'return', 'correction'].includes(transactionType)) {
@@ -2327,6 +2491,10 @@ export class FirestoreDataStore {
     if (quantity > 100000) {
       throw new DataStoreError('Quantity exceeds maximum single transaction limit.', 400);
     }
+    const cleanDiscPct =
+      transactionType === 'sale'
+        ? roundCurrency(Math.max(0, Math.min(100, Number(discountPercent) || 0)))
+        : 0;
 
     const foundProd = await this.findProductByIdentifier(productIdOrSkuOrBarcode);
     if (!foundProd) {
@@ -2353,6 +2521,11 @@ export class FirestoreDataStore {
       transactionType === 'sale' ? 'OFF' : transactionType === 'return' ? 'RET' : 'COR';
     const receiptNumber = `${prefix}-${new Date().getFullYear()}-${String(Date.now()).slice(-5)}${Math.floor(10 + Math.random() * 89)}`;
 
+    const shouldGenInvoice = Boolean(generateInvoice && transactionType === 'sale');
+    const candidateInvoiceNumber = shouldGenInvoice
+      ? `OFF-INV-${formatIstDateCompact()}-${String(Math.floor(1000 + Math.random() * 9000))}`
+      : '';
+
     let out: { saleRecord: OfflineSaleRecord; item: InventoryItem; movement: StockMovement } | null =
       null;
 
@@ -2362,11 +2535,15 @@ export class FirestoreDataStore {
       const refSaleRef = relatedSaleId.trim()
         ? this.fs.collection('offline_sales').doc(relatedSaleId.trim())
         : null;
+      const invIdxRef = candidateInvoiceNumber
+        ? this.fs.collection('invoice_number_index').doc(candidateInvoiceNumber.toLowerCase())
+        : null;
 
-      const [prodSnap, invSnap, refSaleSnap] = await Promise.all([
+      const [prodSnap, invSnap, refSaleSnap, invIdxSnap] = await Promise.all([
         tx.get(prodRef),
         tx.get(invRef),
         refSaleRef ? tx.get(refSaleRef) : Promise.resolve(null),
+        invIdxRef ? tx.get(invIdxRef) : Promise.resolve(null),
       ]);
 
       if (!prodSnap.exists) {
@@ -2374,6 +2551,12 @@ export class FirestoreDataStore {
       }
       if (refSaleRef && !refSaleSnap?.exists) {
         throw new DataStoreError('Referenced offline sale record not found.', 404);
+      }
+      if (invIdxSnap?.exists) {
+        throw new DataStoreError(
+          `Generated invoice number "${candidateInvoiceNumber}" collided; please retry.`,
+          409
+        );
       }
       const relatedReceipt = refSaleSnap?.data()?.receiptNumber
         ? String(refSaleSnap.data()!.receiptNumber)
@@ -2448,22 +2631,61 @@ export class FirestoreDataStore {
       };
       tx.set(this.fs.collection('stock_movements').doc(movement.id), stripUndefined({ ...movement }));
 
-      const totalAmountInr =
-        transactionType === 'sale' || transactionType === 'return'
-          ? Math.round(prod.priceInr * quantity * 100) / 100
+      const unitPriceInr = roundCurrency(Math.max(0, prod.priceInr));
+      const grossInr = roundCurrency(unitPriceInr * quantity);
+      const discountAmountInr =
+        cleanDiscPct > 0 ? roundCurrency((grossInr * cleanDiscPct) / 100) : 0;
+      const subtotalInr =
+        transactionType === 'correction' ? 0 : roundCurrency(Math.max(0, grossInr - discountAmountInr));
+      const effectiveGstApplied = Boolean(applyGst && transactionType === 'sale');
+      const effectiveGstRate = effectiveGstApplied ? normalizeGstRate(prod.gstRate, 0) : 0;
+      const gstInr =
+        effectiveGstApplied && effectiveGstRate > 0 && transactionType === 'sale'
+          ? roundCurrency((subtotalInr * effectiveGstRate) / 100)
           : 0;
+      const rawTotal = roundCurrency(subtotalInr + gstInr);
+      const finalTotalInr =
+        transactionType === 'correction' ? 0 : Math.round(rawTotal);
+      const roundOffInr =
+        transactionType === 'correction' ? 0 : roundCurrency(finalTotalInr - rawTotal);
+
+      const lineSnapshot: OfflineSaleLineSnapshot = {
+        productId: prod.id,
+        sku: prod.sku,
+        hsnCode: prod.hsnCode || undefined,
+        name: prod.name,
+        brand: prod.brand || '-',
+        packagingSize: prod.packagingSize || '1 PK',
+        quantity,
+        unitPriceInr,
+        discountPercent: cleanDiscPct,
+        discountAmountInr,
+        taxableAmountInr: subtotalInr,
+        gstRate: effectiveGstRate,
+        gstAmountInr: gstInr,
+        lineTotalInr: roundCurrency(subtotalInr + gstInr),
+      };
+
+      const saleId = `offsale-${Date.now()}-${crypto.randomUUID().slice(0, 6)}`;
+      if (invIdxRef && candidateInvoiceNumber) {
+        tx.set(invIdxRef, {
+          offlineSaleId: saleId,
+          invoiceNumber: candidateInvoiceNumber,
+          createdAt: now,
+        });
+      }
 
       const saleRecord: OfflineSaleRecord = {
-        id: `offsale-${Date.now()}-${crypto.randomUUID().slice(0, 6)}`,
+        id: saleId,
         receiptNumber,
         transactionType,
         productId: prod.id,
         sku: prod.sku,
         barcode: prod.barcode,
         productName: prod.name,
-        unitPriceInr: prod.priceInr,
+        unitPriceInr,
         quantity,
-        totalAmountInr,
+        totalAmountInr: transactionType === 'correction' ? 0 : finalTotalInr,
         previousAvailable: existing.availableQuantity,
         newAvailable,
         stockDelta: movement.quantityDelta,
@@ -2473,6 +2695,25 @@ export class FirestoreDataStore {
         relatedSaleId: relatedSaleId.trim() || undefined,
         adminEmail,
         adminUsername: adminUsername || undefined,
+        invoiceNumber: candidateInvoiceNumber || undefined,
+        invoiceDate: candidateInvoiceNumber ? now : undefined,
+        invoiceGeneratedAt: candidateInvoiceNumber ? now : undefined,
+        invoiceGeneratedBy: candidateInvoiceNumber ? performedBy : undefined,
+        customerName: customerName.trim().slice(0, 120) || undefined,
+        customerPhone: customerPhone.trim().slice(0, 30) || undefined,
+        customerEmail: customerEmail.trim().slice(0, 120) || undefined,
+        customerGstin: customerGstin.trim().toUpperCase().slice(0, 20) || undefined,
+        customerAddress: customerAddress.trim().slice(0, 240) || undefined,
+        customerState: customerState.trim().slice(0, 60) || undefined,
+        discountPercent: cleanDiscPct,
+        discountAmountInr,
+        subtotalInr,
+        gstRate: effectiveGstRate,
+        gstApplied: effectiveGstApplied,
+        gstInr,
+        roundOffInr,
+        finalTotalInr,
+        itemsSnapshot: transactionType === 'correction' ? [] : [lineSnapshot],
         createdAt: now,
       };
       tx.set(this.fs.collection('offline_sales').doc(saleRecord.id), stripUndefined({ ...saleRecord }));
@@ -2494,6 +2735,119 @@ export class FirestoreDataStore {
     this.invalidateCache('products');
     if (!out) throw new DataStoreError('Offline transaction failed.', 500);
     return out;
+  }
+
+  async ensureOfflineSaleInvoiceAtomic(
+    saleId: string,
+    adminEmail: string
+  ): Promise<{ sale: OfflineSaleRecord; created: boolean }> {
+    const cleanId = saleId.trim();
+    if (!cleanId) throw new DataStoreError('Offline sale ID is required.', 400);
+
+    const saleRef = this.fs.collection('offline_sales').doc(cleanId);
+    const existingPre = await this.getOfflineSaleById(cleanId);
+    if (!existingPre) throw new DataStoreError('Offline sale record not found.', 404);
+    if (existingPre.invoiceNumber?.trim()) {
+      return { sale: existingPre, created: false };
+    }
+    if (existingPre.transactionType !== 'sale') {
+      throw new DataStoreError(
+        'Invoices can only be generated for completed offline sale transactions.',
+        400
+      );
+    }
+
+    const candidateNumber = `OFF-INV-${formatIstDateCompact(existingPre.createdAt)}-${String(
+      Math.floor(1000 + Math.random() * 9000)
+    )}`;
+    const idxRef = this.fs
+      .collection('invoice_number_index')
+      .doc(candidateNumber.toLowerCase());
+
+    let updated: OfflineSaleRecord | null = null;
+    let created = false;
+
+    await this.fs.runTransaction(async (tx) => {
+      const [saleSnap, idxSnap] = await Promise.all([tx.get(saleRef), tx.get(idxRef)]);
+      if (!saleSnap.exists) throw new DataStoreError('Offline sale record not found.', 404);
+      const current = cleanOfflineSaleFromData(saleSnap.data() || {}, cleanId);
+      if (current.invoiceNumber?.trim()) {
+        updated = current;
+        created = false;
+        return;
+      }
+      if (current.transactionType !== 'sale') {
+        throw new DataStoreError(
+          'Invoices can only be generated for completed offline sale transactions.',
+          400
+        );
+      }
+      if (idxSnap.exists) {
+        throw new DataStoreError('Generated invoice number collided; please retry.', 409);
+      }
+
+      const now = new Date().toISOString();
+      const invoiceDate = current.createdAt || now;
+      const itemsSnapshot: OfflineSaleLineSnapshot[] =
+        Array.isArray(current.itemsSnapshot) && current.itemsSnapshot.length > 0
+          ? current.itemsSnapshot
+          : [
+              {
+                productId: current.productId,
+                sku: current.sku,
+                name: current.productName,
+                brand: '-',
+                packagingSize: '1 PK',
+                quantity: current.quantity,
+                unitPriceInr: current.unitPriceInr,
+                discountPercent: current.discountPercent || 0,
+                discountAmountInr: current.discountAmountInr || 0,
+                taxableAmountInr:
+                  current.subtotalInr !== undefined ? current.subtotalInr : current.totalAmountInr,
+                gstRate: current.gstApplied ? current.gstRate || 0 : 0,
+                gstAmountInr: current.gstInr || 0,
+                lineTotalInr:
+                  current.finalTotalInr !== undefined
+                    ? current.finalTotalInr
+                    : current.totalAmountInr,
+              },
+            ];
+
+      tx.set(idxRef, {
+        offlineSaleId: current.id,
+        invoiceNumber: candidateNumber,
+        createdAt: now,
+      });
+      tx.update(
+        saleRef,
+        stripUndefined({
+          invoiceNumber: candidateNumber,
+          invoiceDate,
+          invoiceGeneratedAt: now,
+          invoiceGeneratedBy: adminEmail,
+          itemsSnapshot,
+        })
+      );
+
+      updated = {
+        ...current,
+        invoiceNumber: candidateNumber,
+        invoiceDate,
+        invoiceGeneratedAt: now,
+        invoiceGeneratedBy: adminEmail,
+        itemsSnapshot,
+      };
+      created = true;
+    });
+
+    if (!updated) throw new DataStoreError('Failed to generate offline invoice.', 500);
+    return { sale: updated, created };
+  }
+
+  async setOfflineSaleInvoicePdfKey(saleId: string, storageKey: string): Promise<void> {
+    await this.fs.collection('offline_sales').doc(saleId).update({
+      invoicePdfStorageKey: storageKey,
+    });
   }
 
   // ---- Stock Import Batches ----
@@ -2882,6 +3236,278 @@ export class FirestoreDataStore {
       proposal.status = 'cancelled';
     }
     return proposal;
+  }
+
+  // ---- AI Admin Actions (Add/Update Product, Delete/Restore/Status Order) ----
+  async insertAiAdminAction(action: AiAdminAction): Promise<void> {
+    await this.fs.collection('ai_admin_actions').doc(action.id).set(stripUndefined({ ...action }));
+  }
+
+  async getAiAdminAction(actionId: string): Promise<AiAdminAction | null> {
+    const snap = await this.fs.collection('ai_admin_actions').doc(actionId).get();
+    if (!snap.exists) return null;
+    const r = snap.data() || {};
+    return {
+      id: String(r.id || snap.id),
+      actionType: String(r.actionType) as AiAdminAction['actionType'],
+      title: String(r.title || ''),
+      summary: String(r.summary || ''),
+      targetId: r.targetId ? String(r.targetId) : undefined,
+      targetLabel: r.targetLabel ? String(r.targetLabel) : undefined,
+      payload: (r.payload || {}) as Record<string, unknown>,
+      previewBefore: (r.previewBefore || undefined) as Record<string, unknown> | undefined,
+      previewAfter: (r.previewAfter || undefined) as Record<string, unknown> | undefined,
+      status: String(r.status || 'pending') as AiAdminAction['status'],
+      proposedBy: String(r.proposedBy || ''),
+      createdAt: String(r.createdAt || ''),
+      expiresAt: String(r.expiresAt || ''),
+      confirmedAt: r.confirmedAt ? String(r.confirmedAt) : undefined,
+      confirmedBy: r.confirmedBy ? String(r.confirmedBy) : undefined,
+      result: (r.result || undefined) as Record<string, unknown> | undefined,
+    };
+  }
+
+  async confirmAiAdminActionAtomic(
+    actionId: string,
+    adminEmail: string
+  ): Promise<{ action: AiAdminAction; product?: Product; order?: OrderRecordWithProofFile }> {
+    const cleanId = actionId.trim();
+    if (!cleanId) throw new DataStoreError('Action ID is required.', 400);
+
+    const actionRef = this.fs.collection('ai_admin_actions').doc(cleanId);
+    const pre = await this.getAiAdminAction(cleanId);
+    if (!pre) throw new DataStoreError('AI admin action not found.', 404);
+    if (pre.status !== 'pending') {
+      throw new DataStoreError(`This action has already been ${pre.status}.`, 400);
+    }
+    if (new Date(pre.expiresAt).getTime() <= Date.now()) {
+      await actionRef.update({ status: 'expired' });
+      throw new DataStoreError(
+        'This AI action proposal expired (15-minute confirmation window). Ask Tharun AI Assistant to prepare a fresh one.',
+        400
+      );
+    }
+
+    if (pre.actionType === 'update_order_status') {
+      const targetOrderId = String(pre.targetId || pre.payload.orderId || '').trim();
+      const nextStatus = String(pre.payload.status || '').trim() as OrderStatus;
+      if (!targetOrderId || !nextStatus) {
+        throw new DataStoreError('Invalid order status action payload.', 400);
+      }
+      const updatedOrder = await this.updateOrderStatusAtomic(
+        targetOrderId,
+        { status: nextStatus },
+        adminEmail
+      );
+      const now = new Date().toISOString();
+      const confirmedAction: AiAdminAction = {
+        ...pre,
+        status: 'confirmed',
+        confirmedAt: now,
+        confirmedBy: adminEmail,
+        result: { orderId: updatedOrder.id, orderNumber: updatedOrder.orderNumber, status: updatedOrder.status },
+      };
+      await actionRef.update(stripUndefined({ ...confirmedAction }));
+      return { action: confirmedAction, order: updatedOrder };
+    }
+
+    if (pre.actionType === 'delete_order') {
+      const targetOrderId = String(pre.targetId || pre.payload.orderId || '').trim();
+      if (!targetOrderId) throw new DataStoreError('Missing target order ID.', 400);
+      const deletedOrder = await this.softDeleteOrderAtomic(
+        targetOrderId,
+        adminEmail,
+        String(pre.payload.reason || '')
+      );
+      const now = new Date().toISOString();
+      const confirmedAction: AiAdminAction = {
+        ...pre,
+        status: 'confirmed',
+        confirmedAt: now,
+        confirmedBy: adminEmail,
+        result: {
+          orderId: deletedOrder.id,
+          orderNumber: deletedOrder.orderNumber,
+          isDeleted: true,
+        },
+      };
+      await actionRef.update(stripUndefined({ ...confirmedAction }));
+      return { action: confirmedAction, order: deletedOrder };
+    }
+
+    if (pre.actionType === 'restore_order') {
+      const targetOrderId = String(pre.targetId || pre.payload.orderId || '').trim();
+      if (!targetOrderId) throw new DataStoreError('Missing target order ID.', 400);
+      const restoredOrder = await this.restoreOrderAtomic(targetOrderId, adminEmail);
+      const now = new Date().toISOString();
+      const confirmedAction: AiAdminAction = {
+        ...pre,
+        status: 'confirmed',
+        confirmedAt: now,
+        confirmedBy: adminEmail,
+        result: {
+          orderId: restoredOrder.id,
+          orderNumber: restoredOrder.orderNumber,
+          isDeleted: false,
+        },
+      };
+      await actionRef.update(stripUndefined({ ...confirmedAction }));
+      return { action: confirmedAction, order: restoredOrder };
+    }
+
+    if (pre.actionType === 'add_product') {
+      const p = pre.payload;
+      const generatedBarcode =
+        normalizeBarcodeString(String(p.barcode || '')) ||
+        (await this.generateUniqueCode128Barcode());
+      const now = new Date().toISOString();
+      const productId = `prod-${Date.now()}-${crypto.randomUUID().slice(0, 5)}`;
+      const name = String(p.name || '').trim();
+      const sku = String(p.sku || '').trim();
+      const priceInr = roundCurrency(Math.max(0, Number(p.priceInr) || 0));
+      const stockQuantity = Math.max(0, Math.floor(Number(p.stockQuantity) || 0));
+      const gstRate = normalizeGstRate(p.gstRate, 18);
+      const categoryId = String(p.categoryId || '').trim();
+      const categoryName = String(p.categoryName || '').trim();
+      const slugBase = name
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, '-')
+        .replace(/^-|-$/g, '')
+        .slice(0, 64);
+
+      const newProduct: Product = {
+        id: productId,
+        slug: `${slugBase || 'product'}-${productId.slice(-4)}`,
+        sku,
+        barcode: generatedBarcode,
+        hsnCode: p.hsnCode ? String(p.hsnCode).trim() : undefined,
+        name,
+        brand: String(p.brand || 'Tharun Scientific').trim(),
+        manufacturer: p.manufacturer ? String(p.manufacturer).trim() : undefined,
+        categoryId,
+        categoryName,
+        description: String(p.description || '').trim(),
+        priceInr,
+        mrpInr:
+          p.mrpInr !== undefined && p.mrpInr !== null && Number(p.mrpInr) > 0
+            ? roundCurrency(Number(p.mrpInr))
+            : undefined,
+        gstRate,
+        deliveryChargeInr: normalizeDeliveryCharge(p.deliveryChargeInr, 0),
+        freeDelivery: Boolean(p.freeDelivery),
+        packagingSize: p.packagingSize ? String(p.packagingSize).trim() : undefined,
+        specifications:
+          p.specifications && typeof p.specifications === 'object'
+            ? (p.specifications as Record<string, string>)
+            : {},
+        stockQuantity,
+        availability: computeInventoryStatus(stockQuantity, 5),
+        safetyClass: 'standard',
+        requiresDocumentation: false,
+        isSampleData: false,
+        isFeatured: Boolean(p.isFeatured),
+        isBestSeller: Boolean(p.isBestSeller),
+        isNewArrival: Boolean(p.isNewArrival ?? true),
+        isOffer: Boolean(p.isOffer),
+        images: [],
+        keywords: [],
+        createdAt: now,
+        updatedAt: now,
+      };
+
+      await this.upsertProductRow(newProduct);
+      await this.syncProductInventoryOnSave(newProduct, adminEmail, 'manual');
+
+      const confirmedAction: AiAdminAction = {
+        ...pre,
+        targetId: newProduct.id,
+        status: 'confirmed',
+        confirmedAt: now,
+        confirmedBy: adminEmail,
+        result: {
+          productId: newProduct.id,
+          sku: newProduct.sku,
+          barcode: newProduct.barcode,
+          name: newProduct.name,
+          priceInr: newProduct.priceInr,
+          stockQuantity: newProduct.stockQuantity,
+        },
+      };
+      await actionRef.update(stripUndefined({ ...confirmedAction }));
+      return { action: confirmedAction, product: newProduct };
+    }
+
+    if (pre.actionType === 'update_product') {
+      const productId = String(pre.targetId || pre.payload.productId || '').trim();
+      if (!productId) throw new DataStoreError('Missing target product ID.', 400);
+      const existing = await this.getProductById(productId);
+      if (!existing) throw new DataStoreError('Target product no longer exists.', 404);
+
+      const u = pre.payload;
+      const now = new Date().toISOString();
+      const updatedProduct: Product = {
+        ...existing,
+        name: u.name !== undefined ? String(u.name).trim() : existing.name,
+        priceInr:
+          u.priceInr !== undefined ? roundCurrency(Math.max(0, Number(u.priceInr) || 0)) : existing.priceInr,
+        mrpInr:
+          u.mrpInr !== undefined
+            ? Number(u.mrpInr) > 0
+              ? roundCurrency(Number(u.mrpInr))
+              : undefined
+            : existing.mrpInr,
+        gstRate: u.gstRate !== undefined ? normalizeGstRate(u.gstRate, existing.gstRate) : existing.gstRate,
+        description: u.description !== undefined ? String(u.description).trim() : existing.description,
+        packagingSize:
+          u.packagingSize !== undefined
+            ? String(u.packagingSize).trim() || undefined
+            : existing.packagingSize,
+        hsnCode:
+          u.hsnCode !== undefined ? String(u.hsnCode).trim() || undefined : existing.hsnCode,
+        brand: u.brand !== undefined ? String(u.brand).trim() || existing.brand : existing.brand,
+        categoryId:
+          u.categoryId !== undefined ? String(u.categoryId).trim() : existing.categoryId,
+        categoryName:
+          u.categoryName !== undefined ? String(u.categoryName).trim() : existing.categoryName,
+        deliveryChargeInr:
+          u.deliveryChargeInr !== undefined
+            ? normalizeDeliveryCharge(u.deliveryChargeInr, existing.deliveryChargeInr)
+            : existing.deliveryChargeInr,
+        freeDelivery:
+          u.freeDelivery !== undefined ? Boolean(u.freeDelivery) : existing.freeDelivery,
+        updatedAt: now,
+      };
+
+      await this.upsertProductRow(updatedProduct);
+      const confirmedAction: AiAdminAction = {
+        ...pre,
+        status: 'confirmed',
+        confirmedAt: now,
+        confirmedBy: adminEmail,
+        result: {
+          productId: updatedProduct.id,
+          sku: updatedProduct.sku,
+          name: updatedProduct.name,
+          priceInr: updatedProduct.priceInr,
+          gstRate: updatedProduct.gstRate,
+        },
+      };
+      await actionRef.update(stripUndefined({ ...confirmedAction }));
+      return { action: confirmedAction, product: updatedProduct };
+    }
+
+    throw new DataStoreError(`Unsupported AI admin action type: ${pre.actionType}`, 400);
+  }
+
+  async cancelAiAdminAction(actionId: string): Promise<AiAdminAction> {
+    const cleanId = actionId.trim();
+    const action = await this.getAiAdminAction(cleanId);
+    if (!action) throw new DataStoreError('AI admin action not found.', 404);
+    if (action.status === 'pending') {
+      await this.fs.collection('ai_admin_actions').doc(cleanId).update({ status: 'cancelled' });
+      return { ...action, status: 'cancelled' };
+    }
+    return action;
   }
 
   // ---- Catalogue Documents & Uploaded Media Assets ----
@@ -3488,6 +4114,16 @@ export class FirestoreDataStore {
     }
     for (const off of c.offline_sales || []) {
       ops.push({ ref: this.fs.collection('offline_sales').doc(off.id), data: stripUndefined({ ...off }) });
+      if (off.invoiceNumber?.trim()) {
+        ops.push({
+          ref: this.fs.collection('invoice_number_index').doc(off.invoiceNumber.trim().toLowerCase()),
+          data: {
+            offlineSaleId: off.id,
+            invoiceNumber: off.invoiceNumber.trim(),
+            updatedAt: off.invoiceGeneratedAt || off.createdAt,
+          },
+        });
+      }
     }
     for (const q of c.ai_unanswered_questions || []) {
       ops.push({
@@ -3554,5 +4190,38 @@ export class FirestoreDataStore {
         uploaded_assets: (c.uploaded_assets || []).length,
       },
     };
+  }
+
+  // ---- Cloudflare R2 Cleanup Tasks ----
+  async saveR2CleanupTask(task: R2CleanupTask): Promise<void> {
+    await this.fs.collection('r2_cleanup_tasks').doc(task.id).set(stripUndefined({ ...task }));
+  }
+
+  async getR2CleanupTaskById(id: string): Promise<R2CleanupTask | null> {
+    const snap = await this.fs.collection('r2_cleanup_tasks').doc(id).get();
+    if (!snap.exists) return null;
+    const d = snap.data() || {};
+    return { ...(d as unknown as R2CleanupTask), id: String(d.id || snap.id) };
+  }
+
+  async getPendingR2CleanupTaskByProductId(productId: string): Promise<R2CleanupTask | null> {
+    const snap = await this.fs
+      .collection('r2_cleanup_tasks')
+      .where('productId', '==', productId)
+      .get();
+    const pending = snap.docs
+      .map((d) => ({ ...(d.data() as unknown as R2CleanupTask), id: String(d.data().id || d.id) }))
+      .filter((t) => t.status === 'pending_retry')
+      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+    return pending[0] || null;
+  }
+
+  async listR2CleanupTasks(status?: R2CleanupTask['status']): Promise<R2CleanupTask[]> {
+    const snap = await this.fs.collection('r2_cleanup_tasks').get();
+    return snap.docs
+      .map((d) => ({ ...(d.data() as unknown as R2CleanupTask), id: String(d.data().id || d.id) }))
+      .filter((t) => (!status ? true : t.status === status))
+      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+      .slice(0, 200);
   }
 }

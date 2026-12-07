@@ -2,6 +2,7 @@ import {
   AlertTriangle,
   ArrowDownRight,
   ArrowUpRight,
+  Barcode,
   CheckCircle2,
   Download,
   FileSpreadsheet,
@@ -44,6 +45,7 @@ interface AdminInventoryPanelProps {
   ) => Promise<{ ok: boolean; status: number; data: T }>;
   onInventoryChanged: () => Promise<void>;
   onOpenQuickSale?: (mode?: 'sale' | 'return_fix' | 'history', productId?: string) => void;
+  onOpenScanner?: () => void;
   showToast: (message: string, type?: 'info' | 'success' | 'error') => void;
 }
 
@@ -58,6 +60,7 @@ export function AdminInventoryPanel({
   adminUploadFormData,
   onInventoryChanged,
   onOpenQuickSale,
+  onOpenScanner,
   showToast,
 }: AdminInventoryPanelProps) {
   const [query, setQuery] = useState('');
@@ -330,6 +333,16 @@ export function AdminInventoryPanel({
           </div>
 
           <div className="flex flex-wrap items-center gap-2.5">
+            {onOpenScanner && (
+              <button
+                type="button"
+                onClick={onOpenScanner}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold bg-[#0891B2] hover:bg-cyan-700 text-white rounded-lg cursor-pointer"
+              >
+                <Barcode className="w-3.5 h-3.5" />
+                Scan Barcode
+              </button>
+            )}
             {onOpenQuickSale && (
               <button
                 type="button"

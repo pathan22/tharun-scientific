@@ -31,14 +31,12 @@ export function Navbar() {
           onClick={() => handleNav('home')}
           className="flex items-center gap-2.5 font-display text-lg font-bold tracking-tight text-[#0F2547] dark:text-slate-100 whitespace-nowrap shrink-0 cursor-pointer"
         >
-          {websiteContent.logoUrl && (
-            <img
-              src={websiteContent.logoUrl}
-              alt={settings.businessName}
-              referrerPolicy="no-referrer"
-              className="h-8 w-auto object-contain rounded bg-white p-0.5"
-            />
-          )}
+          <img
+            src={websiteContent.logoUrl || '/assets/invoice/ts-logo.png'}
+            alt={settings.businessName}
+            referrerPolicy="no-referrer"
+            className="h-8 w-8 object-contain rounded bg-white p-0.5 border border-slate-200 dark:border-slate-700 shrink-0"
+          />
           <span>{settings.businessName}</span>
         </button>
 

@@ -2,13 +2,35 @@ import {
   AlertTriangle,
   Bot,
   CheckCircle2,
+  Download,
+  FileText,
   Package,
+  Printer,
   Send,
   ShieldCheck,
+  ShoppingBag,
   XCircle,
 } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
-import type { AiStockProposal, InventoryItem } from '../../types/store';
+import { formatInr } from '../ProductCard';
+import type {
+  AiAdminAction,
+  AiInvoiceReference,
+  AiStockProposal,
+  InventoryItem,
+} from '../../types/store';
+
+interface ReferencedOrderCard {
+  id: string;
+  orderNumber: string;
+  invoiceNumber?: string;
+  customerName: string;
+  totalInr: number;
+  status: string;
+  paymentStatus: string;
+  isDeleted?: boolean;
+  createdAt: string;
+}
 
 interface StockChatTurn {
   role: 'user' | 'assistant';
@@ -16,39 +38,71 @@ interface StockChatTurn {
   isError?: boolean;
   retryPrompt?: string;
   proposals?: AiStockProposal[];
+  actions?: AiAdminAction[];
   referencedInventory?: InventoryItem[];
+  referencedInvoices?: AiInvoiceReference[];
+  referencedOrders?: ReferencedOrderCard[];
 }
 
 interface AdminAiStockManagerProps {
   adminEmail?: string;
   adminFetch: (url: string, init?: RequestInit) => Promise<Response>;
   onInventoryUpdated: () => Promise<void>;
+  onOpenInvoiceRef?: (ref: AiInvoiceReference) => void;
   showToast: (message: string, type?: 'info' | 'success' | 'error') => void;
 }
 
 const STARTER_PROMPTS = [
-  'Show inventory summary across all categories',
+  'Show all pending orders',
+  "Show today's offline invoices",
   'Show all low-stock and out-of-stock products',
-  'Search laboratory glassware in our catalogue',
-  'How do I confirm a stock addition?',
+  'Show inventory summary across all categories',
 ];
+
+function formatDiffEntries(
+  before?: Record<string, unknown>,
+  after?: Record<string, unknown>
+): Array<{ key: string; beforeVal: string; afterVal: string }> {
+  const keys = Array.from(
+    new Set([...(before ? Object.keys(before) : []), ...(after ? Object.keys(after) : [])])
+  );
+  return keys.map((key) => ({
+    key,
+    beforeVal:
+      before && before[key] !== undefined && before[key] !== null && before[key] !== ''
+        ? String(before[key])
+        : '—',
+    afterVal:
+      after && after[key] !== undefined && after[key] !== null && after[key] !== ''
+        ? String(after[key])
+        : '—',
+  }));
+}
 
 export function AdminAiStockManager({
   adminEmail,
   adminFetch,
   onInventoryUpdated,
+  onOpenInvoiceRef,
   showToast,
 }: AdminAiStockManagerProps) {
   const [messages, setMessages] = useState<StockChatTurn[]>([
     {
       role: 'assistant',
-      text: 'Hello! I am Tharun AI Assistant. Ask me to search products, check actual stock quantities, identify low-stock items, or add/update stock (with confirmation before saving).',
+      text:
+        'Hello! I am Tharun AI Assistant. Ask me to:\n' +
+        '• Search products, inspect live stock, or adjust stock (with confirmation)\n' +
+        '• Add a new product (step-by-step with confirmation) or update product pricing/details\n' +
+        '• Find orders, review pending orders, or archive/restore orders (with confirmation)\n' +
+        '• Generate or retrieve online & offline invoices and download PDFs',
     },
   ]);
   const [input, setInput] = useState('');
   const [busy, setBusy] = useState(false);
   const [cooldownSec, setCooldownSec] = useState(0);
   const [actingProposalId, setActingProposalId] = useState<string | null>(null);
+  const [actingActionId, setActingActionId] = useState<string | null>(null);
+  const [downloadingPdfTarget, setDownloadingPdfTarget] = useState<string | null>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -88,7 +142,10 @@ export function AdminAiStockManager({
       let data: {
         reply?: string;
         pendingProposals?: AiStockProposal[];
+        pendingActions?: AiAdminAction[];
         referencedInventory?: InventoryItem[];
+        referencedInvoices?: AiInvoiceReference[];
+        referencedOrders?: ReferencedOrderCard[];
         error?: string;
         retryAfterSeconds?: number;
       } = {};
@@ -110,9 +167,12 @@ export function AdminAiStockManager({
         ...prev,
         {
           role: 'assistant',
-          text: data.reply || 'Inventory query completed.',
+          text: data.reply || 'Request completed.',
           proposals: data.pendingProposals || [],
+          actions: data.pendingActions || [],
           referencedInventory: data.referencedInventory || [],
+          referencedInvoices: data.referencedInvoices || [],
+          referencedOrders: data.referencedOrders || [],
         },
       ]);
     } catch (err) {
@@ -190,6 +250,100 @@ export function AdminAiStockManager({
     }
   };
 
+  const handleConfirmAdminAction = async (actionId: string) => {
+    setActingActionId(actionId);
+    try {
+      const res = await adminFetch('/api/admin/ai-assistant/confirm', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ actionId }),
+      });
+      const out = (await res.json()) as {
+        ok?: boolean;
+        action?: AiAdminAction;
+        error?: string;
+      };
+      if (!res.ok || !out.action) {
+        throw new Error(out.error || 'Could not execute confirmed action.');
+      }
+
+      setMessages((prev) =>
+        prev.map((turn) => ({
+          ...turn,
+          actions: turn.actions?.map((a) => (a.id === actionId ? out.action! : a)),
+        }))
+      );
+      await onInventoryUpdated();
+      showToast(`Confirmed & saved: ${out.action.title}`, 'success');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Action confirmation failed.', 'error');
+    } finally {
+      setActingActionId(null);
+    }
+  };
+
+  const handleCancelAdminAction = async (actionId: string) => {
+    setActingActionId(actionId);
+    try {
+      const res = await adminFetch('/api/admin/ai-assistant/cancel', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ actionId }),
+      });
+      const out = (await res.json()) as {
+        ok?: boolean;
+        action?: AiAdminAction;
+        error?: string;
+      };
+      if (!res.ok || !out.action) {
+        throw new Error(out.error || 'Unable to cancel action.');
+      }
+
+      setMessages((prev) =>
+        prev.map((turn) => ({
+          ...turn,
+          actions: turn.actions?.map((a) => (a.id === actionId ? out.action! : a)),
+        }))
+      );
+      showToast('Pending action cancelled.', 'info');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Cancel failed.', 'error');
+    } finally {
+      setActingActionId(null);
+    }
+  };
+
+  const handleDownloadInvoiceRefPdf = async (inv: AiInvoiceReference) => {
+    setDownloadingPdfTarget(inv.targetId);
+    try {
+      const res = await adminFetch(inv.pdfUrl);
+      if (!res.ok) {
+        let msg = `PDF download failed (HTTP ${res.status}).`;
+        try {
+          const payload = (await res.json()) as { error?: string };
+          if (payload.error) msg = payload.error;
+        } catch {
+          // ignore
+        }
+        throw new Error(msg);
+      }
+      const blob = await res.blob();
+      const blobUrl = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      const safeInv = (inv.invoiceNumber || inv.referenceNumber).replace(/[^a-zA-Z0-9_-]/g, '-');
+      a.href = blobUrl;
+      a.download = `Invoice-${safeInv}.pdf`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(blobUrl), 10000);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Unable to download PDF.', 'error');
+    } finally {
+      setDownloadingPdfTarget(null);
+    }
+  };
+
   return (
     <div className="no-print space-y-5">
       <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
@@ -201,10 +355,10 @@ export function AdminAiStockManager({
             </div>
             <div>
               <h2 className="font-display text-base font-bold leading-tight">
-                Tharun AI Assistant
+                Tharun AI Operations &amp; Stock Assistant
               </h2>
               <p className="text-xs text-cyan-200 mt-0.5">
-                Search products, check live stock &amp; low-stock alerts · Signed in as{' '}
+                Live products, stock, orders &amp; online/offline invoices · Signed in as{' '}
                 <span className="font-mono text-white">{adminEmail || 'admin'}</span>
               </p>
             </div>
@@ -212,7 +366,7 @@ export function AdminAiStockManager({
 
           <div className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-500/15 border border-emerald-400/30 text-[11px] font-semibold text-emerald-200">
             <ShieldCheck className="w-3.5 h-3.5" />
-            Stock Updates Require Confirmation
+            All Database Changes Require Confirmation
           </div>
         </div>
 
@@ -234,7 +388,7 @@ export function AdminAiStockManager({
         {/* Chat stream */}
         <div
           ref={scrollRef}
-          className="p-5 space-y-4 max-h-[520px] min-h-[340px] overflow-y-auto bg-slate-50/70 dark:bg-slate-950/60"
+          className="p-5 space-y-4 max-h-[560px] min-h-[360px] overflow-y-auto bg-slate-50/70 dark:bg-slate-950/60"
         >
           {messages.map((turn, idx) => (
             <div
@@ -263,7 +417,7 @@ export function AdminAiStockManager({
                 )}
               </div>
 
-              {/* Pending or Resolved Confirmation Cards */}
+              {/* Pending Stock Proposal Confirmation Cards */}
               {turn.proposals && turn.proposals.length > 0 && (
                 <div className="mt-2.5 w-full max-w-xl space-y-2.5">
                   {turn.proposals.map((prop) => {
@@ -295,7 +449,7 @@ export function AdminAiStockManager({
                               {isConfirmed
                                 ? 'Stock Change Committed to Database'
                                 : isPending
-                                ? 'Confirmation Required Before Database Update'
+                                ? 'Confirmation Required Before Stock Update'
                                 : `Proposal ${prop.status.toUpperCase()}`}
                             </span>
                           </div>
@@ -371,6 +525,217 @@ export function AdminAiStockManager({
                 </div>
               )}
 
+              {/* Pending Catalog / Order Admin Action Confirmation Cards */}
+              {turn.actions && turn.actions.length > 0 && (
+                <div className="mt-2.5 w-full max-w-xl space-y-2.5">
+                  {turn.actions.map((act) => {
+                    const isPending = act.status === 'pending';
+                    const isConfirmed = act.status === 'confirmed';
+                    const isDestructive = act.actionType === 'delete_order';
+                    const isActing = actingActionId === act.id;
+                    const diffRows = formatDiffEntries(act.previewBefore, act.previewAfter);
+
+                    return (
+                      <div
+                        key={act.id}
+                        className={`rounded-xl border p-4 text-xs space-y-3 shadow-sm ${
+                          isConfirmed
+                            ? 'bg-emerald-50/80 dark:bg-emerald-950/40 border-emerald-300 dark:border-emerald-800'
+                            : isPending && isDestructive
+                            ? 'bg-rose-50/85 dark:bg-rose-950/40 border-rose-300 dark:border-rose-700'
+                            : isPending
+                            ? 'bg-amber-50/80 dark:bg-amber-950/35 border-amber-300 dark:border-amber-700'
+                            : 'bg-slate-100 dark:bg-slate-800/70 border-slate-300 dark:border-slate-700'
+                        }`}
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex items-center gap-2 font-bold text-[#0F2547] dark:text-slate-100">
+                            {isConfirmed ? (
+                              <CheckCircle2 className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
+                            ) : isPending ? (
+                              <AlertTriangle
+                                className={`w-4 h-4 ${
+                                  isDestructive
+                                    ? 'text-rose-600 dark:text-rose-400'
+                                    : 'text-amber-600 dark:text-amber-400'
+                                }`}
+                              />
+                            ) : (
+                              <XCircle className="w-4 h-4 text-slate-500" />
+                            )}
+                            <span>
+                              {isConfirmed
+                                ? `Saved: ${act.title}`
+                                : isPending
+                                ? `Confirm ${act.title}`
+                                : `${act.title} (${act.status.toUpperCase()})`}
+                            </span>
+                          </div>
+                          <span className="font-mono text-[10px] px-2 py-0.5 rounded bg-white/80 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 uppercase">
+                            {act.actionType.replace(/_/g, ' ')}
+                          </span>
+                        </div>
+
+                        <div className="text-slate-700 dark:text-slate-200 font-medium">
+                          {act.summary}
+                        </div>
+
+                        {diffRows.length > 0 && (
+                          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg divide-y divide-slate-100 dark:divide-slate-800">
+                            {diffRows.map((row) => (
+                              <div
+                                key={row.key}
+                                className="px-3 py-1.5 grid grid-cols-3 gap-2 items-center text-[11px]"
+                              >
+                                <span className="font-semibold text-slate-500 dark:text-slate-400 capitalize">
+                                  {row.key}
+                                </span>
+                                {act.previewBefore ? (
+                                  <>
+                                    <span className="font-mono text-slate-500 line-through truncate">
+                                      {row.beforeVal}
+                                    </span>
+                                    <span className="font-mono font-bold text-[#0F2547] dark:text-cyan-300 truncate">
+                                      &rarr; {row.afterVal}
+                                    </span>
+                                  </>
+                                ) : (
+                                  <span className="col-span-2 font-mono font-semibold text-[#0F2547] dark:text-slate-100">
+                                    {row.afterVal}
+                                  </span>
+                                )}
+                              </div>
+                            ))}
+                          </div>
+                        )}
+
+                        {isPending && (
+                          <div className="flex flex-wrap items-center gap-2 pt-1">
+                            <button
+                              type="button"
+                              disabled={isActing}
+                              onClick={() => handleConfirmAdminAction(act.id)}
+                              className={`inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white rounded-lg cursor-pointer disabled:bg-slate-400 ${
+                                isDestructive
+                                  ? 'bg-rose-700 hover:bg-rose-800'
+                                  : 'bg-emerald-700 hover:bg-emerald-800'
+                              }`}
+                            >
+                              <CheckCircle2 className="w-3.5 h-3.5" />
+                              {isActing
+                                ? 'Applying...'
+                                : isDestructive
+                                ? 'Confirm Archive / Delete'
+                                : 'Confirm & Save'}
+                            </button>
+                            <button
+                              type="button"
+                              disabled={isActing}
+                              onClick={() => handleCancelAdminAction(act.id)}
+                              className="px-3.5 py-2 text-xs font-medium border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 rounded-lg hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer"
+                            >
+                              Cancel
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+
+              {/* Referenced Invoices with Preview & PDF Download */}
+              {turn.referencedInvoices && turn.referencedInvoices.length > 0 && (
+                <div className="mt-2.5 w-full max-w-2xl grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                  {turn.referencedInvoices.slice(0, 8).map((inv) => (
+                    <div
+                      key={`${inv.kind}-${inv.targetId}`}
+                      className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-3 space-y-2 text-xs shadow-sm"
+                    >
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="min-w-0">
+                          <div className="font-mono font-bold text-[#0F2547] dark:text-cyan-300 flex items-center gap-1.5 truncate">
+                            <FileText className="w-3.5 h-3.5 shrink-0" />
+                            <span className="truncate">{inv.invoiceNumber}</span>
+                          </div>
+                          <div className="text-[11px] font-medium text-slate-700 dark:text-slate-200 truncate">
+                            {inv.customerName}
+                          </div>
+                        </div>
+                        <span className="shrink-0 px-2 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-[10px] font-semibold uppercase text-slate-600 dark:text-slate-300">
+                          {inv.kind === 'offline_sale' ? 'Offline' : 'Online'}
+                        </span>
+                      </div>
+
+                      <div className="flex items-center justify-between text-[11px] font-mono text-slate-500 dark:text-slate-400">
+                        <span>{new Date(inv.date).toLocaleDateString('en-IN')}</span>
+                        <span className="font-bold text-slate-900 dark:text-slate-100">
+                          {formatInr(inv.totalInr)}
+                          {inv.taxInr > 0 ? ` (GST ${formatInr(inv.taxInr)})` : ''}
+                        </span>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-1.5 pt-1">
+                        {onOpenInvoiceRef && (
+                          <button
+                            type="button"
+                            onClick={() => onOpenInvoiceRef(inv)}
+                            className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold border border-slate-300 dark:border-slate-700 rounded-md text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                          >
+                            <Printer className="w-3 h-3" />
+                            Preview / Print
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          disabled={downloadingPdfTarget === inv.targetId}
+                          onClick={() => handleDownloadInvoiceRefPdf(inv)}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold bg-[#0891B2] hover:bg-cyan-700 text-white rounded-md cursor-pointer disabled:opacity-50"
+                        >
+                          <Download className="w-3 h-3" />
+                          {downloadingPdfTarget === inv.targetId ? 'Generating...' : 'Download PDF'}
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {/* Referenced Orders */}
+              {turn.referencedOrders && turn.referencedOrders.length > 0 && (
+                <div className="mt-2 w-full max-w-2xl grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  {turn.referencedOrders.slice(0, 6).map((ord) => (
+                    <div
+                      key={ord.id}
+                      className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg px-3 py-2 flex items-center justify-between gap-2 text-xs"
+                    >
+                      <div className="min-w-0">
+                        <div className="font-semibold text-[#0F2547] dark:text-slate-100 truncate flex items-center gap-1.5">
+                          <ShoppingBag className="w-3.5 h-3.5 text-[#0891B2] shrink-0" />
+                          <span className="font-mono">#{ord.orderNumber}</span>
+                          {ord.isDeleted && (
+                            <span className="px-1.5 py-0.5 rounded bg-rose-100 dark:bg-rose-950 text-rose-700 dark:text-rose-300 text-[10px]">
+                              Archived
+                            </span>
+                          )}
+                        </div>
+                        <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                          {ord.customerName}
+                        </div>
+                      </div>
+                      <div className="text-right shrink-0 font-mono">
+                        <div className="font-bold text-[#0F2547] dark:text-cyan-300">
+                          {formatInr(ord.totalInr)}
+                        </div>
+                        <div className="text-[10px] uppercase text-slate-500 dark:text-slate-400">
+                          {ord.status}
+                        </div>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+
               {/* Referenced live inventory snapshot */}
               {turn.referencedInventory && turn.referencedInventory.length > 0 && (
                 <div className="mt-2 w-full max-w-2xl grid grid-cols-1 sm:grid-cols-2 gap-2">
@@ -405,7 +770,7 @@ export function AdminAiStockManager({
 
           {busy && (
             <div className="inline-block bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl px-4 py-2.5 text-xs text-slate-500 dark:text-slate-400">
-              Querying live SQLite inventory &amp; movement records...
+              Querying live catalogue, orders, invoices &amp; inventory...
             </div>
           )}
         </div>
@@ -422,7 +787,7 @@ export function AdminAiStockManager({
             type="text"
             value={input}
             onChange={(e) => setInput(e.target.value)}
-            placeholder="Ask about stock levels, brands, low stock, or request a stock-in / stock-out..."
+            placeholder="Ask about orders, online/offline invoices, adding products, or stock updates..."
             className="flex-1 px-3.5 py-2.5 text-xs sm:text-sm bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl text-slate-900 dark:text-slate-100 focus:outline-none focus:border-[#0891B2] dark:focus:border-cyan-400"
           />
           <button

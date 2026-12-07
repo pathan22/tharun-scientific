@@ -23,7 +23,9 @@ import {
   type StockImportBatchRecord,
   type UploadedAssetWithStorageKey,
 } from './firestoreDb.ts';
+import { normalizeDeliveryCharge, normalizeGstRate, roundCurrency } from '../src/utils/pricing.ts';
 import type {
+  AiAdminAction,
   AiSettings,
   AiStockProposal,
   AuditLogEntry,
@@ -36,11 +38,13 @@ import type {
   InventorySummary,
   InvoiceAuditEntry,
   OfflinePaymentMode,
+  OfflineSaleLineSnapshot,
   OfflineSaleRecord,
   OfflineSaleTransactionType,
   Order,
   OrderStatus,
   Product,
+  R2CleanupTask,
   Review,
   SavedAddress,
   StockImportPreviewRow,
@@ -129,6 +133,8 @@ export type AppDataStore = Pick<
   | 'getOrderPaymentProofFile'
   | 'attachOrderPaymentProof'
   | 'updateOrderPaymentStatusManual'
+  | 'softDeleteOrderAtomic'
+  | 'restoreOrderAtomic'
   | 'syncMissingInventoryRows'
   | 'listInventoryWithProducts'
   | 'getInventoryByProductOrSku'
@@ -139,12 +145,18 @@ export type AppDataStore = Pick<
   | 'getOfflineSaleById'
   | 'listOfflineSales'
   | 'recordOfflineSaleAtomic'
+  | 'ensureOfflineSaleInvoiceAtomic'
+  | 'setOfflineSaleInvoicePdfKey'
   | 'getExistingImportBatchByHash'
   | 'listRecentInventoryImportBatches'
   | 'commitStockImportAtomic'
   | 'insertAiStockProposal'
   | 'confirmAiStockProposalAtomic'
   | 'cancelAiStockProposal'
+  | 'insertAiAdminAction'
+  | 'getAiAdminAction'
+  | 'confirmAiAdminActionAtomic'
+  | 'cancelAiAdminAction'
   | 'insertCatalogueDocument'
   | 'getCatalogueDocumentById'
   | 'updateCatalogueDocumentMeta'
@@ -173,6 +185,10 @@ export type AppDataStore = Pick<
   | 'listBackupLogs'
   | 'exportAllBusinessData'
   | 'restoreBusinessSnapshot'
+  | 'saveR2CleanupTask'
+  | 'getR2CleanupTaskById'
+  | 'getPendingR2CleanupTaskByProductId'
+  | 'listR2CleanupTasks'
 >;
 
 /**
@@ -697,6 +713,30 @@ class SqlitePreviewFallbackStore implements AppDataStore {
     legacyDb.updateOrderPaymentStatusManual(id, updates);
   }
 
+  async softDeleteOrderAtomic(
+    id: string,
+    adminEmail: string,
+    reason = ''
+  ): Promise<OrderRecordWithProofFile> {
+    const existing = legacyDb.getOrderById(id);
+    if (!existing) throw new DataStoreError('Order not found.', 404);
+    if (existing.isDeleted) throw new DataStoreError('Order is already archived/deleted.', 400);
+    legacyDb.softDeleteOrderRow(id, adminEmail, reason);
+    const updated = legacyDb.getOrderById(id);
+    if (!updated) throw new DataStoreError('Order not found.', 404);
+    return updated;
+  }
+
+  async restoreOrderAtomic(id: string, adminEmail: string): Promise<OrderRecordWithProofFile> {
+    const existing = legacyDb.getOrderById(id);
+    if (!existing) throw new DataStoreError('Order not found.', 404);
+    if (!existing.isDeleted) throw new DataStoreError('Order is already active.', 400);
+    legacyDb.restoreOrderRow(id, adminEmail);
+    const updated = legacyDb.getOrderById(id);
+    if (!updated) throw new DataStoreError('Order not found.', 404);
+    return updated;
+  }
+
   async syncMissingInventoryRows(): Promise<void> {
     legacyDb.syncMissingInventoryRows();
   }
@@ -1015,6 +1055,15 @@ class SqlitePreviewFallbackStore implements AppDataStore {
       relatedSaleId = '',
       adminEmail,
       adminUsername = '',
+      discountPercent = 0,
+      applyGst = false,
+      generateInvoice = false,
+      customerName = '',
+      customerPhone = '',
+      customerEmail = '',
+      customerGstin = '',
+      customerAddress = '',
+      customerState = '',
     } = params;
     if (!['sale', 'return', 'correction'].includes(transactionType)) {
       throw new DataStoreError('Invalid offline transaction type.', 400);
@@ -1022,6 +1071,11 @@ class SqlitePreviewFallbackStore implements AppDataStore {
     if (!Number.isFinite(quantity) || !Number.isInteger(quantity) || quantity <= 0) {
       throw new DataStoreError('Quantity must be a positive whole number.', 400);
     }
+    const cleanDiscPct =
+      transactionType === 'sale'
+        ? roundCurrency(Math.max(0, Math.min(100, Number(discountPercent) || 0)))
+        : 0;
+
     legacyDb.db.exec('BEGIN IMMEDIATE');
     try {
       let relatedReceipt = '';
@@ -1029,6 +1083,10 @@ class SqlitePreviewFallbackStore implements AppDataStore {
         const refSale = legacyDb.getOfflineSaleById(relatedSaleId.trim());
         if (!refSale) throw new DataStoreError('Referenced offline sale record not found.', 404);
         relatedReceipt = refSale.receiptNumber;
+      }
+      const prod = legacyDb.findProductByIdentifier(productIdOrSkuOrBarcode);
+      if (!prod) {
+        throw new DataStoreError(`Product "${productIdOrSkuOrBarcode}" not found in database.`, 404);
       }
       const operation =
         transactionType === 'sale'
@@ -1068,6 +1126,63 @@ class SqlitePreviewFallbackStore implements AppDataStore {
         movementTypeOverride,
       });
 
+      const now = mut.movement.createdAt;
+      const performedBy = adminUsername ? `${adminUsername} (${adminEmail})` : adminEmail;
+
+      let candidateInvoiceNumber = '';
+      if (generateInvoice && transactionType === 'sale') {
+        const istCompact = new Intl.DateTimeFormat('en-CA', {
+          timeZone: 'Asia/Kolkata',
+          year: 'numeric',
+          month: '2-digit',
+          day: '2-digit',
+        })
+          .format(new Date(now))
+          .replace(/-/g, '');
+        let tries = 0;
+        do {
+          candidateInvoiceNumber = `OFF-INV-${istCompact}-${String(
+            Math.floor(1000 + Math.random() * 9000)
+          )}`;
+          tries += 1;
+        } while (legacyDb.isInvoiceNumberTaken(candidateInvoiceNumber) && tries < 8);
+      }
+
+      const unitPriceInr = roundCurrency(Math.max(0, prod.priceInr));
+      const grossInr = roundCurrency(unitPriceInr * quantity);
+      const discountAmountInr =
+        cleanDiscPct > 0 ? roundCurrency((grossInr * cleanDiscPct) / 100) : 0;
+      const subtotalInr =
+        transactionType === 'correction' ? 0 : roundCurrency(Math.max(0, grossInr - discountAmountInr));
+      const effectiveGstApplied = Boolean(applyGst && transactionType === 'sale');
+      const effectiveGstRate = effectiveGstApplied ? normalizeGstRate(prod.gstRate, 0) : 0;
+      const gstInr =
+        effectiveGstApplied && effectiveGstRate > 0 && transactionType === 'sale'
+          ? roundCurrency((subtotalInr * effectiveGstRate) / 100)
+          : 0;
+      const rawTotal = roundCurrency(subtotalInr + gstInr);
+      const finalTotalInr =
+        transactionType === 'correction' ? 0 : Math.round(rawTotal);
+      const roundOffInr =
+        transactionType === 'correction' ? 0 : roundCurrency(finalTotalInr - rawTotal);
+
+      const lineSnapshot: OfflineSaleLineSnapshot = {
+        productId: prod.id,
+        sku: prod.sku,
+        hsnCode: prod.hsnCode || undefined,
+        name: prod.name,
+        brand: prod.brand || '-',
+        packagingSize: prod.packagingSize || '1 PK',
+        quantity,
+        unitPriceInr,
+        discountPercent: cleanDiscPct,
+        discountAmountInr,
+        taxableAmountInr: subtotalInr,
+        gstRate: effectiveGstRate,
+        gstAmountInr: gstInr,
+        lineTotalInr: roundCurrency(subtotalInr + gstInr),
+      };
+
       const saleRecord: OfflineSaleRecord = {
         id: `offsale-${Date.now()}-${crypto.randomUUID().slice(0, 6)}`,
         receiptNumber,
@@ -1076,12 +1191,9 @@ class SqlitePreviewFallbackStore implements AppDataStore {
         sku: mut.item.sku,
         barcode: mut.item.barcode,
         productName: mut.item.productName,
-        unitPriceInr: mut.item.priceInr,
+        unitPriceInr,
         quantity,
-        totalAmountInr:
-          transactionType === 'sale' || transactionType === 'return'
-            ? Math.round(mut.item.priceInr * quantity * 100) / 100
-            : 0,
+        totalAmountInr: transactionType === 'correction' ? 0 : finalTotalInr,
         previousAvailable: mut.movement.previousAvailable,
         newAvailable: mut.movement.newAvailable,
         stockDelta: mut.movement.quantityDelta,
@@ -1091,7 +1203,26 @@ class SqlitePreviewFallbackStore implements AppDataStore {
         relatedSaleId: relatedSaleId.trim() || undefined,
         adminEmail,
         adminUsername: adminUsername || undefined,
-        createdAt: mut.movement.createdAt,
+        invoiceNumber: candidateInvoiceNumber || undefined,
+        invoiceDate: candidateInvoiceNumber ? now : undefined,
+        invoiceGeneratedAt: candidateInvoiceNumber ? now : undefined,
+        invoiceGeneratedBy: candidateInvoiceNumber ? performedBy : undefined,
+        customerName: customerName.trim().slice(0, 120) || undefined,
+        customerPhone: customerPhone.trim().slice(0, 30) || undefined,
+        customerEmail: customerEmail.trim().slice(0, 120) || undefined,
+        customerGstin: customerGstin.trim().toUpperCase().slice(0, 20) || undefined,
+        customerAddress: customerAddress.trim().slice(0, 240) || undefined,
+        customerState: customerState.trim().slice(0, 60) || undefined,
+        discountPercent: cleanDiscPct,
+        discountAmountInr,
+        subtotalInr,
+        gstRate: effectiveGstRate,
+        gstApplied: effectiveGstApplied,
+        gstInr,
+        roundOffInr,
+        finalTotalInr,
+        itemsSnapshot: transactionType === 'correction' ? [] : [lineSnapshot],
+        createdAt: now,
       };
       legacyDb.insertOfflineSaleRow(saleRecord);
       legacyDb.db.exec('COMMIT');
@@ -1104,6 +1235,83 @@ class SqlitePreviewFallbackStore implements AppDataStore {
       }
       throw err;
     }
+  }
+
+  async ensureOfflineSaleInvoiceAtomic(
+    saleId: string,
+    adminEmail: string
+  ): Promise<{ sale: OfflineSaleRecord; created: boolean }> {
+    const cleanId = saleId.trim();
+    if (!cleanId) throw new DataStoreError('Offline sale ID is required.', 400);
+    const current = legacyDb.getOfflineSaleById(cleanId);
+    if (!current) throw new DataStoreError('Offline sale record not found.', 404);
+    if (current.invoiceNumber?.trim()) {
+      return { sale: current, created: false };
+    }
+    if (current.transactionType !== 'sale') {
+      throw new DataStoreError(
+        'Invoices can only be generated for completed offline sale transactions.',
+        400
+      );
+    }
+
+    const istCompact = new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'Asia/Kolkata',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    })
+      .format(new Date(current.createdAt || Date.now()))
+      .replace(/-/g, '');
+
+    let candidate = '';
+    let tries = 0;
+    do {
+      candidate = `OFF-INV-${istCompact}-${String(Math.floor(1000 + Math.random() * 9000))}`;
+      tries += 1;
+    } while (legacyDb.isInvoiceNumberTaken(candidate) && tries < 8);
+
+    const now = new Date().toISOString();
+    const invoiceDate = current.createdAt || now;
+    const itemsSnapshot: OfflineSaleLineSnapshot[] =
+      Array.isArray(current.itemsSnapshot) && current.itemsSnapshot.length > 0
+        ? current.itemsSnapshot
+        : [
+            {
+              productId: current.productId,
+              sku: current.sku,
+              name: current.productName,
+              brand: '-',
+              packagingSize: '1 PK',
+              quantity: current.quantity,
+              unitPriceInr: current.unitPriceInr,
+              discountPercent: current.discountPercent || 0,
+              discountAmountInr: current.discountAmountInr || 0,
+              taxableAmountInr:
+                current.subtotalInr !== undefined ? current.subtotalInr : current.totalAmountInr,
+              gstRate: current.gstApplied ? current.gstRate || 0 : 0,
+              gstAmountInr: current.gstInr || 0,
+              lineTotalInr:
+                current.finalTotalInr !== undefined
+                  ? current.finalTotalInr
+                  : current.totalAmountInr,
+            },
+          ];
+
+    legacyDb.updateOfflineSaleInvoiceRow(cleanId, {
+      invoiceNumber: candidate,
+      invoiceDate,
+      invoiceGeneratedAt: now,
+      invoiceGeneratedBy: adminEmail,
+      itemsSnapshot,
+    });
+    const updated = legacyDb.getOfflineSaleById(cleanId);
+    if (!updated) throw new DataStoreError('Offline sale not found after invoice generation.', 500);
+    return { sale: updated, created: true };
+  }
+
+  async setOfflineSaleInvoicePdfKey(saleId: string, storageKey: string): Promise<void> {
+    legacyDb.updateOfflineSaleInvoiceRow(saleId, { invoicePdfStorageKey: storageKey });
   }
 
   async getExistingImportBatchByHash(fileHash: string): Promise<StockImportBatchRecord | null> {
@@ -1325,6 +1533,240 @@ class SqlitePreviewFallbackStore implements AppDataStore {
     };
   }
 
+  async insertAiAdminAction(action: AiAdminAction): Promise<void> {
+    legacyDb.insertAiAdminActionRow(action);
+  }
+
+  async getAiAdminAction(actionId: string): Promise<AiAdminAction | null> {
+    return legacyDb.getAiAdminActionRow(actionId.trim());
+  }
+
+  async confirmAiAdminActionAtomic(
+    actionId: string,
+    adminEmail: string
+  ): Promise<{ action: AiAdminAction; product?: Product; order?: OrderRecordWithProofFile }> {
+    const cleanId = actionId.trim();
+    if (!cleanId) throw new DataStoreError('Action ID is required.', 400);
+    const pre = legacyDb.getAiAdminActionRow(cleanId);
+    if (!pre) throw new DataStoreError('AI admin action not found.', 404);
+    if (pre.status !== 'pending') {
+      throw new DataStoreError(`This action has already been ${pre.status}.`, 400);
+    }
+    if (new Date(pre.expiresAt).getTime() <= Date.now()) {
+      legacyDb.updateAiAdminActionRow({ ...pre, status: 'expired' });
+      throw new DataStoreError(
+        'This AI action proposal expired (15-minute confirmation window). Ask Tharun AI Assistant to prepare a fresh one.',
+        400
+      );
+    }
+
+    if (pre.actionType === 'update_order_status') {
+      const targetOrderId = String(pre.targetId || pre.payload.orderId || '').trim();
+      const nextStatus = String(pre.payload.status || '').trim() as OrderStatus;
+      const updatedOrder = await this.updateOrderStatusAtomic(
+        targetOrderId,
+        { status: nextStatus },
+        adminEmail
+      );
+      const confirmed: AiAdminAction = {
+        ...pre,
+        status: 'confirmed',
+        confirmedAt: new Date().toISOString(),
+        confirmedBy: adminEmail,
+        result: { orderId: updatedOrder.id, orderNumber: updatedOrder.orderNumber, status: updatedOrder.status },
+      };
+      legacyDb.updateAiAdminActionRow(confirmed);
+      return { action: confirmed, order: updatedOrder };
+    }
+
+    if (pre.actionType === 'delete_order') {
+      const targetOrderId = String(pre.targetId || pre.payload.orderId || '').trim();
+      const deletedOrder = await this.softDeleteOrderAtomic(
+        targetOrderId,
+        adminEmail,
+        String(pre.payload.reason || '')
+      );
+      const confirmed: AiAdminAction = {
+        ...pre,
+        status: 'confirmed',
+        confirmedAt: new Date().toISOString(),
+        confirmedBy: adminEmail,
+        result: { orderId: deletedOrder.id, orderNumber: deletedOrder.orderNumber, isDeleted: true },
+      };
+      legacyDb.updateAiAdminActionRow(confirmed);
+      return { action: confirmed, order: deletedOrder };
+    }
+
+    if (pre.actionType === 'restore_order') {
+      const targetOrderId = String(pre.targetId || pre.payload.orderId || '').trim();
+      const restoredOrder = await this.restoreOrderAtomic(targetOrderId, adminEmail);
+      const confirmed: AiAdminAction = {
+        ...pre,
+        status: 'confirmed',
+        confirmedAt: new Date().toISOString(),
+        confirmedBy: adminEmail,
+        result: { orderId: restoredOrder.id, orderNumber: restoredOrder.orderNumber, isDeleted: false },
+      };
+      legacyDb.updateAiAdminActionRow(confirmed);
+      return { action: confirmed, order: restoredOrder };
+    }
+
+    if (pre.actionType === 'add_product') {
+      const p = pre.payload;
+      const sku = String(p.sku || '').trim();
+      if (await this.isSkuTaken(sku)) {
+        throw new DataStoreError(`SKU "${sku}" is already assigned to another product.`, 409);
+      }
+      const generatedBarcode =
+        normalizeBarcodeString(String(p.barcode || '')) ||
+        (await this.generateUniqueCode128Barcode());
+      const now = new Date().toISOString();
+      const productId = `prod-${Date.now()}-${crypto.randomUUID().slice(0, 5)}`;
+      const name = String(p.name || '').trim();
+      const priceInr = roundCurrency(Math.max(0, Number(p.priceInr) || 0));
+      const stockQuantity = Math.max(0, Math.floor(Number(p.stockQuantity) || 0));
+      const gstRate = normalizeGstRate(p.gstRate, 18);
+      const categoryId = String(p.categoryId || '').trim();
+      const categoryName = String(p.categoryName || '').trim();
+      const slugBase = name
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, '-')
+        .replace(/^-|-$/g, '')
+        .slice(0, 64);
+
+      const newProduct: Product = {
+        id: productId,
+        slug: `${slugBase || 'product'}-${productId.slice(-4)}`,
+        sku,
+        barcode: generatedBarcode,
+        hsnCode: p.hsnCode ? String(p.hsnCode).trim() : undefined,
+        name,
+        brand: String(p.brand || 'Tharun Scientific').trim(),
+        manufacturer: p.manufacturer ? String(p.manufacturer).trim() : undefined,
+        categoryId,
+        categoryName,
+        description: String(p.description || '').trim(),
+        priceInr,
+        mrpInr:
+          p.mrpInr !== undefined && p.mrpInr !== null && Number(p.mrpInr) > 0
+            ? roundCurrency(Number(p.mrpInr))
+            : undefined,
+        gstRate,
+        deliveryChargeInr: normalizeDeliveryCharge(p.deliveryChargeInr, 0),
+        freeDelivery: Boolean(p.freeDelivery),
+        packagingSize: p.packagingSize ? String(p.packagingSize).trim() : undefined,
+        specifications:
+          p.specifications && typeof p.specifications === 'object'
+            ? (p.specifications as Record<string, string>)
+            : {},
+        stockQuantity,
+        availability: computeInventoryStatus(stockQuantity, 5),
+        safetyClass: 'standard',
+        requiresDocumentation: false,
+        isSampleData: false,
+        isFeatured: Boolean(p.isFeatured),
+        isBestSeller: Boolean(p.isBestSeller),
+        isNewArrival: Boolean(p.isNewArrival ?? true),
+        isOffer: Boolean(p.isOffer),
+        images: [],
+        keywords: [],
+        createdAt: now,
+        updatedAt: now,
+      };
+      await this.upsertProductRow(newProduct);
+      await this.syncProductInventoryOnSave(newProduct, adminEmail, 'manual');
+      const confirmed: AiAdminAction = {
+        ...pre,
+        targetId: newProduct.id,
+        status: 'confirmed',
+        confirmedAt: now,
+        confirmedBy: adminEmail,
+        result: {
+          productId: newProduct.id,
+          sku: newProduct.sku,
+          barcode: newProduct.barcode,
+          name: newProduct.name,
+          priceInr: newProduct.priceInr,
+          stockQuantity: newProduct.stockQuantity,
+        },
+      };
+      legacyDb.updateAiAdminActionRow(confirmed);
+      return { action: confirmed, product: newProduct };
+    }
+
+    if (pre.actionType === 'update_product') {
+      const productId = String(pre.targetId || pre.payload.productId || '').trim();
+      const existing = await this.getProductById(productId);
+      if (!existing) throw new DataStoreError('Target product no longer exists.', 404);
+      const u = pre.payload;
+      const now = new Date().toISOString();
+      const updatedProduct: Product = {
+        ...existing,
+        name: u.name !== undefined ? String(u.name).trim() : existing.name,
+        priceInr:
+          u.priceInr !== undefined
+            ? roundCurrency(Math.max(0, Number(u.priceInr) || 0))
+            : existing.priceInr,
+        mrpInr:
+          u.mrpInr !== undefined
+            ? Number(u.mrpInr) > 0
+              ? roundCurrency(Number(u.mrpInr))
+              : undefined
+            : existing.mrpInr,
+        gstRate: u.gstRate !== undefined ? normalizeGstRate(u.gstRate, existing.gstRate) : existing.gstRate,
+        description: u.description !== undefined ? String(u.description).trim() : existing.description,
+        packagingSize:
+          u.packagingSize !== undefined
+            ? String(u.packagingSize).trim() || undefined
+            : existing.packagingSize,
+        hsnCode:
+          u.hsnCode !== undefined ? String(u.hsnCode).trim() || undefined : existing.hsnCode,
+        brand: u.brand !== undefined ? String(u.brand).trim() || existing.brand : existing.brand,
+        categoryId:
+          u.categoryId !== undefined ? String(u.categoryId).trim() : existing.categoryId,
+        categoryName:
+          u.categoryName !== undefined ? String(u.categoryName).trim() : existing.categoryName,
+        deliveryChargeInr:
+          u.deliveryChargeInr !== undefined
+            ? normalizeDeliveryCharge(u.deliveryChargeInr, existing.deliveryChargeInr)
+            : existing.deliveryChargeInr,
+        freeDelivery:
+          u.freeDelivery !== undefined ? Boolean(u.freeDelivery) : existing.freeDelivery,
+        updatedAt: now,
+      };
+      await this.upsertProductRow(updatedProduct);
+      const confirmed: AiAdminAction = {
+        ...pre,
+        status: 'confirmed',
+        confirmedAt: now,
+        confirmedBy: adminEmail,
+        result: {
+          productId: updatedProduct.id,
+          sku: updatedProduct.sku,
+          name: updatedProduct.name,
+          priceInr: updatedProduct.priceInr,
+          gstRate: updatedProduct.gstRate,
+        },
+      };
+      legacyDb.updateAiAdminActionRow(confirmed);
+      return { action: confirmed, product: updatedProduct };
+    }
+
+    throw new DataStoreError(`Unsupported AI admin action type: ${pre.actionType}`, 400);
+  }
+
+  async cancelAiAdminAction(actionId: string): Promise<AiAdminAction> {
+    const cleanId = actionId.trim();
+    const action = legacyDb.getAiAdminActionRow(cleanId);
+    if (!action) throw new DataStoreError('AI admin action not found.', 404);
+    if (action.status === 'pending') {
+      const cancelled: AiAdminAction = { ...action, status: 'cancelled' };
+      legacyDb.updateAiAdminActionRow(cancelled);
+      return cancelled;
+    }
+    return action;
+  }
+
   async insertCatalogueDocument(doc: CatalogueDocWithStorageKey): Promise<void> {
     legacyDb.insertCatalogueDocument(doc);
     if (doc.storageKey) {
@@ -1388,7 +1830,27 @@ class SqlitePreviewFallbackStore implements AppDataStore {
   }
 
   async listUploadedAssets(kind?: UploadedMediaAsset['kind']): Promise<UploadedAssetWithStorageKey[]> {
-    return legacyDb.listUploadedAssets(kind);
+    const rows = legacyDb.listUploadedAssets(kind);
+    const enriched = await Promise.all(
+      rows.map(async (hit) => {
+        const rawMeta = await this.getServerConfigValue(`asset_storage_${hit.id}`);
+        if (!rawMeta) return hit;
+        try {
+          const parsed = JSON.parse(rawMeta) as {
+            storageKey?: string;
+            bucketType?: 'public' | 'private' | 'local';
+          };
+          return {
+            ...hit,
+            storageKey: parsed.storageKey,
+            bucketType: parsed.bucketType,
+          };
+        } catch {
+          return hit;
+        }
+      })
+    );
+    return enriched;
   }
 
   async deleteUploadedAsset(id: string): Promise<void> {
@@ -1708,6 +2170,22 @@ class SqlitePreviewFallbackStore implements AppDataStore {
         users: (c.users || []).length,
       },
     };
+  }
+
+  async saveR2CleanupTask(task: R2CleanupTask): Promise<void> {
+    legacyDb.saveR2CleanupTaskRow(task);
+  }
+
+  async getR2CleanupTaskById(id: string): Promise<R2CleanupTask | null> {
+    return legacyDb.getR2CleanupTaskByIdRow(id);
+  }
+
+  async getPendingR2CleanupTaskByProductId(productId: string): Promise<R2CleanupTask | null> {
+    return legacyDb.getPendingR2CleanupTaskByProductIdRow(productId);
+  }
+
+  async listR2CleanupTasks(status?: R2CleanupTask['status']): Promise<R2CleanupTask[]> {
+    return legacyDb.listR2CleanupTaskRows(status);
   }
 }
 

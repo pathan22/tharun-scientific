@@ -200,6 +200,14 @@ export interface Order {
   complianceDocumentRef?: string;
   notes?: string;
   invoiceAuditHistory?: InvoiceAuditEntry[];
+  isDeleted?: boolean;
+  deletedAt?: string;
+  deletedBy?: string;
+  deleteReason?: string;
+  restoredAt?: string;
+  restoredBy?: string;
+  isOfflineInvoice?: boolean;
+  offlinePaymentMode?: string;
   createdAt: string;
   updatedAt: string;
 }
@@ -505,6 +513,23 @@ export interface AiStockProposal {
 export type OfflineSaleTransactionType = 'sale' | 'return' | 'correction';
 export type OfflinePaymentMode = 'cash' | 'upi' | 'card' | 'adjustment';
 
+export interface OfflineSaleLineSnapshot {
+  productId: string;
+  sku: string;
+  hsnCode?: string;
+  name: string;
+  brand: string;
+  packagingSize: string;
+  quantity: number;
+  unitPriceInr: number;
+  discountPercent?: number;
+  discountAmountInr?: number;
+  taxableAmountInr: number;
+  gstRate: number;
+  gstAmountInr: number;
+  lineTotalInr: number;
+}
+
 export interface OfflineSaleRecord {
   id: string;
   receiptNumber: string;
@@ -525,7 +550,66 @@ export interface OfflineSaleRecord {
   relatedSaleId?: string;
   adminEmail: string;
   adminUsername?: string;
+  invoiceNumber?: string;
+  invoiceDate?: string;
+  invoiceGeneratedAt?: string;
+  invoiceGeneratedBy?: string;
+  invoicePdfStorageKey?: string;
+  customerName?: string;
+  customerPhone?: string;
+  customerEmail?: string;
+  customerGstin?: string;
+  customerAddress?: string;
+  customerState?: string;
+  discountPercent?: number;
+  discountAmountInr?: number;
+  subtotalInr?: number;
+  gstRate?: number;
+  gstApplied?: boolean;
+  gstInr?: number;
+  roundOffInr?: number;
+  finalTotalInr?: number;
+  itemsSnapshot?: OfflineSaleLineSnapshot[];
   createdAt: string;
+}
+
+export type AiAdminActionType =
+  | 'add_product'
+  | 'update_product'
+  | 'delete_order'
+  | 'restore_order'
+  | 'update_order_status';
+
+export interface AiAdminAction {
+  id: string;
+  actionType: AiAdminActionType;
+  title: string;
+  summary: string;
+  targetId?: string;
+  targetLabel?: string;
+  payload: Record<string, unknown>;
+  previewBefore?: Record<string, unknown>;
+  previewAfter?: Record<string, unknown>;
+  status: 'pending' | 'confirmed' | 'cancelled' | 'expired';
+  proposedBy: string;
+  createdAt: string;
+  expiresAt: string;
+  confirmedAt?: string;
+  confirmedBy?: string;
+  result?: Record<string, unknown>;
+}
+
+export interface AiInvoiceReference {
+  kind: 'online_order' | 'offline_sale';
+  targetId: string;
+  invoiceNumber: string;
+  referenceNumber: string;
+  date: string;
+  customerName: string;
+  totalInr: number;
+  taxInr: number;
+  status: string;
+  pdfUrl: string;
 }
 
 export type AppRoute =
@@ -639,5 +723,34 @@ export interface BackupStorageStatus {
   };
   lastSuccessfulBackup: BackupLogEntry | null;
   backupHistory: BackupLogEntry[];
+}
+
+export interface R2ObjectTarget {
+  bucketType: 'public' | 'private';
+  storageKey: string;
+  sourceUrl?: string;
+  assetId?: string;
+  lastError?: string;
+}
+
+export interface R2SkippedSharedObject extends R2ObjectTarget {
+  reason: string;
+}
+
+export interface R2CleanupTask {
+  id: string;
+  productId: string;
+  productName: string;
+  productSku: string;
+  status: 'pending_retry' | 'resolved';
+  pendingObjects: R2ObjectTarget[];
+  deletedObjects: R2ObjectTarget[];
+  skippedSharedObjects: R2SkippedSharedObject[];
+  attemptCount: number;
+  lastError?: string;
+  requestedBy: string;
+  createdAt: string;
+  updatedAt: string;
+  resolvedAt?: string;
 }
 

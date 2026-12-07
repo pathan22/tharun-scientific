@@ -3,9 +3,14 @@ import {
   Barcode,
   Camera,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
+  Download,
+  FileText,
   History,
   Minus,
   Plus,
+  Printer,
   RotateCcw,
   Search,
   ShoppingBag,
@@ -14,17 +19,21 @@ import {
 } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { formatInr } from '../ProductCard';
+import { CameraBarcodeScanner } from './CameraBarcodeScanner';
 import type {
   InventoryItem,
   OfflinePaymentMode,
   OfflineSaleRecord,
   OfflineSaleTransactionType,
+  Product,
 } from '../../types/store';
+import { normalizeGstRate, roundCurrency } from '../../utils/pricing';
 
 interface QuickOfflineSaleModalProps {
   open: boolean;
   onClose: () => void;
   inventory: InventoryItem[];
+  products?: Product[];
   offlineSales: OfflineSaleRecord[];
   initialMode?: 'sale' | 'return_fix' | 'history';
   initialProductId?: string;
@@ -32,20 +41,43 @@ interface QuickOfflineSaleModalProps {
   adminUsername?: string;
   adminFetch: (url: string, init?: RequestInit) => Promise<Response>;
   onSaleRecorded: () => Promise<void>;
+  onOpenInvoice?: (sale: OfflineSaleRecord) => void;
   showToast: (message: string, type?: 'info' | 'success' | 'error') => void;
 }
 
-interface DetectedBarcode {
-  rawValue?: string;
+function findMatchingInventoryItem(
+  inventory: InventoryItem[],
+  rawCode: string
+): InventoryItem | undefined {
+  const trimmed = rawCode.trim().toLowerCase();
+  if (!trimmed) return undefined;
+  const candidateSet = new Set<string>([trimmed]);
+  if (/^\d{12}$/.test(trimmed)) candidateSet.add(`0${trimmed}`);
+  if (/^0\d{12}$/.test(trimmed)) candidateSet.add(trimmed.slice(1));
+
+  return inventory.find((item) => {
+    const barcode = (item.barcode || '').trim().toLowerCase();
+    const sku = item.sku.trim().toLowerCase();
+    return (
+      (barcode && candidateSet.has(barcode)) ||
+      candidateSet.has(sku) ||
+      item.productId.toLowerCase() === trimmed
+    );
+  });
 }
 
-interface BarcodeDetectorLike {
-  detect(source: HTMLVideoElement): Promise<DetectedBarcode[]>;
-}
-
-declare global {
-  interface Window {
-    BarcodeDetector?: new (options?: { formats?: string[] }) => BarcodeDetectorLike;
+function getIstDateKey(isoOrDate: string | Date): string {
+  try {
+    const dt = typeof isoOrDate === 'string' ? new Date(isoOrDate) : isoOrDate;
+    if (Number.isNaN(dt.getTime())) return '';
+    return new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'Asia/Kolkata',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    }).format(dt);
+  } catch {
+    return '';
   }
 }
 
@@ -53,6 +85,7 @@ export function QuickOfflineSaleModal({
   open,
   onClose,
   inventory,
+  products = [],
   offlineSales,
   initialMode = 'sale',
   initialProductId,
@@ -60,6 +93,7 @@ export function QuickOfflineSaleModal({
   adminUsername,
   adminFetch,
   onSaleRecorded,
+  onOpenInvoice,
   showToast,
 }: QuickOfflineSaleModalProps) {
   const [modalTab, setModalTab] = useState<'sale' | 'return_fix' | 'history'>(initialMode);
@@ -68,6 +102,18 @@ export function QuickOfflineSaleModal({
   const [qtyInput, setQtyInput] = useState<string>('1');
   const [paymentMode, setPaymentMode] = useState<OfflinePaymentMode>('cash');
   const [customerNote, setCustomerNote] = useState('');
+
+  // Billing, discount, tax & customer fields for Quick Sale
+  const [discountInput, setDiscountInput] = useState<string>('0');
+  const [applyGst, setApplyGst] = useState(false);
+  const [generateInvoice, setGenerateInvoice] = useState(true);
+  const [showCustomerFields, setShowCustomerFields] = useState(false);
+  const [customerName, setCustomerName] = useState('');
+  const [customerPhone, setCustomerPhone] = useState('');
+  const [customerEmail, setCustomerEmail] = useState('');
+  const [customerGstin, setCustomerGstin] = useState('');
+  const [customerState, setCustomerState] = useState('');
+  const [customerAddress, setCustomerAddress] = useState('');
 
   // Return / Correction controls
   const [adjustKind, setAdjustKind] = useState<'return' | 'correction'>('return');
@@ -78,10 +124,11 @@ export function QuickOfflineSaleModal({
   const [submitting, setSubmitting] = useState(false);
   const [lastCompleted, setLastCompleted] = useState<OfflineSaleRecord | null>(null);
   const [historyFilter, setHistoryFilter] = useState('');
+  const [todayOnly, setTodayOnly] = useState(false);
+  const [busyInvoiceId, setBusyInvoiceId] = useState<string | null>(null);
 
-  // Optional camera barcode scanner state
+  // Mobile / desktop camera barcode scanner state
   const [cameraOpen, setCameraOpen] = useState(false);
-  const videoRef = useRef<HTMLVideoElement | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const qtyInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -101,82 +148,39 @@ export function QuickOfflineSaleModal({
     return () => clearTimeout(timer);
   }, [open, initialMode, initialProductId]);
 
-  useEffect(() => {
-    if (!cameraOpen || !open) return;
-    let active = true;
-    let stream: MediaStream | null = null;
-    let rafId = 0;
+  const handleCameraDetected = (rawScanned: string, format?: string) => {
+    const scanned = rawScanned.trim();
+    setCameraOpen(false);
+    if (!scanned) return;
 
-    const startScanner = async () => {
-      if (!window.BarcodeDetector || !navigator.mediaDevices?.getUserMedia) {
-        showToast(
-          'Camera barcode scanning is not supported on this browser. Type or use a USB barcode scanner in the search box.',
-          'info'
-        );
-        setCameraOpen(false);
-        return;
-      }
-      try {
-        stream = await navigator.mediaDevices.getUserMedia({
-          video: { facingMode: 'environment' },
-        });
-        if (!active || !videoRef.current) return;
-        videoRef.current.srcObject = stream;
-        await videoRef.current.play();
+    setSearchQuery(scanned);
+    const exact = findMatchingInventoryItem(inventory, scanned);
+    if (exact) {
+      setSelectedProductId(exact.productId);
+      setQtyInput(exact.availableQuantity > 0 || !isSaleMode ? '1' : '0');
+      setLastCompleted(null);
+      showToast(
+        `Scanned${format ? ` (${format})` : ''}: ${exact.productName} (${exact.sku})`,
+        'success'
+      );
+      setTimeout(() => {
+        qtyInputRef.current?.select();
+      }, 40);
+    } else {
+      showToast(
+        `Product Not Found for barcode "${scanned}". No duplicate product was created.`,
+        'error'
+      );
+    }
+  };
 
-        const detector = new window.BarcodeDetector({
-          formats: ['ean_13', 'ean_8', 'upc_a', 'upc_e', 'code_128', 'code_39', 'qr_code'],
-        });
-
-        const tick = async () => {
-          if (!active || !videoRef.current) return;
-          try {
-            if (videoRef.current.readyState >= 2) {
-              const codes = await detector.detect(videoRef.current);
-              const hit = codes.find((c) => c.rawValue && c.rawValue.trim().length > 0);
-              if (hit?.rawValue) {
-                const scanned = hit.rawValue.trim();
-                setSearchQuery(scanned);
-                const exact = inventory.find(
-                  (item) =>
-                    (item.barcode && item.barcode.toLowerCase() === scanned.toLowerCase()) ||
-                    item.sku.toLowerCase() === scanned.toLowerCase()
-                );
-                if (exact) {
-                  setSelectedProductId(exact.productId);
-                  setQtyInput('1');
-                  showToast(`Scanned: ${exact.productName} (${exact.sku})`, 'success');
-                } else {
-                  showToast(`Scanned "${scanned}". Select matching product below.`, 'info');
-                }
-                setCameraOpen(false);
-                return;
-              }
-            }
-          } catch {
-            // ignore frame detection error
-          }
-          rafId = requestAnimationFrame(tick);
-        };
-        rafId = requestAnimationFrame(tick);
-      } catch {
-        if (active) {
-          showToast('Unable to access camera. Please allow camera permission or use search/USB scanner.', 'error');
-          setCameraOpen(false);
-        }
-      }
-    };
-
-    startScanner();
-
-    return () => {
-      active = false;
-      if (rafId) cancelAnimationFrame(rafId);
-      if (stream) {
-        stream.getTracks().forEach((t) => t.stop());
-      }
-    };
-  }, [cameraOpen, open, inventory, showToast]);
+  const productById = useMemo(() => {
+    const map = new Map<string, Product>();
+    for (const p of products) {
+      map.set(p.id, p);
+    }
+    return map;
+  }, [products]);
 
   const matchingProducts = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -197,24 +201,36 @@ export function QuickOfflineSaleModal({
     [inventory, selectedProductId]
   );
 
+  const selectedProduct = selectedItem ? productById.get(selectedItem.productId) : undefined;
+  const selectedProductGstRate = selectedProduct
+    ? normalizeGstRate(selectedProduct.gstRate, 0)
+    : 0;
+
   const filteredHistory = useMemo(() => {
     const q = historyFilter.trim().toLowerCase();
-    if (!q) return offlineSales;
-    return offlineSales.filter(
-      (s) =>
+    const todayKey = getIstDateKey(new Date());
+    return offlineSales.filter((s) => {
+      if (todayOnly && getIstDateKey(s.createdAt) !== todayKey) return false;
+      if (!q) return true;
+      return (
         s.receiptNumber.toLowerCase().includes(q) ||
+        (s.invoiceNumber || '').toLowerCase().includes(q) ||
         s.productName.toLowerCase().includes(q) ||
         s.sku.toLowerCase().includes(q) ||
         (s.barcode || '').toLowerCase().includes(q) ||
+        (s.customerName || '').toLowerCase().includes(q) ||
+        (s.customerPhone || '').toLowerCase().includes(q) ||
         s.adminEmail.toLowerCase().includes(q) ||
         (s.adminUsername || '').toLowerCase().includes(q) ||
         s.reason.toLowerCase().includes(q)
-    );
-  }, [offlineSales, historyFilter]);
+      );
+    });
+  }, [offlineSales, historyFilter, todayOnly]);
 
   if (!open) return null;
 
   const parsedQty = Math.floor(Number(qtyInput) || 0);
+  const parsedDiscountPct = Math.max(0, Math.min(100, Number(discountInput) || 0));
   const isSaleMode = modalTab === 'sale';
   const effectiveTxType: OfflineSaleTransactionType = isSaleMode ? 'sale' : adjustKind;
   const isDeductAction =
@@ -234,6 +250,29 @@ export function QuickOfflineSaleModal({
       ? Math.max(0, selectedItem.availableQuantity - Math.max(0, parsedQty))
       : selectedItem.availableQuantity + Math.max(0, parsedQty)
     : 0;
+
+  const salePricingPreview = (() => {
+    if (!selectedItem || parsedQty <= 0) {
+      return { gross: 0, discountAmt: 0, taxable: 0, gstAmt: 0, finalTotal: 0, roundOff: 0, gstRate: 0 };
+    }
+    const gross = roundCurrency(selectedItem.priceInr * parsedQty);
+    const discountAmt = roundCurrency((gross * parsedDiscountPct) / 100);
+    const taxable = roundCurrency(Math.max(0, gross - discountAmt));
+    const effectiveGstRate = applyGst ? selectedProductGstRate : 0;
+    const gstAmt = effectiveGstRate > 0 ? roundCurrency((taxable * effectiveGstRate) / 100) : 0;
+    const rawTotal = roundCurrency(taxable + gstAmt);
+    const finalTotal = Math.round(rawTotal);
+    const roundOff = roundCurrency(finalTotal - rawTotal);
+    return {
+      gross,
+      discountAmt,
+      taxable,
+      gstAmt,
+      finalTotal,
+      roundOff,
+      gstRate: effectiveGstRate,
+    };
+  })();
 
   const handleSelectItem = (item: InventoryItem) => {
     setSelectedProductId(item.productId);
@@ -308,6 +347,15 @@ export function QuickOfflineSaleModal({
           reason: reason.trim() || undefined,
           customerNote: customerNote.trim() || undefined,
           relatedSaleId: relatedSaleId.trim() || undefined,
+          discountPercent: isSaleMode ? parsedDiscountPct : undefined,
+          applyGst: isSaleMode ? applyGst : false,
+          generateInvoice: isSaleMode ? generateInvoice : false,
+          customerName: isSaleMode ? customerName.trim() || undefined : undefined,
+          customerPhone: isSaleMode ? customerPhone.trim() || undefined : undefined,
+          customerEmail: isSaleMode ? customerEmail.trim() || undefined : undefined,
+          customerGstin: isSaleMode ? customerGstin.trim() || undefined : undefined,
+          customerState: isSaleMode ? customerState.trim() || undefined : undefined,
+          customerAddress: isSaleMode ? customerAddress.trim() || undefined : undefined,
         }),
       });
       const out = (await res.json()) as {
@@ -321,15 +369,22 @@ export function QuickOfflineSaleModal({
 
       setLastCompleted(out.saleRecord);
       setQtyInput('1');
+      setDiscountInput('0');
       setCustomerNote('');
       setReason('');
       setRelatedSaleId('');
+      setCustomerName('');
+      setCustomerPhone('');
+      setCustomerEmail('');
+      setCustomerGstin('');
+      setCustomerState('');
+      setCustomerAddress('');
       setSearchQuery('');
       await onSaleRecorded();
 
       showToast(
         effectiveTxType === 'sale'
-          ? `Sold ${out.saleRecord.quantity} × ${out.saleRecord.productName}. Remaining stock: ${out.saleRecord.newAvailable}.`
+          ? `Sold ${out.saleRecord.quantity} × ${out.saleRecord.productName}${out.saleRecord.invoiceNumber ? ` · Invoice ${out.saleRecord.invoiceNumber}` : ''}. Remaining stock: ${out.saleRecord.newAvailable}.`
           : effectiveTxType === 'return'
           ? `Return recorded (+${out.saleRecord.quantity}). Updated stock: ${out.saleRecord.newAvailable}.`
           : `Stock correction applied. Updated stock: ${out.saleRecord.newAvailable}.`,
@@ -346,6 +401,68 @@ export function QuickOfflineSaleModal({
     }
   };
 
+  const handleOpenOfflineInvoice = async (sale: OfflineSaleRecord) => {
+    setBusyInvoiceId(sale.id);
+    try {
+      let resolvedSale = sale;
+      if (!sale.invoiceNumber) {
+        const res = await adminFetch(`/api/admin/offline-sales/${encodeURIComponent(sale.id)}/invoice`, {
+          method: 'POST',
+        });
+        const out = (await res.json()) as { ok?: boolean; sale?: OfflineSaleRecord; error?: string };
+        if (!res.ok || !out.sale) {
+          throw new Error(out.error || 'Unable to generate invoice.');
+        }
+        resolvedSale = out.sale;
+        await onSaleRecorded();
+        if (lastCompleted?.id === resolvedSale.id) {
+          setLastCompleted(resolvedSale);
+        }
+      }
+      if (onOpenInvoice) {
+        onOpenInvoice(resolvedSale);
+      }
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Unable to open invoice.', 'error');
+    } finally {
+      setBusyInvoiceId(null);
+    }
+  };
+
+  const handleDownloadOfflinePdf = async (sale: OfflineSaleRecord) => {
+    setBusyInvoiceId(sale.id);
+    try {
+      const res = await adminFetch(
+        `/api/admin/offline-sales/${encodeURIComponent(sale.id)}/invoice.pdf`
+      );
+      if (!res.ok) {
+        let msg = `PDF download failed (HTTP ${res.status}).`;
+        try {
+          const payload = (await res.json()) as { error?: string };
+          if (payload.error) msg = payload.error;
+        } catch {
+          // ignore
+        }
+        throw new Error(msg);
+      }
+      const blob = await res.blob();
+      const blobUrl = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      const safeInv = (sale.invoiceNumber || sale.receiptNumber).replace(/[^a-zA-Z0-9_-]/g, '-');
+      a.href = blobUrl;
+      a.download = `Invoice-${safeInv}.pdf`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(blobUrl), 10000);
+      await onSaleRecorded();
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Unable to download PDF.', 'error');
+    } finally {
+      setBusyInvoiceId(null);
+    }
+  };
+
   const prefillReturnOrFixFromSale = (sale: OfflineSaleRecord, kind: 'return' | 'correction') => {
     setModalTab('return_fix');
     setAdjustKind(kind);
@@ -355,15 +472,15 @@ export function QuickOfflineSaleModal({
     setRelatedSaleId(sale.id);
     setReason(
       kind === 'return'
-        ? `Customer return for ${sale.receiptNumber}`
-        : `Correction for ${sale.receiptNumber}`
+        ? `Customer return for ${sale.invoiceNumber || sale.receiptNumber}`
+        : `Correction for ${sale.invoiceNumber || sale.receiptNumber}`
     );
     setLastCompleted(null);
   };
 
   return (
     <div className="no-print fixed inset-0 z-50 bg-slate-900/65 dark:bg-slate-950/80 flex items-center justify-center p-3 sm:p-4 overflow-y-auto">
-      <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl max-w-3xl w-full max-h-[92vh] flex flex-col shadow-2xl overflow-hidden text-xs">
+      <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl max-w-4xl w-full max-h-[92vh] flex flex-col shadow-2xl overflow-hidden text-xs">
         {/* Top Bar */}
         <div className="flex flex-wrap items-center justify-between gap-3 px-5 py-4 bg-[#0F2547] dark:bg-slate-950 text-white border-b border-slate-800">
           <div className="flex items-center gap-2.5">
@@ -372,7 +489,7 @@ export function QuickOfflineSaleModal({
             </div>
             <div>
               <h2 className="font-display text-base font-bold leading-tight">
-                Quick Offline Sale &amp; Counter Stock
+                Quick Offline Sale &amp; Counter Invoicing
               </h2>
               <p className="text-[11px] text-slate-300">
                 Shared live inventory · Operator:{' '}
@@ -408,7 +525,7 @@ export function QuickOfflineSaleModal({
             }`}
           >
             <ShoppingBag className="w-3.5 h-3.5" />
-            Quick Sale
+            Quick Sale &amp; Invoice
           </button>
           <button
             type="button"
@@ -435,7 +552,7 @@ export function QuickOfflineSaleModal({
             }`}
           >
             <History className="w-3.5 h-3.5" />
-            Audit History ({offlineSales.length})
+            Counter Invoices &amp; History ({offlineSales.length})
           </button>
         </div>
 
@@ -455,23 +572,57 @@ export function QuickOfflineSaleModal({
                           ? 'Customer Return Recorded'
                           : 'Stock Correction Saved'}{' '}
                         · <span className="font-mono">{lastCompleted.receiptNumber}</span>
+                        {lastCompleted.invoiceNumber && (
+                          <span className="ml-1.5 px-1.5 py-0.5 rounded bg-emerald-200/70 dark:bg-emerald-900 font-mono text-[10px]">
+                            INV: {lastCompleted.invoiceNumber}
+                          </span>
+                        )}
                       </div>
                       <div className="text-[11px] opacity-90">
-                        {lastCompleted.productName} ({lastCompleted.sku}) · Qty: {lastCompleted.quantity} · Stock:{' '}
+                        {lastCompleted.productName} ({lastCompleted.sku}) · Qty: {lastCompleted.quantity} · Total:{' '}
+                        <span className="font-mono font-bold">
+                          {formatInr(lastCompleted.finalTotalInr ?? lastCompleted.totalAmountInr)}
+                        </span>{' '}
+                        · Stock:{' '}
                         <span className="font-mono font-bold">
                           {lastCompleted.previousAvailable} &rarr; {lastCompleted.newAvailable}
-                        </span>{' '}
-                        · {new Date(lastCompleted.createdAt).toLocaleString('en-IN')}
+                        </span>
                       </div>
                     </div>
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => setModalTab('history')}
-                    className="text-[11px] font-semibold underline cursor-pointer"
-                  >
-                    View Audit Log
-                  </button>
+                  <div className="flex flex-wrap items-center gap-2">
+                    {lastCompleted.transactionType === 'sale' && (
+                      <>
+                        {onOpenInvoice && (
+                          <button
+                            type="button"
+                            disabled={busyInvoiceId === lastCompleted.id}
+                            onClick={() => handleOpenOfflineInvoice(lastCompleted)}
+                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-white dark:bg-slate-900 border border-emerald-400 dark:border-emerald-700 text-emerald-900 dark:text-emerald-200 font-semibold cursor-pointer"
+                          >
+                            <Printer className="w-3.5 h-3.5" />
+                            View / Print Invoice
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          disabled={busyInvoiceId === lastCompleted.id}
+                          onClick={() => handleDownloadOfflinePdf(lastCompleted)}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-[#0891B2] text-white font-semibold cursor-pointer"
+                        >
+                          <Download className="w-3.5 h-3.5" />
+                          {busyInvoiceId === lastCompleted.id ? 'Generating...' : 'Download PDF'}
+                        </button>
+                      </>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => setModalTab('history')}
+                      className="text-[11px] font-semibold underline cursor-pointer"
+                    >
+                      History
+                    </button>
+                  </div>
                 </div>
               )}
 
@@ -514,28 +665,17 @@ export function QuickOfflineSaleModal({
                 </div>
 
                 {cameraOpen && (
-                  <div className="p-3 rounded-xl border border-cyan-300 dark:border-cyan-700 bg-slate-950 text-white space-y-2">
-                    <div className="flex items-center justify-between text-[11px]">
-                      <span>Point camera at product barcode or QR code...</span>
-                      <button
-                        type="button"
-                        onClick={() => setCameraOpen(false)}
-                        className="underline cursor-pointer"
-                      >
-                        Cancel
-                      </button>
-                    </div>
-                    <video
-                      ref={videoRef}
-                      muted
-                      playsInline
-                      className="w-full max-h-44 rounded-lg bg-black object-cover"
-                    />
-                  </div>
+                  <CameraBarcodeScanner
+                    active={cameraOpen && open}
+                    onDetected={handleCameraDetected}
+                    onClose={() => setCameraOpen(false)}
+                    title="Quick Sale Camera Scanner"
+                    subtitle="Point rear camera at EAN-13, EAN-8, UPC, or Code 128 label"
+                  />
                 )}
 
                 {/* Product Match List */}
-                <div className="border border-slate-200 dark:border-slate-800 rounded-xl max-h-48 overflow-y-auto divide-y divide-slate-100 dark:divide-slate-800">
+                <div className="border border-slate-200 dark:border-slate-800 rounded-xl max-h-44 overflow-y-auto divide-y divide-slate-100 dark:divide-slate-800">
                   {matchingProducts.length === 0 ? (
                     <div className="p-4 text-center text-slate-500 dark:text-slate-400">
                       No matching products found.
@@ -609,6 +749,7 @@ export function QuickOfflineSaleModal({
                           SKU: {selectedItem.sku}
                           {selectedItem.barcode ? ` · Barcode: ${selectedItem.barcode}` : ''}
                           {' · '}Unit Price: {formatInr(selectedItem.priceInr)}
+                          {selectedProductGstRate > 0 ? ` · Catalogue GST: ${selectedProductGstRate}%` : ''}
                         </div>
                       </div>
                       <div className="text-right">
@@ -742,43 +883,85 @@ export function QuickOfflineSaleModal({
                           <span className="font-bold text-[#0F2547] dark:text-cyan-300">
                             {selectedItem.availableQuantity} &rarr; {projectedAvailable}
                           </span>
-                          {isSaleMode && parsedQty > 0 && (
-                            <span className="ml-2">
-                              · Total: <strong>{formatInr(selectedItem.priceInr * parsedQty)}</strong>
-                            </span>
-                          )}
                         </div>
                       </div>
 
                       {isSaleMode ? (
-                        <div className="space-y-2">
-                          <div>
-                            <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                              Payment Received (Optional)
-                            </label>
-                            <div className="flex gap-1.5">
-                              {(['cash', 'upi', 'card'] as const).map((m) => (
-                                <button
-                                  key={m}
-                                  type="button"
-                                  onClick={() => setPaymentMode(m)}
-                                  className={`px-3 py-1.5 rounded-lg font-semibold uppercase border cursor-pointer ${
-                                    paymentMode === m
-                                      ? 'bg-[#0F2547] dark:bg-cyan-600 text-white border-transparent'
-                                      : 'bg-white dark:bg-slate-800 border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200'
-                                  }`}
-                                >
-                                  {m}
-                                </button>
-                              ))}
+                        <div className="space-y-2.5">
+                          <div className="grid grid-cols-2 gap-2">
+                            <div>
+                              <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                                Payment Mode
+                              </label>
+                              <div className="flex gap-1">
+                                {(['cash', 'upi', 'card'] as const).map((m) => (
+                                  <button
+                                    key={m}
+                                    type="button"
+                                    onClick={() => setPaymentMode(m)}
+                                    className={`flex-1 py-1.5 rounded-lg font-semibold uppercase border cursor-pointer ${
+                                      paymentMode === m
+                                        ? 'bg-[#0F2547] dark:bg-cyan-600 text-white border-transparent'
+                                        : 'bg-white dark:bg-slate-800 border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200'
+                                    }`}
+                                  >
+                                    {m}
+                                  </button>
+                                ))}
+                              </div>
+                            </div>
+                            <div>
+                              <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                                Discount (%)
+                              </label>
+                              <input
+                                type="number"
+                                min={0}
+                                max={100}
+                                step="0.5"
+                                value={discountInput}
+                                onChange={(e) => setDiscountInput(e.target.value)}
+                                className="w-full px-3 py-1.5 font-mono border border-slate-300 dark:border-slate-700 rounded-lg bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100"
+                              />
                             </div>
                           </div>
+
+                          <div className="flex flex-wrap items-center gap-4 pt-1">
+                            <label className="inline-flex items-center gap-2 cursor-pointer text-slate-700 dark:text-slate-200">
+                              <input
+                                type="checkbox"
+                                checked={generateInvoice}
+                                onChange={(e) => setGenerateInvoice(e.target.checked)}
+                                className="rounded border-slate-300"
+                              />
+                              <span className="font-medium">Generate Invoice #</span>
+                            </label>
+
+                            <label
+                              className={`inline-flex items-center gap-2 text-slate-700 dark:text-slate-200 ${
+                                selectedProductGstRate > 0 ? 'cursor-pointer' : 'opacity-60 cursor-not-allowed'
+                              }`}
+                            >
+                              <input
+                                type="checkbox"
+                                checked={applyGst && selectedProductGstRate > 0}
+                                disabled={selectedProductGstRate <= 0}
+                                onChange={(e) => setApplyGst(e.target.checked)}
+                                className="rounded border-slate-300"
+                              />
+                              <span className="font-medium">
+                                Apply Product GST
+                                {selectedProductGstRate > 0 ? ` (${selectedProductGstRate}%)` : ' (0% / N/A)'}
+                              </span>
+                            </label>
+                          </div>
+
                           <div>
                             <input
                               type="text"
                               value={customerNote}
                               onChange={(e) => setCustomerNote(e.target.value)}
-                              placeholder="Customer / bill note (optional)"
+                              placeholder="Bill remark / note (optional)"
                               className="w-full px-3 py-2 border border-slate-300 dark:border-slate-700 rounded-lg bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 placeholder:text-slate-400"
                             />
                           </div>
@@ -817,6 +1000,95 @@ export function QuickOfflineSaleModal({
                         </div>
                       )}
                     </div>
+
+                    {isSaleMode && (
+                      <>
+                        {/* Collapsible Optional Customer & Billing Details */}
+                        <div className="border border-slate-200 dark:border-slate-700 rounded-lg bg-white dark:bg-slate-900 overflow-hidden">
+                          <button
+                            type="button"
+                            onClick={() => setShowCustomerFields((v) => !v)}
+                            className="w-full px-3.5 py-2 flex items-center justify-between text-left font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer"
+                          >
+                            <span>Customer &amp; Billing Details (Optional — defaults to Counter Sale)</span>
+                            {showCustomerFields ? (
+                              <ChevronUp className="w-4 h-4" />
+                            ) : (
+                              <ChevronDown className="w-4 h-4" />
+                            )}
+                          </button>
+                          {showCustomerFields && (
+                            <div className="p-3 border-t border-slate-200 dark:border-slate-700 grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                              <input
+                                value={customerName}
+                                onChange={(e) => setCustomerName(e.target.value)}
+                                placeholder="Customer / Institution Name"
+                                className="px-2.5 py-1.5 border border-slate-300 dark:border-slate-700 rounded bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100"
+                              />
+                              <input
+                                value={customerPhone}
+                                onChange={(e) => setCustomerPhone(e.target.value)}
+                                placeholder="Phone Number"
+                                className="px-2.5 py-1.5 border border-slate-300 dark:border-slate-700 rounded bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100"
+                              />
+                              <input
+                                value={customerEmail}
+                                onChange={(e) => setCustomerEmail(e.target.value)}
+                                placeholder="Email (optional)"
+                                className="px-2.5 py-1.5 border border-slate-300 dark:border-slate-700 rounded bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100"
+                              />
+                              <input
+                                value={customerGstin}
+                                onChange={(e) => setCustomerGstin(e.target.value.toUpperCase())}
+                                placeholder="Customer GSTIN (optional)"
+                                className="px-2.5 py-1.5 font-mono uppercase border border-slate-300 dark:border-slate-700 rounded bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100"
+                              />
+                              <input
+                                value={customerState}
+                                onChange={(e) => setCustomerState(e.target.value)}
+                                placeholder="State (e.g. Andhra Pradesh)"
+                                className="px-2.5 py-1.5 border border-slate-300 dark:border-slate-700 rounded bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100"
+                              />
+                              <input
+                                value={customerAddress}
+                                onChange={(e) => setCustomerAddress(e.target.value)}
+                                placeholder="Address / City (optional)"
+                                className="px-2.5 py-1.5 border border-slate-300 dark:border-slate-700 rounded bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100"
+                              />
+                            </div>
+                          )}
+                        </div>
+
+                        {/* Live Bill Totals Summary */}
+                        {parsedQty > 0 && (
+                          <div className="p-3 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 flex flex-wrap items-center justify-between gap-2 font-mono text-[11px]">
+                            <div className="flex flex-wrap gap-3 text-slate-600 dark:text-slate-300">
+                              <span>Gross: {formatInr(salePricingPreview.gross)}</span>
+                              {salePricingPreview.discountAmt > 0 && (
+                                <span className="text-emerald-700 dark:text-emerald-400">
+                                  Discount ({parsedDiscountPct}%): -{formatInr(salePricingPreview.discountAmt)}
+                                </span>
+                              )}
+                              <span>Subtotal: {formatInr(salePricingPreview.taxable)}</span>
+                              {salePricingPreview.gstRate > 0 && (
+                                <span>
+                                  GST ({salePricingPreview.gstRate}%): +{formatInr(salePricingPreview.gstAmt)}
+                                </span>
+                              )}
+                              {salePricingPreview.roundOff !== 0 && (
+                                <span>
+                                  Round Off: {salePricingPreview.roundOff > 0 ? '+' : ''}
+                                  {salePricingPreview.roundOff.toFixed(2)}
+                                </span>
+                              )}
+                            </div>
+                            <div className="text-sm font-bold text-[#0F2547] dark:text-cyan-300">
+                              Total: {formatInr(salePricingPreview.finalTotal)}
+                            </div>
+                          </div>
+                        )}
+                      </>
+                    )}
 
                     {exceedsAvailable && (
                       <div className="p-3 rounded-lg bg-rose-50 dark:bg-rose-950/50 border border-rose-200 dark:border-rose-800 text-rose-800 dark:text-rose-200 flex items-center gap-2 font-medium">
@@ -861,15 +1133,28 @@ export function QuickOfflineSaleModal({
               </form>
             </>
           ) : (
-            /* AUDIT HISTORY TAB */
+            /* AUDIT HISTORY & OFFLINE INVOICES TAB */
             <div className="space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <input
-                  value={historyFilter}
-                  onChange={(e) => setHistoryFilter(e.target.value)}
-                  placeholder="Filter receipt #, product, SKU, barcode, admin, reason..."
-                  className="w-full sm:max-w-sm px-3 py-2 border border-slate-300 dark:border-slate-700 rounded-lg bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100"
-                />
+                <div className="flex flex-wrap items-center gap-2 flex-1">
+                  <input
+                    value={historyFilter}
+                    onChange={(e) => setHistoryFilter(e.target.value)}
+                    placeholder="Filter invoice #, receipt #, product, SKU, customer..."
+                    className="w-full sm:max-w-sm px-3 py-2 border border-slate-300 dark:border-slate-700 rounded-lg bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setTodayOnly((v) => !v)}
+                    className={`px-3 py-2 rounded-lg font-semibold border cursor-pointer ${
+                      todayOnly
+                        ? 'bg-[#0891B2] text-white border-[#0891B2]'
+                        : 'bg-white dark:bg-slate-800 border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200'
+                    }`}
+                  >
+                    Today Only (IST)
+                  </button>
+                </div>
                 <span className="text-[11px] text-slate-500 dark:text-slate-400">
                   Showing {filteredHistory.length} transaction(s)
                 </span>
@@ -877,20 +1162,19 @@ export function QuickOfflineSaleModal({
 
               {filteredHistory.length === 0 ? (
                 <div className="p-8 text-center text-slate-500 dark:text-slate-400 border border-dashed border-slate-300 dark:border-slate-700 rounded-xl">
-                  No offline sales, returns, or corrections recorded yet.
+                  No matching offline sales, returns, or corrections found.
                 </div>
               ) : (
-                <div className="overflow-x-auto border border-slate-200 dark:border-slate-800 rounded-xl max-h-[52vh] overflow-y-auto">
+                <div className="overflow-x-auto border border-slate-200 dark:border-slate-800 rounded-xl max-h-[54vh] overflow-y-auto">
                   <table className="w-full text-left text-xs">
                     <thead className="bg-slate-50 dark:bg-slate-800/70 border-b border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300 sticky top-0">
                       <tr>
                         <th className="py-2.5 px-3">Date &amp; Time</th>
-                        <th className="py-2.5 px-3">Receipt / Type</th>
-                        <th className="py-2.5 px-3">Product &amp; SKU</th>
-                        <th className="py-2.5 px-3 text-right">Qty / Stock</th>
+                        <th className="py-2.5 px-3">Invoice / Receipt</th>
+                        <th className="py-2.5 px-3">Product &amp; Customer</th>
+                        <th className="py-2.5 px-3 text-right">Amount / Stock</th>
                         <th className="py-2.5 px-3">Admin</th>
-                        <th className="py-2.5 px-3">Reason / Note</th>
-                        <th className="py-2.5 px-3 text-right">Action</th>
+                        <th className="py-2.5 px-3 text-right">Actions</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
@@ -900,6 +1184,12 @@ export function QuickOfflineSaleModal({
                             {new Date(s.createdAt).toLocaleString('en-IN')}
                           </td>
                           <td className="py-2.5 px-3">
+                            {s.invoiceNumber && (
+                              <div className="inline-flex items-center gap-1 font-mono font-bold text-[#0891B2] dark:text-cyan-300">
+                                <FileText className="w-3 h-3" />
+                                {s.invoiceNumber}
+                              </div>
+                            )}
                             <div className="font-mono font-semibold text-[#0F2547] dark:text-slate-100">
                               {s.receiptNumber}
                             </div>
@@ -921,37 +1211,51 @@ export function QuickOfflineSaleModal({
                             </div>
                             <div className="font-mono text-[11px] text-slate-500 dark:text-slate-400">
                               {s.sku}
-                              {s.barcode ? ` · ${s.barcode}` : ''}
+                              {s.customerName ? ` · ${s.customerName}` : ''}
                             </div>
                           </td>
                           <td className="py-2.5 px-3 text-right font-mono tabular-nums">
+                            {s.transactionType === 'sale' && (
+                              <div className="font-bold text-[#0F2547] dark:text-slate-100">
+                                {formatInr(s.finalTotalInr ?? s.totalAmountInr)}
+                              </div>
+                            )}
                             <div
-                              className={`font-bold ${
+                              className={`font-semibold text-[11px] ${
                                 s.stockDelta < 0
                                   ? 'text-rose-700 dark:text-rose-400'
                                   : 'text-emerald-700 dark:text-emerald-400'
                               }`}
                             >
-                              {s.stockDelta > 0 ? `+${s.stockDelta}` : s.stockDelta} units
-                            </div>
-                            <div className="text-[11px] text-slate-500 dark:text-slate-400">
-                              {s.previousAvailable} &rarr; {s.newAvailable}
+                              {s.stockDelta > 0 ? `+${s.stockDelta}` : s.stockDelta} ({s.previousAvailable}&rarr;{s.newAvailable})
                             </div>
                           </td>
                           <td className="py-2.5 px-3 font-mono text-[11px] text-slate-600 dark:text-slate-300">
-                            {s.adminUsername ? `${s.adminUsername} (${s.adminEmail})` : s.adminEmail}
-                          </td>
-                          <td className="py-2.5 px-3 text-slate-700 dark:text-slate-300 max-w-[180px]">
-                            <div className="truncate">{s.reason || '—'}</div>
-                            {s.customerNote && (
-                              <div className="text-[11px] text-slate-500 truncate">
-                                Note: {s.customerNote}
-                              </div>
-                            )}
+                            {s.adminUsername || s.adminEmail}
                           </td>
                           <td className="py-2.5 px-3 text-right whitespace-nowrap">
                             {s.transactionType === 'sale' && (
-                              <div className="inline-flex gap-1">
+                              <div className="inline-flex flex-wrap justify-end gap-1">
+                                {onOpenInvoice && (
+                                  <button
+                                    type="button"
+                                    disabled={busyInvoiceId === s.id}
+                                    onClick={() => handleOpenOfflineInvoice(s)}
+                                    className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-semibold border border-slate-300 dark:border-slate-700 rounded hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                                  >
+                                    <Printer className="w-3 h-3" />
+                                    {s.invoiceNumber ? 'Invoice' : 'Gen Invoice'}
+                                  </button>
+                                )}
+                                <button
+                                  type="button"
+                                  disabled={busyInvoiceId === s.id}
+                                  onClick={() => handleDownloadOfflinePdf(s)}
+                                  className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-semibold border border-[#0891B2] dark:border-cyan-500 text-[#0891B2] dark:text-cyan-300 rounded hover:bg-cyan-50 dark:hover:bg-cyan-950/30 cursor-pointer"
+                                >
+                                  <Download className="w-3 h-3" />
+                                  {busyInvoiceId === s.id ? '...' : 'PDF'}
+                                </button>
                                 <button
                                   type="button"
                                   onClick={() => prefillReturnOrFixFromSale(s, 'return')}

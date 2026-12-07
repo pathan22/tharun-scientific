@@ -211,7 +211,7 @@ function drawHeaderAndCompanyBox(params: {
   const { page, topY, leftX, width, data, logoImg, fontBold, fontRegular } = params;
 
   // Title Row
-  drawCenteredText(page, 'Tax Invoice', leftX + width / 2, topY - 12, 13, fontBold, TEXT_DARK);
+  drawCenteredText(page, data.documentTitle, leftX + width / 2, topY - 12, 13, fontBold, TEXT_DARK);
   drawRightAlignedText(
     page,
     'ORIGINAL FOR RECIPIENT',
@@ -352,6 +352,7 @@ export async function buildTaxInvoicePdf(
     ['Date:', data.invoiceDateFormatted],
     ['Place of Supply:', data.placeOfSupplyFormatted],
   ];
+  if (data.offlinePaymentMode) invDetailRows.push(['Payment Mode:', data.offlinePaymentMode]);
   if (data.poDateFormatted) invDetailRows.push(['PO Date:', data.poDateFormatted]);
   if (data.poNumber) invDetailRows.push(['PO No.:', data.poNumber]);
 
@@ -423,61 +424,75 @@ export async function buildTaxInvoicePdf(
 
   cursorY = billBottom;
 
-  // Ship To Box
-  const shipLines: string[] = [];
-  if (data.shipTo.name) shipLines.push(data.shipTo.name);
-  for (const l of data.shipTo.addressLines) {
-    shipLines.push(...wrapText(l, fontRegular, 7.8, contentW - 16, 2));
-  }
-  if (data.shipTo.phone) shipLines.push(`Contact No.: ${data.shipTo.phone}`);
+  // Ship To Box (omit if counter sale has no shipping address/phone)
+  if (!data.isOfflineInvoice || data.shipTo.addressLines.length > 0 || Boolean(data.shipTo.phone)) {
+    const shipLines: string[] = [];
+    if (data.shipTo.name) shipLines.push(data.shipTo.name);
+    for (const l of data.shipTo.addressLines) {
+      shipLines.push(...wrapText(l, fontRegular, 7.8, contentW - 16, 2));
+    }
+    if (data.shipTo.phone) shipLines.push(`Contact No.: ${data.shipTo.phone}`);
 
-  const shipHeight = Math.max(38, 22 + shipLines.length * 10);
-  const shipBottom = cursorY - shipHeight;
-  page.drawRectangle({
-    x: marginX,
-    y: shipBottom,
-    width: contentW,
-    height: shipHeight,
-    borderColor: BORDER_COLOR,
-    borderWidth: 0.9,
-  });
-  page.drawRectangle({
-    x: marginX,
-    y: cursorY - 15,
-    width: contentW,
-    height: 15,
-    color: LIGHT_BG,
-    borderColor: BORDER_COLOR,
-    borderWidth: 0.6,
-  });
-  page.drawText('Ship To:', { x: marginX + 6, y: cursorY - 10.5, size: 8.5, font: fontBold, color: TEXT_DARK });
-  let sy = cursorY - 25;
-  shipLines.forEach((line, idx) => {
-    page.drawText(toWinAnsiSafe(line), {
-      x: marginX + 6,
-      y: sy,
-      size: 7.8,
-      font: idx === 0 ? fontBold : fontRegular,
-      color: TEXT_DARK,
+    const shipHeight = Math.max(38, 22 + shipLines.length * 10);
+    const shipBottom = cursorY - shipHeight;
+    page.drawRectangle({
+      x: marginX,
+      y: shipBottom,
+      width: contentW,
+      height: shipHeight,
+      borderColor: BORDER_COLOR,
+      borderWidth: 0.9,
     });
-    sy -= 10;
-  });
-  cursorY = shipBottom;
+    page.drawRectangle({
+      x: marginX,
+      y: cursorY - 15,
+      width: contentW,
+      height: 15,
+      color: LIGHT_BG,
+      borderColor: BORDER_COLOR,
+      borderWidth: 0.6,
+    });
+    page.drawText('Ship To:', { x: marginX + 6, y: cursorY - 10.5, size: 8.5, font: fontBold, color: TEXT_DARK });
+    let sy = cursorY - 25;
+    shipLines.forEach((line, idx) => {
+      page.drawText(toWinAnsiSafe(line), {
+        x: marginX + 6,
+        y: sy,
+        size: 7.8,
+        font: idx === 0 ? fontBold : fontRegular,
+        color: TEXT_DARK,
+      });
+      sy -= 10;
+    });
+    cursorY = shipBottom;
+  }
 
   // Product Table
   // Columns sum to contentW (547.28)
-  const cols = [
-    { key: 'sr', label: '#', width: 18, align: 'center' as const },
-    { key: 'item', label: 'Item name', width: 134, align: 'left' as const },
-    { key: 'hsn', label: 'HSN/SAC', width: 44, align: 'center' as const },
-    { key: 'pak', label: 'PAK', width: 36, align: 'center' as const },
-    { key: 'make', label: 'Make', width: 48, align: 'center' as const },
-    { key: 'qty', label: 'Qty', width: 28, align: 'center' as const },
-    { key: 'price', label: 'Price/Unit', width: 54, align: 'right' as const },
-    { key: 'disc', label: 'Discount', width: 58, align: 'right' as const },
-    { key: 'gst', label: 'GST', width: 62, align: 'right' as const },
-    { key: 'amt', label: 'Amount (Rs.)', width: contentW - 482, align: 'right' as const },
-  ];
+  const cols = data.hasTaxApplicable
+    ? [
+        { key: 'sr', label: '#', width: 18, align: 'center' as const },
+        { key: 'item', label: 'Item name', width: 134, align: 'left' as const },
+        { key: 'hsn', label: 'HSN/SAC', width: 44, align: 'center' as const },
+        { key: 'pak', label: 'PAK', width: 36, align: 'center' as const },
+        { key: 'make', label: 'Make', width: 48, align: 'center' as const },
+        { key: 'qty', label: 'Qty', width: 28, align: 'center' as const },
+        { key: 'price', label: 'Price/Unit', width: 54, align: 'right' as const },
+        { key: 'disc', label: 'Discount', width: 58, align: 'right' as const },
+        { key: 'gst', label: 'GST', width: 62, align: 'right' as const },
+        { key: 'amt', label: 'Amount (Rs.)', width: contentW - 482, align: 'right' as const },
+      ]
+    : [
+        { key: 'sr', label: '#', width: 20, align: 'center' as const },
+        { key: 'item', label: 'Item name', width: 162, align: 'left' as const },
+        { key: 'hsn', label: 'HSN/SAC', width: 46, align: 'center' as const },
+        { key: 'pak', label: 'PAK', width: 38, align: 'center' as const },
+        { key: 'make', label: 'Make', width: 52, align: 'center' as const },
+        { key: 'qty', label: 'Qty', width: 32, align: 'center' as const },
+        { key: 'price', label: 'Price/Unit', width: 64, align: 'right' as const },
+        { key: 'disc', label: 'Discount', width: 62, align: 'right' as const },
+        { key: 'amt', label: 'Amount (Rs.)', width: contentW - 476, align: 'right' as const },
+      ];
 
   const drawProductTableHeader = (targetPage: PDFPage, yTop: number): number => {
     const hdrH = 20;
@@ -664,7 +679,7 @@ export async function buildTaxInvoicePdf(
   const wordsLines = wrapText(data.amountInWords, fontBold, 7.5, totColW - 12, 3);
   const taxRowCount = Math.max(1, data.taxSummary.length);
   const taxTableHeight = 16 + 18 + taxRowCount * 16 + 17;
-  const totBlockHeight = 148 + wordsLines.length * 9.5;
+  const totBlockHeight = 162 + wordsLines.length * 9.5;
   const bottomBlockH = Math.max(taxTableHeight, totBlockHeight);
   const bottomBlockTop = cursorY;
   const bottomBlockBot = bottomBlockTop - bottomBlockH;
@@ -684,7 +699,7 @@ export async function buildTaxInvoicePdf(
     color: BORDER_COLOR,
   });
 
-  // Left: Tax Summary Header
+  // Left: Tax Summary Header (or Billing Note when no tax applied)
   page.drawRectangle({
     x: marginX,
     y: bottomBlockTop - 16,
@@ -694,106 +709,131 @@ export async function buildTaxInvoicePdf(
     borderColor: BORDER_COLOR,
     borderWidth: 0.6,
   });
-  page.drawText(
-    data.isInterState ? 'Tax Summary (Inter-State IGST):' : 'Tax Summary (Intra-State CGST + SGST):',
-    { x: marginX + 6, y: bottomBlockTop - 11.5, size: 8, font: fontBold, color: TEXT_DARK }
-  );
 
-  const taxCols = data.isInterState
-    ? [
-        { key: 'hsn', label: 'HSN/SAC', width: 65, align: 'center' as const },
-        { key: 'taxable', label: 'Taxable Amt', width: 85, align: 'right' as const },
-        { key: 'igstRate', label: 'IGST %', width: 45, align: 'right' as const },
-        { key: 'igstAmt', label: 'IGST Amt', width: 70, align: 'right' as const },
-        { key: 'total', label: 'Total Tax', width: 70, align: 'right' as const },
-      ]
-    : [
-        { key: 'hsn', label: 'HSN/SAC', width: 50, align: 'center' as const },
-        { key: 'taxable', label: 'Taxable Amt', width: 63, align: 'right' as const },
-        { key: 'cgstRate', label: 'CGST %', width: 34, align: 'right' as const },
-        { key: 'cgstAmt', label: 'CGST Amt', width: 49, align: 'right' as const },
-        { key: 'sgstRate', label: 'SGST %', width: 34, align: 'right' as const },
-        { key: 'sgstAmt', label: 'SGST Amt', width: 49, align: 'right' as const },
-        { key: 'total', label: 'Total Tax', width: 56, align: 'right' as const },
-      ];
+  if (data.hasTaxApplicable) {
+    page.drawText(
+      data.isInterState ? 'Tax Summary (Inter-State IGST):' : 'Tax Summary (Intra-State CGST + SGST):',
+      { x: marginX + 6, y: bottomBlockTop - 11.5, size: 8, font: fontBold, color: TEXT_DARK }
+    );
 
-  let ty = bottomBlockTop - 16;
-  const drawTaxRow = (
-    yTopRow: number,
-    rowH: number,
-    cells: Record<string, string>,
-    isHeaderOrTotal = false
-  ) => {
-    const yBotRow = yTopRow - rowH;
-    page.drawRectangle({
-      x: marginX,
-      y: yBotRow,
-      width: taxColW,
-      height: rowH,
-      color: isHeaderOrTotal ? LIGHT_BG : rgb(1, 1, 1),
-      borderColor: BORDER_COLOR,
-      borderWidth: 0.5,
-    });
-    let tx = marginX;
-    const f = isHeaderOrTotal ? fontBold : fontRegular;
-    for (let i = 0; i < taxCols.length; i++) {
-      const tc = taxCols[i];
-      if (i > 0) {
-        page.drawLine({
-          start: { x: tx, y: yTopRow },
-          end: { x: tx, y: yBotRow },
-          thickness: 0.5,
-          color: BORDER_COLOR,
-        });
+    const taxCols = data.isInterState
+      ? [
+          { key: 'hsn', label: 'HSN/SAC', width: 65, align: 'center' as const },
+          { key: 'taxable', label: 'Taxable Amt', width: 85, align: 'right' as const },
+          { key: 'igstRate', label: 'IGST %', width: 45, align: 'right' as const },
+          { key: 'igstAmt', label: 'IGST Amt', width: 70, align: 'right' as const },
+          { key: 'total', label: 'Total Tax', width: 70, align: 'right' as const },
+        ]
+      : [
+          { key: 'hsn', label: 'HSN/SAC', width: 50, align: 'center' as const },
+          { key: 'taxable', label: 'Taxable Amt', width: 63, align: 'right' as const },
+          { key: 'cgstRate', label: 'CGST %', width: 34, align: 'right' as const },
+          { key: 'cgstAmt', label: 'CGST Amt', width: 49, align: 'right' as const },
+          { key: 'sgstRate', label: 'SGST %', width: 34, align: 'right' as const },
+          { key: 'sgstAmt', label: 'SGST Amt', width: 49, align: 'right' as const },
+          { key: 'total', label: 'Total Tax', width: 56, align: 'right' as const },
+        ];
+
+    let ty = bottomBlockTop - 16;
+    const drawTaxRow = (
+      yTopRow: number,
+      rowH: number,
+      cells: Record<string, string>,
+      isHeaderOrTotal = false
+    ) => {
+      const yBotRow = yTopRow - rowH;
+      page.drawRectangle({
+        x: marginX,
+        y: yBotRow,
+        width: taxColW,
+        height: rowH,
+        color: isHeaderOrTotal ? LIGHT_BG : rgb(1, 1, 1),
+        borderColor: BORDER_COLOR,
+        borderWidth: 0.5,
+      });
+      let tx = marginX;
+      const f = isHeaderOrTotal ? fontBold : fontRegular;
+      for (let i = 0; i < taxCols.length; i++) {
+        const tc = taxCols[i];
+        if (i > 0) {
+          page.drawLine({
+            start: { x: tx, y: yTopRow },
+            end: { x: tx, y: yBotRow },
+            thickness: 0.5,
+            color: BORDER_COLOR,
+          });
+        }
+        const txt = cells[tc.key] ?? '';
+        if (tc.align === 'right') {
+          drawRightAlignedText(page, txt, tx + tc.width - 3, yBotRow + 5.5, 6.7, f, TEXT_DARK);
+        } else {
+          drawCenteredText(page, txt, tx + tc.width / 2, yBotRow + 5.5, 6.7, f, TEXT_DARK);
+        }
+        tx += tc.width;
       }
-      const txt = cells[tc.key] ?? '';
-      if (tc.align === 'right') {
-        drawRightAlignedText(page, txt, tx + tc.width - 3, yBotRow + 5.5, 6.7, f, TEXT_DARK);
-      } else {
-        drawCenteredText(page, txt, tx + tc.width / 2, yBotRow + 5.5, 6.7, f, TEXT_DARK);
-      }
-      tx += tc.width;
+      return yBotRow;
+    };
+
+    ty = drawTaxRow(
+      ty,
+      18,
+      Object.fromEntries(taxCols.map((c) => [c.key, c.label])),
+      true
+    );
+
+    for (const row of data.taxSummary) {
+      ty = drawTaxRow(ty, 16, {
+        hsn: row.hsnCode,
+        taxable: formatInvoiceMoney(row.taxableAmountInr),
+        cgstRate: `${row.cgstRate}%`,
+        cgstAmt: formatInvoiceMoney(row.cgstAmountInr),
+        sgstRate: `${row.sgstRate}%`,
+        sgstAmt: formatInvoiceMoney(row.sgstAmountInr),
+        igstRate: `${row.igstRate}%`,
+        igstAmt: formatInvoiceMoney(row.igstAmountInr),
+        total: formatInvoiceMoney(row.totalTaxInr),
+      });
     }
-    return yBotRow;
-  };
 
-  ty = drawTaxRow(
-    ty,
-    18,
-    Object.fromEntries(taxCols.map((c) => [c.key, c.label])),
-    true
-  );
-
-  for (const row of data.taxSummary) {
-    ty = drawTaxRow(ty, 16, {
-      hsn: row.hsnCode,
-      taxable: formatInvoiceMoney(row.taxableAmountInr),
-      cgstRate: `${row.cgstRate}%`,
-      cgstAmt: formatInvoiceMoney(row.cgstAmountInr),
-      sgstRate: `${row.sgstRate}%`,
-      sgstAmt: formatInvoiceMoney(row.sgstAmountInr),
-      igstRate: `${row.igstRate}%`,
-      igstAmt: formatInvoiceMoney(row.igstAmountInr),
-      total: formatInvoiceMoney(row.totalTaxInr),
+    drawTaxRow(
+      ty,
+      17,
+      {
+        hsn: 'TOTAL',
+        taxable: formatInvoiceMoney(data.taxSummaryTotals.taxableAmountInr),
+        cgstRate: '',
+        cgstAmt: formatInvoiceMoney(data.taxSummaryTotals.cgstAmountInr),
+        sgstRate: '',
+        sgstAmt: formatInvoiceMoney(data.taxSummaryTotals.sgstAmountInr),
+        igstRate: '',
+        igstAmt: formatInvoiceMoney(data.taxSummaryTotals.igstAmountInr),
+        total: formatInvoiceMoney(data.taxSummaryTotals.totalTaxInr),
+      },
+      true
+    );
+  } else {
+    page.drawText('Billing & Tax Note:', {
+      x: marginX + 6,
+      y: bottomBlockTop - 11.5,
+      size: 8,
+      font: fontBold,
+      color: TEXT_DARK,
+    });
+    page.drawText('No GST / Tax Applied on This Invoice', {
+      x: marginX + 8,
+      y: bottomBlockTop - 32,
+      size: 8.5,
+      font: fontBold,
+      color: TEXT_DARK,
+    });
+    page.drawText('All line items are billed without additional GST charges.', {
+      x: marginX + 8,
+      y: bottomBlockTop - 45,
+      size: 7.5,
+      font: fontRegular,
+      color: TEXT_MUTED,
     });
   }
-
-  drawTaxRow(
-    ty,
-    17,
-    {
-      hsn: 'TOTAL',
-      taxable: formatInvoiceMoney(data.taxSummaryTotals.taxableAmountInr),
-      cgstRate: '',
-      cgstAmt: formatInvoiceMoney(data.taxSummaryTotals.cgstAmountInr),
-      sgstRate: '',
-      sgstAmt: formatInvoiceMoney(data.taxSummaryTotals.sgstAmountInr),
-      igstRate: '',
-      igstAmt: formatInvoiceMoney(data.taxSummaryTotals.igstAmountInr),
-      total: formatInvoiceMoney(data.taxSummaryTotals.totalTaxInr),
-    },
-    true
-  );
 
   // Right: Totals & Amount in Words
   let ry = bottomBlockTop - 13;
@@ -828,12 +868,22 @@ export async function buildTaxInvoicePdf(
     ry -= 14.5;
   };
 
-  drawSummaryKV('Sub Total (Taxable)', `Rs. ${formatInvoiceMoney(data.subtotalInr)}`);
   drawSummaryKV(
-    'Delivery Charges',
-    data.isFreeDelivery ? 'Free Delivery' : `Rs. ${formatInvoiceMoney(data.deliveryChargeInr)}`
+    data.hasTaxApplicable ? 'Sub Total (Taxable)' : 'Sub Total',
+    `Rs. ${formatInvoiceMoney(data.subtotalInr)}`
   );
-  drawSummaryKV('GST Total', `Rs. ${formatInvoiceMoney(data.totalTaxInr)}`);
+  if (data.totalDiscountInr > 0) {
+    drawSummaryKV('Discount Applied', `-Rs. ${formatInvoiceMoney(data.totalDiscountInr)}`);
+  }
+  if (!data.isOfflineInvoice || data.deliveryChargeInr > 0) {
+    drawSummaryKV(
+      'Delivery Charges',
+      data.isFreeDelivery ? 'Free Delivery' : `Rs. ${formatInvoiceMoney(data.deliveryChargeInr)}`
+    );
+  }
+  if (data.hasTaxApplicable) {
+    drawSummaryKV('GST Total', `Rs. ${formatInvoiceMoney(data.totalTaxInr)}`);
+  }
   drawSummaryKV(
     'Round Off',
     `${data.roundOffInr >= 0 ? '+' : '-'}Rs. ${formatInvoiceMoney(Math.abs(data.roundOffInr))}`

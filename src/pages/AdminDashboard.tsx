@@ -22,6 +22,7 @@ import {
   Printer,
   QrCode,
   RefreshCw,
+  RotateCcw,
   Search,
   Shield,
   ShoppingBag,
@@ -49,6 +50,7 @@ import { ProductImage } from '../components/ProductImage';
 import { TaxInvoiceDocument } from '../components/TaxInvoiceDocument';
 import { ThemeToggle } from '../components/ThemeToggle';
 import { useStore } from '../context/StoreContext';
+import { buildOfflineSaleOrderSnapshot } from '../utils/invoice';
 import { formatPaymentMethodLabel, formatPaymentStatusLabel } from '../utils/payments';
 import {
   isStandardGstRate,
@@ -57,6 +59,7 @@ import {
   STANDARD_GST_RATES,
 } from '../utils/pricing';
 import type {
+  AiInvoiceReference,
   AiSettings,
   AuditLogEntry,
   Banner,
@@ -73,6 +76,7 @@ import type {
   OrderStatus,
   PaymentStatus,
   Product,
+  R2CleanupTask,
   SafetyClassification,
   StockMovement,
   StoreSettings,
@@ -137,6 +141,7 @@ interface DashboardPayload {
     createdAt: string;
   }>;
   offlineSales?: OfflineSaleRecord[];
+  r2CleanupTasks?: R2CleanupTask[];
 }
 
 const ORDER_STATUSES: OrderStatus[] = [
@@ -186,6 +191,9 @@ export function AdminDashboard() {
   const [imageUrlDraft, setImageUrlDraft] = useState('');
   const [uploadingImages, setUploadingImages] = useState(false);
   const [savingProduct, setSavingProduct] = useState(false);
+  const [productDeleteTarget, setProductDeleteTarget] = useState<Product | null>(null);
+  const [deletingProductId, setDeletingProductId] = useState<string | null>(null);
+  const [retryingCleanupTaskId, setRetryingCleanupTaskId] = useState<string | null>(null);
 
   useEffect(() => {
     if (!editingProduct) {
@@ -232,6 +240,7 @@ export function AdminDashboard() {
 
   // Order management state
   const [orderQuery, setOrderQuery] = useState('');
+  const [orderArchiveFilter, setOrderArchiveFilter] = useState<'active' | 'archived' | 'all'>('active');
   const [orderStatusFilter, setOrderStatusFilter] = useState<string>('all');
   const [orderPaymentFilter, setOrderPaymentFilter] = useState<string>('all');
   const [selectedOrder, setSelectedOrder] = useState<Order | null>(null);
@@ -241,6 +250,10 @@ export function AdminDashboard() {
   const [carrierDraft, setCarrierDraft] = useState('');
   const [trackingUrlDraft, setTrackingUrlDraft] = useState('');
   const [savingOrder, setSavingOrder] = useState(false);
+  const [orderDeleteTarget, setOrderDeleteTarget] = useState<Order | null>(null);
+  const [orderDeleteReason, setOrderDeleteReason] = useState('');
+  const [deletingOrder, setDeletingOrder] = useState(false);
+  const [restoringOrderId, setRestoringOrderId] = useState<string | null>(null);
   const [printingOrder, setPrintingOrder] = useState<Order | null>(null);
   const [editingInvoiceOrder, setEditingInvoiceOrder] = useState<Order | null>(null);
   const [downloadingInvoicePdfId, setDownloadingInvoicePdfId] = useState<string | null>(null);
@@ -287,6 +300,7 @@ export function AdminDashboard() {
   // Barcode Scanner & Label PDF Preview state
   const [barcodeScanOpen, setBarcodeScanOpen] = useState(false);
   const [barcodeScanInitialCode, setBarcodeScanInitialCode] = useState<string | undefined>(undefined);
+  const [barcodeScanAutoCamera, setBarcodeScanAutoCamera] = useState(false);
   const [barcodePdfPreview, setBarcodePdfPreview] = useState<{ url: string; title: string } | null>(null);
   const singleBarcodePdfIframeRef = useRef<HTMLIFrameElement | null>(null);
 
@@ -299,8 +313,9 @@ export function AdminDashboard() {
     setQuickSaleOpen(true);
   };
 
-  const openBarcodeScanner = (initialCode?: string) => {
+  const openBarcodeScanner = (initialCode?: string, autoCamera = false) => {
     setBarcodeScanInitialCode(initialCode);
+    setBarcodeScanAutoCamera(autoCamera);
     setBarcodeScanOpen(true);
   };
 
@@ -484,25 +499,40 @@ export function AdminDashboard() {
 
   const pendingPaymentVerificationCount = useMemo(() => {
     if (!data) return 0;
-    return data.orders.filter((o) => o.paymentStatus === 'payment_verification_pending').length;
+    return data.orders.filter(
+      (o) => !o.isDeleted && o.paymentStatus === 'payment_verification_pending'
+    ).length;
+  }, [data]);
+
+  const orderArchiveCounts = useMemo(() => {
+    if (!data) return { active: 0, archived: 0, all: 0 };
+    const archived = data.orders.filter((o) => Boolean(o.isDeleted)).length;
+    return {
+      active: data.orders.length - archived,
+      archived,
+      all: data.orders.length,
+    };
   }, [data]);
 
   const filteredOrders = useMemo(() => {
     if (!data) return [];
     const q = orderQuery.trim().toLowerCase();
     return data.orders.filter((o) => {
+      if (orderArchiveFilter === 'active' && o.isDeleted) return false;
+      if (orderArchiveFilter === 'archived' && !o.isDeleted) return false;
       if (orderStatusFilter !== 'all' && o.status !== orderStatusFilter) return false;
       if (orderPaymentFilter !== 'all' && o.paymentStatus !== orderPaymentFilter) return false;
       if (!q) return true;
       return (
         o.orderNumber.toLowerCase().includes(q) ||
+        (o.invoiceNumber || '').toLowerCase().includes(q) ||
         o.customerName.toLowerCase().includes(q) ||
         o.customerEmail.toLowerCase().includes(q) ||
         o.customerPhone.toLowerCase().includes(q) ||
         (o.paymentReferenceId || '').toLowerCase().includes(q)
       );
     });
-  }, [data, orderPaymentFilter, orderQuery, orderStatusFilter]);
+  }, [data, orderArchiveFilter, orderPaymentFilter, orderQuery, orderStatusFilter]);
 
   const filteredCustomers = useMemo(() => {
     if (!data) return [];
@@ -547,6 +577,7 @@ export function AdminDashboard() {
     };
     if (!data) return map;
     for (const o of data.orders) {
+      if (o.isDeleted) continue;
       if (map[o.status]) {
         map[o.status].count += 1;
         map[o.status].total += o.totalInr;
@@ -554,6 +585,19 @@ export function AdminDashboard() {
     }
     return map;
   }, [data]);
+
+  const pendingR2CleanupTasks = useMemo(
+    () => (data?.r2CleanupTasks || []).filter((t) => t.status === 'pending_retry'),
+    [data]
+  );
+
+  const pendingCleanupByProductId = useMemo(() => {
+    const map = new Map<string, R2CleanupTask>();
+    for (const task of pendingR2CleanupTasks) {
+      map.set(task.productId, task);
+    }
+    return map;
+  }, [pendingR2CleanupTasks]);
 
   // Route Protection Guard
   if (adminAuth.loading) {
@@ -694,16 +738,83 @@ export function AdminDashboard() {
     }
   };
 
-  const handleDeleteProduct = async (p: Product) => {
+  const handleConfirmDeleteProduct = async (p: Product) => {
+    setDeletingProductId(p.id);
     try {
       const res = await adminFetch(`/api/admin/products/${encodeURIComponent(p.id)}`, {
         method: 'DELETE',
       });
-      if (!res.ok) throw new Error('Failed to delete product.');
+      const out = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        status?: string;
+        error?: string;
+        deletedObjects?: Array<{ bucketType: string; storageKey: string }>;
+        skippedSharedObjects?: Array<{ bucketType: string; storageKey: string }>;
+        failedObjects?: Array<{ bucketType: string; storageKey: string }>;
+      };
+
       await Promise.all([loadDashboard(), refreshCatalogue()]);
-      showToast(`Deleted ${p.name}.`, 'info');
+
+      if (!res.ok || out.status === 'pending_r2_cleanup') {
+        setProductDeleteTarget(null);
+        showToast(
+          out.error ||
+            `R2 cleanup failed for "${p.name}". Product was preserved and queued for retry.`,
+          'error'
+        );
+        return;
+      }
+
+      setProductDeleteTarget(null);
+      const removedCount = out.deletedObjects?.length || 0;
+      const sharedCount = out.skippedSharedObjects?.length || 0;
+      const details = [
+        removedCount > 0 ? `removed ${removedCount} R2 file${removedCount === 1 ? '' : 's'}` : null,
+        sharedCount > 0 ? `preserved ${sharedCount} shared file${sharedCount === 1 ? '' : 's'}` : null,
+      ]
+        .filter(Boolean)
+        .join(', ');
+      showToast(
+        details ? `Deleted ${p.name} (${details}).` : `Deleted ${p.name}.`,
+        'success'
+      );
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Delete failed.', 'error');
+    } finally {
+      setDeletingProductId(null);
+    }
+  };
+
+  const handleRetryR2CleanupTask = async (task: R2CleanupTask) => {
+    setRetryingCleanupTaskId(task.id);
+    try {
+      const res = await adminFetch(
+        `/api/admin/r2-cleanup-tasks/${encodeURIComponent(task.id)}/retry`,
+        { method: 'POST' }
+      );
+      const out = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        status?: string;
+        error?: string;
+        deletedObjects?: Array<{ bucketType: string; storageKey: string }>;
+      };
+      await Promise.all([loadDashboard(), refreshCatalogue()]);
+      if (!res.ok || out.status === 'pending_r2_cleanup') {
+        showToast(
+          out.error || `Retry failed for ${task.productName}. Please check R2 connectivity.`,
+          'error'
+        );
+        return;
+      }
+      const removedCount = out.deletedObjects?.length || 0;
+      showToast(
+        `R2 cleanup succeeded for ${task.productName} (${removedCount} file${removedCount === 1 ? '' : 's'} removed) and product deleted.`,
+        'success'
+      );
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'R2 cleanup retry failed.', 'error');
+    } finally {
+      setRetryingCleanupTaskId(null);
     }
   };
 
@@ -1047,9 +1158,62 @@ export function AdminDashboard() {
     }
   };
 
+  const handleSoftDeleteOrder = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!orderDeleteTarget) return;
+    setDeletingOrder(true);
+    try {
+      const res = await adminFetch(`/api/admin/orders/${encodeURIComponent(orderDeleteTarget.id)}`, {
+        method: 'DELETE',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ reason: orderDeleteReason.trim() }),
+      });
+      const out = (await res.json()) as { order?: Order; error?: string };
+      if (!res.ok || !out.order) throw new Error(out.error || 'Failed to archive order.');
+      if (selectedOrder?.id === out.order.id) {
+        setSelectedOrder(out.order);
+      }
+      setOrderDeleteTarget(null);
+      setOrderDeleteReason('');
+      await loadDashboard();
+      showToast(
+        `Order #${out.order.orderNumber} archived. You can recover it anytime under Archived Orders.`,
+        'info'
+      );
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Unable to archive order.', 'error');
+    } finally {
+      setDeletingOrder(false);
+    }
+  };
+
+  const handleRestoreOrder = async (order: Order) => {
+    setRestoringOrderId(order.id);
+    try {
+      const res = await adminFetch(`/api/admin/orders/${encodeURIComponent(order.id)}/restore`, {
+        method: 'POST',
+      });
+      const out = (await res.json()) as { order?: Order; error?: string };
+      if (!res.ok || !out.order) throw new Error(out.error || 'Failed to restore order.');
+      if (selectedOrder?.id === out.order.id) {
+        setSelectedOrder(out.order);
+      }
+      await loadDashboard();
+      showToast(`Order #${out.order.orderNumber} restored to active orders.`, 'success');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Unable to restore order.', 'error');
+    } finally {
+      setRestoringOrderId(null);
+    }
+  };
+
   const handleExportOrdersCsv = async () => {
     try {
-      const res = await adminFetch('/api/admin/orders/export');
+      const urlPath =
+        orderArchiveFilter === 'archived' || orderArchiveFilter === 'all'
+          ? '/api/admin/orders/export?includeArchived=true'
+          : '/api/admin/orders/export';
+      const res = await adminFetch(urlPath);
       if (!res.ok) throw new Error('Export failed.');
       const blob = await res.blob();
       const url = URL.createObjectURL(blob);
@@ -1296,7 +1460,10 @@ export function AdminDashboard() {
   const handleDownloadAdminInvoicePdf = async (order: Order) => {
     setDownloadingInvoicePdfId(order.id);
     try {
-      const res = await adminFetch(`/api/admin/orders/${encodeURIComponent(order.id)}/invoice.pdf`);
+      const endpoint = order.isOfflineInvoice
+        ? `/api/admin/offline-sales/${encodeURIComponent(order.id)}/invoice.pdf`
+        : `/api/admin/orders/${encodeURIComponent(order.id)}/invoice.pdf`;
+      const res = await adminFetch(endpoint);
       if (!res.ok) {
         let msg = `Failed to generate PDF (HTTP ${res.status}).`;
         try {
@@ -1312,7 +1479,7 @@ export function AdminDashboard() {
       const a = document.createElement('a');
       const safeInv = (order.invoiceNumber || order.orderNumber).replace(/[^a-zA-Z0-9_-]/g, '-');
       a.href = blobUrl;
-      a.download = `Tax-Invoice-${safeInv}.pdf`;
+      a.download = order.isOfflineInvoice ? `Invoice-${safeInv}.pdf` : `Tax-Invoice-${safeInv}.pdf`;
       document.body.appendChild(a);
       a.click();
       a.remove();
@@ -1322,6 +1489,30 @@ export function AdminDashboard() {
     } finally {
       setDownloadingInvoicePdfId(null);
     }
+  };
+
+  const handleOpenOfflineSaleInvoice = (sale: OfflineSaleRecord) => {
+    if (!data) return;
+    setPrintingOrder(buildOfflineSaleOrderSnapshot(sale, data.settings));
+  };
+
+  const handleOpenAiInvoiceRef = async (ref: AiInvoiceReference) => {
+    if (!data) return;
+    if (ref.kind === 'online_order') {
+      const match = data.orders.find((o) => o.id === ref.targetId);
+      if (match) {
+        setPrintingOrder(match);
+        return;
+      }
+    } else {
+      const matchSale = (data.offlineSales || []).find((s) => s.id === ref.targetId);
+      if (matchSale) {
+        setPrintingOrder(buildOfflineSaleOrderSnapshot(matchSale, data.settings));
+        return;
+      }
+    }
+    await loadDashboard();
+    showToast('Refreshed records; click Preview / Print again if needed.', 'info');
   };
 
   const handleSaveBanner = async (e: React.FormEvent) => {
@@ -1478,7 +1669,7 @@ export function AdminDashboard() {
         <div className="flex flex-wrap items-center gap-2.5">
           <button
             type="button"
-            onClick={() => openBarcodeScanner()}
+            onClick={() => openBarcodeScanner(undefined, true)}
             className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold bg-cyan-600 hover:bg-cyan-500 text-white rounded-lg shadow-sm cursor-pointer"
           >
             <Barcode className="w-3.5 h-3.5" />
@@ -1800,6 +1991,14 @@ export function AdminDashboard() {
                   </button>
                   <button
                     type="button"
+                    onClick={() => openBarcodeScanner(undefined, true)}
+                    className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold bg-cyan-600 hover:bg-cyan-500 text-white rounded-lg cursor-pointer"
+                  >
+                    <Barcode className="w-3.5 h-3.5" />
+                    Scan Barcode
+                  </button>
+                  <button
+                    type="button"
                     onClick={() => startNewProduct()}
                     className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold bg-[#0F2547] dark:bg-cyan-600 text-white rounded-lg hover:bg-[#163361] dark:hover:bg-cyan-500 cursor-pointer"
                   >
@@ -1808,6 +2007,64 @@ export function AdminDashboard() {
                   </button>
                 </div>
               </div>
+
+              {pendingR2CleanupTasks.length > 0 && (
+                <div className="bg-amber-50 dark:bg-amber-950/40 border border-amber-300 dark:border-amber-800 rounded-xl p-4 space-y-3 text-xs">
+                  <div className="flex items-start justify-between gap-3">
+                    <div className="flex items-start gap-2.5 text-amber-900 dark:text-amber-200">
+                      <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-amber-700 dark:text-amber-400" />
+                      <div>
+                        <div className="font-semibold text-sm">
+                          Pending Cloudflare R2 File Cleanup ({pendingR2CleanupTasks.length})
+                        </div>
+                        <p className="text-amber-800 dark:text-amber-300 mt-0.5">
+                          Product deletion was paused because one or more Cloudflare R2 files failed to delete. Retry cleanup to finish removing the R2 files and complete product deletion.
+                        </p>
+                      </div>
+                    </div>
+                  </div>
+                  <div className="space-y-2">
+                    {pendingR2CleanupTasks.map((task) => (
+                      <div
+                        key={task.id}
+                        className="bg-white dark:bg-slate-900 border border-amber-200 dark:border-amber-800/80 rounded-lg p-3 flex flex-wrap items-center justify-between gap-3"
+                      >
+                        <div className="space-y-1 min-w-[240px] flex-1">
+                          <div className="font-semibold text-[#0F2547] dark:text-slate-100">
+                            {task.productName}{' '}
+                            <span className="font-mono text-slate-500 dark:text-slate-400 font-normal">
+                              ({task.productSku})
+                            </span>
+                            <span className="ml-2 text-[11px] font-normal text-amber-700 dark:text-amber-300">
+                              Attempts: {task.attemptCount}
+                            </span>
+                          </div>
+                          <div className="text-[11px] font-mono text-slate-600 dark:text-slate-300 break-all">
+                            Pending R2 objects:{' '}
+                            {task.pendingObjects.map((o) => `${o.bucketType}:${o.storageKey}`).join(', ')}
+                          </div>
+                          {task.lastError && (
+                            <div className="text-[11px] text-rose-700 dark:text-rose-400">
+                              {task.lastError}
+                            </div>
+                          )}
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => handleRetryR2CleanupTask(task)}
+                          disabled={retryingCleanupTaskId === task.id}
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-amber-700 hover:bg-amber-800 text-white font-semibold rounded-lg cursor-pointer disabled:opacity-50"
+                        >
+                          <RotateCcw className="w-3.5 h-3.5" />
+                          {retryingCleanupTaskId === task.id
+                            ? 'Retrying...'
+                            : 'Retry R2 Cleanup & Delete'}
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
 
               <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
                 <div className="overflow-x-auto">
@@ -1834,7 +2091,14 @@ export function AdminDashboard() {
                                 <ProductImage src={p.images?.[0]} alt={p.name} className="w-full h-full object-cover" />
                               </div>
                               <div>
-                                <div className="font-semibold text-[#0F2547] dark:text-slate-100">{p.name}</div>
+                                <div className="font-semibold text-[#0F2547] dark:text-slate-100 flex flex-wrap items-center gap-1.5">
+                                  <span>{p.name}</span>
+                                  {pendingCleanupByProductId.has(p.id) && (
+                                    <span className="px-1.5 py-0.5 text-[10px] font-semibold bg-amber-100 dark:bg-amber-950/70 text-amber-800 dark:text-amber-300 rounded">
+                                      Pending R2 Cleanup
+                                    </span>
+                                  )}
+                                </div>
                                 <div className="text-[11px] text-slate-500 dark:text-slate-400">
                                   {p.packagingSize || 'Standard'}
                                 </div>
@@ -1916,8 +2180,10 @@ export function AdminDashboard() {
                             </button>
                             <button
                               type="button"
-                              onClick={() => handleDeleteProduct(p)}
-                              className="inline-flex items-center gap-1 px-2.5 py-1 border border-rose-200 dark:border-rose-800 text-rose-700 dark:text-rose-400 rounded-md hover:bg-rose-50 dark:hover:bg-rose-950/40 cursor-pointer"
+                              onClick={() => setProductDeleteTarget(p)}
+                              disabled={deletingProductId === p.id}
+                              title="Delete Product & Associated R2 Files"
+                              className="inline-flex items-center gap-1 px-2.5 py-1 border border-rose-200 dark:border-rose-800 text-rose-700 dark:text-rose-400 rounded-md hover:bg-rose-50 dark:hover:bg-rose-950/40 cursor-pointer disabled:opacity-50"
                             >
                               <Trash2 className="w-3 h-3" />
                             </button>
@@ -1955,6 +2221,7 @@ export function AdminDashboard() {
                 await Promise.all([loadDashboard(), refreshCatalogue()]);
               }}
               onOpenQuickSale={openQuickSale}
+              onOpenScanner={() => openBarcodeScanner(undefined, true)}
               showToast={showToast}
             />
           )}
@@ -1969,7 +2236,7 @@ export function AdminDashboard() {
               onBarcodesChanged={async () => {
                 await Promise.all([loadDashboard(), refreshCatalogue()]);
               }}
-              onOpenScanner={(identifier) => openBarcodeScanner(identifier)}
+              onOpenScanner={(identifier) => openBarcodeScanner(identifier, !identifier)}
               onEditProduct={(product) => setEditingProduct(product)}
               showToast={showToast}
             />
@@ -1983,6 +2250,7 @@ export function AdminDashboard() {
               onInventoryUpdated={async () => {
                 await Promise.all([loadDashboard(), refreshCatalogue()]);
               }}
+              onOpenInvoiceRef={handleOpenAiInvoiceRef}
               showToast={showToast}
             />
           )}
@@ -2719,12 +2987,45 @@ export function AdminDashboard() {
           {/* ======================== ORDERS TAB ======================== */}
           {tab === 'orders' && (
             <div className="no-print space-y-5">
+              {/* Archive / Active / All Segmented Bar */}
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="inline-flex rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-1">
+                  {(
+                    [
+                      { key: 'active', label: `Active Orders (${orderArchiveCounts.active})` },
+                      { key: 'archived', label: `Archived / Deleted (${orderArchiveCounts.archived})` },
+                      { key: 'all', label: `All Orders (${orderArchiveCounts.all})` },
+                    ] as const
+                  ).map((item) => (
+                    <button
+                      key={item.key}
+                      type="button"
+                      onClick={() => setOrderArchiveFilter(item.key)}
+                      className={`px-3.5 py-1.5 rounded-lg text-xs font-semibold transition-colors cursor-pointer ${
+                        orderArchiveFilter === item.key
+                          ? item.key === 'archived'
+                            ? 'bg-rose-700 text-white'
+                            : 'bg-[#0F2547] dark:bg-cyan-600 text-white'
+                          : 'text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800'
+                      }`}
+                    >
+                      {item.label}
+                    </button>
+                  ))}
+                </div>
+                {orderArchiveFilter === 'archived' && (
+                  <span className="text-xs text-slate-500 dark:text-slate-400">
+                    Archived orders preserve invoices &amp; history and can be restored anytime.
+                  </span>
+                )}
+              </div>
+
               <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4 flex flex-wrap items-center justify-between gap-3">
                 <div className="flex flex-wrap items-center gap-3 flex-1">
                   <div className="relative flex-1 min-w-[200px] max-w-sm">
                     <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
                     <input
-                      placeholder="Search order #, customer, phone, email, UTR..."
+                      placeholder="Search order #, invoice #, customer, phone, UTR..."
                       value={orderQuery}
                       onChange={(e) => setOrderQuery(e.target.value)}
                       className="w-full pl-9 pr-3 py-2 text-xs border border-slate-300 dark:border-slate-700 rounded-lg bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 placeholder:text-slate-400"
@@ -2788,7 +3089,9 @@ export function AdminDashboard() {
               <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
                 {filteredOrders.length === 0 ? (
                   <div className="p-10 text-center text-sm text-slate-500 dark:text-slate-400">
-                    No matching orders found.
+                    {orderArchiveFilter === 'archived'
+                      ? 'No archived or deleted orders.'
+                      : 'No matching orders found.'}
                   </div>
                 ) : (
                   <div className="overflow-x-auto">
@@ -2807,9 +3110,28 @@ export function AdminDashboard() {
                       </thead>
                       <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
                         {filteredOrders.map((o) => (
-                          <tr key={o.id} className="hover:bg-slate-50/60 dark:hover:bg-slate-800/40">
+                          <tr
+                            key={o.id}
+                            className={
+                              o.isDeleted
+                                ? 'bg-rose-50/40 dark:bg-rose-950/15 hover:bg-rose-50/70 dark:hover:bg-rose-950/25'
+                                : 'hover:bg-slate-50/60 dark:hover:bg-slate-800/40'
+                            }
+                          >
                             <td className="py-3 px-4 font-mono font-semibold text-[#0F2547] dark:text-slate-100">
-                              {o.orderNumber}
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <span>{o.orderNumber}</span>
+                                {o.isDeleted && (
+                                  <span className="px-1.5 py-0.5 rounded bg-rose-100 dark:bg-rose-950 text-rose-700 dark:text-rose-300 font-sans font-semibold text-[10px]">
+                                    Archived
+                                  </span>
+                                )}
+                              </div>
+                              {o.invoiceNumber && o.invoiceNumber !== o.orderNumber && (
+                                <div className="text-[10px] text-[#0891B2] dark:text-cyan-400">
+                                  INV: {o.invoiceNumber}
+                                </div>
+                              )}
                               <div className="text-[11px] font-sans font-normal text-slate-500 dark:text-slate-400">
                                 {new Date(o.createdAt).toLocaleDateString('en-IN')}
                               </div>
@@ -2858,19 +3180,24 @@ export function AdminDashboard() {
                               >
                                 {o.status}
                               </span>
+                              {o.isDeleted && o.deletedBy && (
+                                <div className="mt-1 text-[10px] text-rose-700 dark:text-rose-300">
+                                  Archived by {o.deletedBy}
+                                </div>
+                              )}
                             </td>
                             <td className="py-3 px-3 font-mono text-[11px] text-slate-600 dark:text-slate-400">
                               {o.trackingNumber || '—'}
                             </td>
-                            <td className="py-3 px-4 text-right space-x-2 whitespace-nowrap">
+                            <td className="py-3 px-4 text-right space-x-1.5 whitespace-nowrap">
                               <button
                                 type="button"
                                 onClick={() => openOrderModal(o)}
                                 className="px-2.5 py-1 border border-slate-300 dark:border-slate-700 rounded-md font-semibold text-[#0F2547] dark:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
                               >
-                                {o.paymentStatus === 'payment_verification_pending'
+                                {o.paymentStatus === 'payment_verification_pending' && !o.isDeleted
                                   ? 'Review Payment'
-                                  : 'View / Update'}
+                                  : 'View'}
                               </button>
                               <button
                                 type="button"
@@ -2889,6 +3216,30 @@ export function AdminDashboard() {
                                 <Download className="w-3 h-3" />
                                 {downloadingInvoicePdfId === o.id ? '...' : 'PDF'}
                               </button>
+                              {o.isDeleted ? (
+                                <button
+                                  type="button"
+                                  disabled={restoringOrderId === o.id}
+                                  onClick={() => handleRestoreOrder(o)}
+                                  className="inline-flex items-center gap-1 px-2.5 py-1 border border-emerald-600 text-emerald-700 dark:text-emerald-300 rounded-md hover:bg-emerald-50 dark:hover:bg-emerald-950/30 font-semibold cursor-pointer disabled:opacity-50"
+                                >
+                                  <RotateCcw className="w-3 h-3" />
+                                  {restoringOrderId === o.id ? '...' : 'Restore'}
+                                </button>
+                              ) : (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setOrderDeleteTarget(o);
+                                    setOrderDeleteReason('');
+                                  }}
+                                  className="inline-flex items-center gap-1 px-2.5 py-1 border border-rose-300 dark:border-rose-800 text-rose-700 dark:text-rose-400 rounded-md hover:bg-rose-50 dark:hover:bg-rose-950/30 cursor-pointer"
+                                  title="Archive / Soft Delete Order"
+                                >
+                                  <Trash2 className="w-3 h-3" />
+                                  Delete
+                                </button>
+                              )}
                             </td>
                           </tr>
                         ))}
@@ -4831,9 +5182,16 @@ export function AdminDashboard() {
           <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl max-w-2xl w-full max-h-[90vh] overflow-y-auto p-6 space-y-5 shadow-xl text-xs">
             <div className="flex items-center justify-between border-b border-slate-200 dark:border-slate-800 pb-3">
               <div>
-                <h2 className="font-display text-lg font-bold text-[#0F2547] dark:text-slate-100">
-                  Order #{selectedOrder.orderNumber}
-                </h2>
+                <div className="flex items-center gap-2">
+                  <h2 className="font-display text-lg font-bold text-[#0F2547] dark:text-slate-100">
+                    Order #{selectedOrder.orderNumber}
+                  </h2>
+                  {selectedOrder.isDeleted && (
+                    <span className="px-2 py-0.5 rounded bg-rose-100 dark:bg-rose-950 text-rose-700 dark:text-rose-300 font-semibold text-[11px]">
+                      Archived / Soft Deleted
+                    </span>
+                  )}
+                </div>
                 <div className="text-slate-500 dark:text-slate-400">
                   Placed {new Date(selectedOrder.createdAt).toLocaleString('en-IN')}
                 </div>
@@ -4846,6 +5204,31 @@ export function AdminDashboard() {
                 <X className="w-5 h-5" />
               </button>
             </div>
+
+            {selectedOrder.isDeleted && (
+              <div className="p-3.5 rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 flex flex-wrap items-center justify-between gap-2 text-rose-900 dark:text-rose-200">
+                <div>
+                  <div className="font-semibold">
+                    Archived by {selectedOrder.deletedBy || 'admin'}{' '}
+                    {selectedOrder.deletedAt
+                      ? `on ${new Date(selectedOrder.deletedAt).toLocaleString('en-IN')}`
+                      : ''}
+                  </div>
+                  {selectedOrder.deleteReason && (
+                    <div className="text-[11px] opacity-90">Reason: {selectedOrder.deleteReason}</div>
+                  )}
+                </div>
+                <button
+                  type="button"
+                  disabled={restoringOrderId === selectedOrder.id}
+                  onClick={() => handleRestoreOrder(selectedOrder)}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white font-semibold cursor-pointer"
+                >
+                  <RotateCcw className="w-3.5 h-3.5" />
+                  {restoringOrderId === selectedOrder.id ? 'Restoring...' : 'Restore Order'}
+                </button>
+              </div>
+            )}
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 bg-slate-50 dark:bg-slate-800/60 p-4 rounded-xl border border-slate-200 dark:border-slate-700 text-slate-800 dark:text-slate-200">
               <div>
@@ -5100,7 +5483,7 @@ export function AdminDashboard() {
 
             <div className="flex flex-wrap items-center justify-between gap-2 pt-3 border-t border-slate-200 dark:border-slate-800">
               <div className="flex flex-wrap gap-2">
-                {selectedOrder.status === 'Pending' && (
+                {!selectedOrder.isDeleted && selectedOrder.status === 'Pending' && (
                   <button
                     type="button"
                     disabled={savingOrder}
@@ -5110,7 +5493,7 @@ export function AdminDashboard() {
                     Confirm Order
                   </button>
                 )}
-                {selectedOrder.status !== 'Cancelled' && (
+                {!selectedOrder.isDeleted && selectedOrder.status !== 'Cancelled' && (
                   <button
                     type="button"
                     disabled={savingOrder}
@@ -5120,17 +5503,19 @@ export function AdminDashboard() {
                     Reject / Cancel
                   </button>
                 )}
-                <button
-                  type="button"
-                  onClick={() => {
-                    setEditingInvoiceOrder(selectedOrder);
-                    setSelectedOrder(null);
-                  }}
-                  className="inline-flex items-center gap-1.5 px-3 py-2 border border-[#0891B2] dark:border-cyan-500 text-[#0891B2] dark:text-cyan-300 rounded-lg font-semibold cursor-pointer"
-                >
-                  <Pencil className="w-3.5 h-3.5" />
-                  Edit Invoice Details
-                </button>
+                {!selectedOrder.isDeleted && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setEditingInvoiceOrder(selectedOrder);
+                      setSelectedOrder(null);
+                    }}
+                    className="inline-flex items-center gap-1.5 px-3 py-2 border border-[#0891B2] dark:border-cyan-500 text-[#0891B2] dark:text-cyan-300 rounded-lg font-semibold cursor-pointer"
+                  >
+                    <Pencil className="w-3.5 h-3.5" />
+                    Edit Invoice Details
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={() => {
@@ -5140,7 +5525,7 @@ export function AdminDashboard() {
                   className="inline-flex items-center gap-1.5 px-3 py-2 border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200 rounded-lg font-semibold cursor-pointer"
                 >
                   <Printer className="w-3.5 h-3.5" />
-                  Tax Invoice
+                  View Invoice
                 </button>
                 <button
                   type="button"
@@ -5149,21 +5534,172 @@ export function AdminDashboard() {
                   className="inline-flex items-center gap-1.5 px-3 py-2 bg-[#0891B2] hover:bg-cyan-700 text-white rounded-lg font-semibold cursor-pointer disabled:opacity-50"
                 >
                   <Download className="w-3.5 h-3.5" />
-                  {downloadingInvoicePdfId === selectedOrder.id ? 'Generating...' : 'Download 2-Page PDF'}
+                  {downloadingInvoicePdfId === selectedOrder.id ? 'Generating...' : 'Download PDF'}
                 </button>
+                {!selectedOrder.isDeleted && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setOrderDeleteTarget(selectedOrder);
+                      setOrderDeleteReason('');
+                    }}
+                    className="inline-flex items-center gap-1.5 px-3 py-2 border border-rose-300 dark:border-rose-800 text-rose-700 dark:text-rose-400 rounded-lg font-semibold cursor-pointer"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    Archive / Delete
+                  </button>
+                )}
               </div>
 
+              {!selectedOrder.isDeleted && (
+                <button
+                  type="button"
+                  disabled={savingOrder}
+                  onClick={() => handleSaveOrderUpdate(selectedOrder.id)}
+                  className="inline-flex items-center gap-1.5 px-5 py-2 bg-[#0F2547] dark:bg-cyan-600 text-white rounded-lg font-semibold cursor-pointer"
+                >
+                  <Truck className="w-3.5 h-3.5" />
+                  {savingOrder ? 'Saving...' : 'Save Order Update'}
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ======================== PRODUCT DELETE CONFIRMATION MODAL ======================== */}
+      {productDeleteTarget && (
+        <div className="no-print fixed inset-0 z-50 bg-slate-900/65 dark:bg-slate-950/80 flex items-center justify-center p-4">
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl max-w-md w-full p-6 space-y-4 shadow-2xl text-xs">
+            <div className="flex items-start justify-between gap-2">
+              <div className="flex items-center gap-2.5 text-rose-700 dark:text-rose-400">
+                <AlertTriangle className="w-5 h-5 shrink-0" />
+                <h3 className="font-display text-base font-bold text-[#0F2547] dark:text-slate-100">
+                  Delete Product Permanently?
+                </h3>
+              </div>
               <button
                 type="button"
-                disabled={savingOrder}
-                onClick={() => handleSaveOrderUpdate(selectedOrder.id)}
-                className="inline-flex items-center gap-1.5 px-5 py-2 bg-[#0F2547] dark:bg-cyan-600 text-white rounded-lg font-semibold cursor-pointer"
+                onClick={() => setProductDeleteTarget(null)}
+                disabled={deletingProductId === productDeleteTarget.id}
+                className="p-1 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 cursor-pointer disabled:opacity-50"
               >
-                <Truck className="w-3.5 h-3.5" />
-                {savingOrder ? 'Saving...' : 'Save Order Update'}
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 space-y-1 text-slate-700 dark:text-slate-200">
+              <div>
+                <strong>Product:</strong> {productDeleteTarget.name}
+              </div>
+              <div>
+                <strong>SKU:</strong> <span className="font-mono">{productDeleteTarget.sku}</span> ·{' '}
+                <strong>Category:</strong> {productDeleteTarget.categoryName}
+              </div>
+              <div>
+                <strong>Attached Media:</strong> {(productDeleteTarget.images || []).length} product image
+                {(productDeleteTarget.images || []).length === 1 ? '' : 's'}
+              </div>
+            </div>
+
+            <p className="text-slate-600 dark:text-slate-300 leading-relaxed">
+              Deleting this product removes its record from Firestore and cleans up exclusive product images/files in Cloudflare R2. Shared images used by other products and historical orders or invoices are automatically preserved.
+            </p>
+
+            <div className="flex items-center justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setProductDeleteTarget(null)}
+                disabled={deletingProductId === productDeleteTarget.id}
+                className="px-4 py-2 border border-slate-300 dark:border-slate-700 rounded-lg text-slate-700 dark:text-slate-200 cursor-pointer disabled:opacity-50"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={() => handleConfirmDeleteProduct(productDeleteTarget)}
+                disabled={deletingProductId === productDeleteTarget.id}
+                className="px-4 py-2 bg-rose-700 hover:bg-rose-800 text-white font-semibold rounded-lg cursor-pointer disabled:opacity-50"
+              >
+                {deletingProductId === productDeleteTarget.id
+                  ? 'Deleting & Cleaning R2...'
+                  : 'Confirm Delete Product'}
               </button>
             </div>
           </div>
+        </div>
+      )}
+
+      {/* ======================== ORDER SOFT-DELETE CONFIRMATION MODAL ======================== */}
+      {orderDeleteTarget && (
+        <div className="no-print fixed inset-0 z-50 bg-slate-900/65 dark:bg-slate-950/80 flex items-center justify-center p-4">
+          <form
+            onSubmit={handleSoftDeleteOrder}
+            className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl max-w-md w-full p-6 space-y-4 shadow-2xl text-xs"
+          >
+            <div className="flex items-start justify-between gap-2">
+              <div className="flex items-center gap-2.5 text-rose-700 dark:text-rose-400">
+                <AlertTriangle className="w-5 h-5 shrink-0" />
+                <h3 className="font-display text-base font-bold text-[#0F2547] dark:text-slate-100">
+                  Archive Order #{orderDeleteTarget.orderNumber}?
+                </h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setOrderDeleteTarget(null)}
+                className="p-1 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 space-y-1 text-slate-700 dark:text-slate-200">
+              <div>
+                <strong>Customer:</strong> {orderDeleteTarget.customerName}
+              </div>
+              <div>
+                <strong>Invoice:</strong>{' '}
+                <span className="font-mono">
+                  {orderDeleteTarget.invoiceNumber || orderDeleteTarget.orderNumber}
+                </span>{' '}
+                · <strong>Total:</strong> {formatInr(orderDeleteTarget.totalInr)}
+              </div>
+            </div>
+
+            <p className="text-slate-600 dark:text-slate-300 leading-relaxed">
+              This archives the order from active customer &amp; storefront lists while keeping the order and its invoice safely recoverable under{' '}
+              <strong>Archived / Deleted</strong> orders.
+            </p>
+
+            <div>
+              <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                Archive Reason (Optional)
+              </label>
+              <input
+                value={orderDeleteReason}
+                onChange={(e) => setOrderDeleteReason(e.target.value)}
+                placeholder="e.g., Duplicate test order or cancelled by customer"
+                className="w-full px-3 py-2 border border-slate-300 dark:border-slate-700 rounded-lg bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100"
+              />
+            </div>
+
+            <div className="flex items-center justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setOrderDeleteTarget(null)}
+                className="px-4 py-2 border border-slate-300 dark:border-slate-700 rounded-lg text-slate-700 dark:text-slate-200 cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={deletingOrder}
+                className="px-4 py-2 bg-rose-700 hover:bg-rose-800 text-white font-semibold rounded-lg cursor-pointer disabled:opacity-50"
+              >
+                {deletingOrder ? 'Archiving...' : 'Confirm Archive Order'}
+              </button>
+            </div>
+          </form>
         </div>
       )}
 
@@ -5335,26 +5871,29 @@ export function AdminDashboard() {
         </div>
       )}
 
-      {/* ======================== PRINTABLE TWO-PAGE GST INVOICE MODAL ======================== */}
+      {/* ======================== PRINTABLE A4 INVOICE MODAL ======================== */}
       {printingOrder && data && (
-        <div className="fixed inset-0 z-50 bg-slate-900/60 dark:bg-slate-950/80 flex items-center justify-center p-4 overflow-y-auto">
+        <div className="fixed inset-0 z-[60] bg-slate-900/60 dark:bg-slate-950/80 flex items-center justify-center p-4 overflow-y-auto">
           <div className="bg-white rounded-2xl max-w-4xl w-full p-5 sm:p-6 space-y-4 shadow-2xl max-h-[94vh] overflow-y-auto">
             <div className="no-print flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 pb-3">
               <span className="font-display font-bold text-[#0F2547]">
-                Tax Invoice Preview — #{printingOrder.invoiceNumber || printingOrder.orderNumber}
+                {printingOrder.isOfflineInvoice ? 'Offline Counter Invoice Preview' : 'Invoice Preview'} — #
+                {printingOrder.invoiceNumber || printingOrder.orderNumber}
               </span>
               <div className="flex flex-wrap gap-2">
-                <button
-                  type="button"
-                  onClick={() => {
-                    setEditingInvoiceOrder(printingOrder);
-                    setPrintingOrder(null);
-                  }}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold border border-slate-300 text-slate-700 rounded-lg hover:bg-slate-100 cursor-pointer"
-                >
-                  <Pencil className="w-3.5 h-3.5" />
-                  Edit Invoice
-                </button>
+                {!printingOrder.isOfflineInvoice && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setEditingInvoiceOrder(printingOrder);
+                      setPrintingOrder(null);
+                    }}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold border border-slate-300 text-slate-700 rounded-lg hover:bg-slate-100 cursor-pointer"
+                  >
+                    <Pencil className="w-3.5 h-3.5" />
+                    Edit Invoice
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={() => handleDownloadAdminInvoicePdf(printingOrder)}
@@ -5364,7 +5903,7 @@ export function AdminDashboard() {
                   <Download className="w-3.5 h-3.5" />
                   {downloadingInvoicePdfId === printingOrder.id
                     ? 'Generating PDF...'
-                    : 'Download Two-Page PDF'}
+                    : 'Download PDF'}
                 </button>
                 <button
                   type="button"
@@ -5372,7 +5911,7 @@ export function AdminDashboard() {
                   className="inline-flex items-center gap-1.5 px-4 py-1.5 text-xs font-semibold bg-[#0F2547] text-white rounded-lg cursor-pointer"
                 >
                   <Printer className="w-3.5 h-3.5" />
-                  Print
+                  Print A4
                 </button>
                 <button
                   type="button"
@@ -5414,6 +5953,7 @@ export function AdminDashboard() {
           open={quickSaleOpen}
           onClose={() => setQuickSaleOpen(false)}
           inventory={data.inventory || []}
+          products={data.products || []}
           offlineSales={data.offlineSales || []}
           initialMode={quickSaleMode}
           initialProductId={quickSaleProductId}
@@ -5423,6 +5963,7 @@ export function AdminDashboard() {
           onSaleRecorded={async () => {
             await Promise.all([loadDashboard(), refreshCatalogue()]);
           }}
+          onOpenInvoice={handleOpenOfflineSaleInvoice}
           showToast={showToast}
         />
       )}
@@ -5431,15 +5972,25 @@ export function AdminDashboard() {
       {data && (
         <BarcodeScanActionModal
           open={barcodeScanOpen}
-          onClose={() => setBarcodeScanOpen(false)}
+          onClose={() => {
+            setBarcodeScanOpen(false);
+            setBarcodeScanAutoCamera(false);
+          }}
           initialIdentifier={barcodeScanInitialCode}
+          autoStartCamera={barcodeScanAutoCamera}
           adminFetch={adminFetch}
           onInventoryUpdated={async () => {
             await Promise.all([loadDashboard(), refreshCatalogue()]);
           }}
           onEditProduct={(product) => {
             setBarcodeScanOpen(false);
+            setBarcodeScanAutoCamera(false);
             setEditingProduct(product);
+          }}
+          onStartQuickSale={(product) => {
+            setBarcodeScanOpen(false);
+            setBarcodeScanAutoCamera(false);
+            openQuickSale('sale', product.id);
           }}
           onPrintSingleLabel={(product) => handlePrintProductLabel(product, 1)}
           showToast={showToast}

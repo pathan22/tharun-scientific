@@ -128,6 +128,12 @@
         "status": { "type": "string", "enum": ["Pending", "Confirmed", "Processing", "Shipped", "Delivered", "Cancelled"] },
         "complianceDocumentRef": { "type": "string", "maxLength": 300 },
         "notes": { "type": "string", "maxLength": 500 },
+        "isDeleted": { "type": "boolean" },
+        "deletedAt": { "type": "string", "format": "date-time" },
+        "deletedBy": { "type": "string", "maxLength": 180 },
+        "deleteReason": { "type": "string", "maxLength": 400 },
+        "restoredAt": { "type": "string", "format": "date-time" },
+        "restoredBy": { "type": "string", "maxLength": 180 },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },

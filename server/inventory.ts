@@ -71,6 +71,15 @@ export async function recordOfflineSaleOrAdjustmentTransaction(params: {
   relatedSaleId?: string;
   adminEmail: string;
   adminUsername?: string;
+  discountPercent?: number;
+  applyGst?: boolean;
+  generateInvoice?: boolean;
+  customerName?: string;
+  customerPhone?: string;
+  customerEmail?: string;
+  customerGstin?: string;
+  customerAddress?: string;
+  customerState?: string;
 }): Promise<{ saleRecord: OfflineSaleRecord; item: InventoryItem; movement: StockMovement }> {
   return getDataStore().recordOfflineSaleAtomic(params);
 }
