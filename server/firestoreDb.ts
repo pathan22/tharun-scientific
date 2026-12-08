@@ -2430,7 +2430,7 @@ export class FirestoreDataStore {
   }
 
   async listOfflineSales(limit = 200): Promise<OfflineSaleRecord[]> {
-    const safeLimit = Math.max(1, Math.min(500, Math.floor(limit)));
+    const safeLimit = Math.max(1, Math.min(5000, Math.floor(limit)));
     const snap = await this.fs
       .collection('offline_sales')
       .orderBy('createdAt', 'desc')
@@ -2624,8 +2624,8 @@ export class FirestoreDataStore {
 
       const preparedLines: Array<{
         prod: Product;
-        prodRef: FirebaseFirestore.DocumentReference;
-        invRef: FirebaseFirestore.DocumentReference;
+        prodRef: (typeof prodRefs)[number];
+        invRef: (typeof invRefs)[number];
         existing: InventoryItem;
         lineQty: number;
         newTotal: number;

@@ -597,9 +597,17 @@ export function CameraBarcodeScanner({
         setStatus('error');
         return;
       }
+      const fmt = formatZxingBarcodeFormat(result.getBarcodeFormat?.());
+      playScanFeedbackSound(true);
+      if (continuousRef.current) {
+        setErrorInfo(null);
+        if (streamRef.current) setStatus('scanning');
+        onDetectedRef.current(text, fmt);
+        return;
+      }
       stopCameraResources();
       completedRef.current = true;
-      onDetectedRef.current(text, formatZxingBarcodeFormat(result.getBarcodeFormat?.()));
+      onDetectedRef.current(text, fmt);
     } catch {
       setErrorInfo({
         title: 'No Barcode Detected in Photo',
@@ -623,6 +631,16 @@ export function CameraBarcodeScanner({
           <div className="text-xs font-semibold text-white flex items-center gap-1.5 truncate">
             <Camera className="w-3.5 h-3.5 text-cyan-400 shrink-0" />
             <span className="truncate">{title}</span>
+            {continuous && (
+              <span className="shrink-0 px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-300 border border-emerald-500/40 text-[10px] font-semibold uppercase">
+                Continuous
+              </span>
+            )}
+            {scannedCountLabel && (
+              <span className="shrink-0 px-1.5 py-0.5 rounded bg-cyan-500/20 text-cyan-200 border border-cyan-500/40 text-[10px] font-mono">
+                {scannedCountLabel}
+              </span>
+            )}
           </div>
           <div className="text-[11px] text-slate-300 truncate">{subtitle}</div>
         </div>
@@ -660,11 +678,11 @@ export function CameraBarcodeScanner({
               stopCameraResources();
               onClose();
             }}
-            aria-label="Close camera scanner"
+            aria-label={continuous ? 'Stop camera scanner' : 'Close camera scanner'}
             className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-[11px] font-semibold bg-rose-600/90 hover:bg-rose-600 text-white cursor-pointer"
           >
             <X className="w-3.5 h-3.5" />
-            <span>Close</span>
+            <span>{continuous ? 'Stop' : 'Close'}</span>
           </button>
         </div>
       </div>
@@ -682,8 +700,14 @@ export function CameraBarcodeScanner({
         {/* Clear Viewfinder Overlay while scanning */}
         {status !== 'error' && (
           <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center p-6">
-            <div className="relative w-full max-w-[300px] sm:max-w-[360px] h-[145px] sm:h-[175px] rounded-xl shadow-[0_0_0_9999px_rgba(2,6,23,0.52)] border border-white/25">
-              {/* Four High-Contrast Cyan Viewfinder Corners */}
+            <div
+              className={`relative w-full max-w-[300px] sm:max-w-[360px] h-[145px] sm:h-[175px] rounded-xl shadow-[0_0_0_9999px_rgba(2,6,23,0.52)] border transition-colors ${
+                flashActive
+                  ? 'border-emerald-400 ring-4 ring-emerald-400/50'
+                  : 'border-white/25'
+              }`}
+            >
+              {/* Four High-Contrast Viewfinder Corners */}
               <span className="absolute -top-0.5 -left-0.5 w-6 h-6 border-t-[3px] border-l-[3px] border-cyan-400 rounded-tl-xl" />
               <span className="absolute -top-0.5 -right-0.5 w-6 h-6 border-t-[3px] border-r-[3px] border-cyan-400 rounded-tr-xl" />
               <span className="absolute -bottom-0.5 -left-0.5 w-6 h-6 border-b-[3px] border-l-[3px] border-cyan-400 rounded-bl-xl" />
@@ -691,11 +715,30 @@ export function CameraBarcodeScanner({
               {/* Center Aim Line */}
               <div className="absolute inset-x-3 top-1/2 -translate-y-1/2 h-0.5 bg-cyan-400/90 shadow-[0_0_10px_rgba(34,211,238,0.85)] animate-pulse" />
             </div>
-            <div className="mt-3 px-3 py-1 rounded-full bg-slate-950/80 border border-white/15 text-[11px] font-medium text-cyan-200">
-              {status === 'starting'
-                ? 'Requesting rear camera permission...'
-                : 'Align barcode inside the frame'}
-            </div>
+            {scanFeedback ? (
+              <div
+                className={`mt-3 px-3 py-1.5 rounded-lg border text-[11px] font-semibold inline-flex items-center gap-1.5 max-w-[92%] shadow ${
+                  scanFeedback.ok
+                    ? 'bg-emerald-950/90 border-emerald-400/60 text-emerald-200'
+                    : 'bg-rose-950/90 border-rose-400/60 text-rose-200'
+                }`}
+              >
+                {scanFeedback.ok ? (
+                  <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                ) : (
+                  <XCircle className="w-3.5 h-3.5 text-rose-400 shrink-0" />
+                )}
+                <span className="truncate">{scanFeedback.message}</span>
+              </div>
+            ) : (
+              <div className="mt-3 px-3 py-1 rounded-full bg-slate-950/80 border border-white/15 text-[11px] font-medium text-cyan-200">
+                {status === 'starting'
+                  ? 'Requesting rear camera permission...'
+                  : continuous
+                  ? 'Continuous scan active — scan next item or tap Stop'
+                  : 'Align barcode inside the frame'}
+              </div>
+            )}
           </div>
         )}
 

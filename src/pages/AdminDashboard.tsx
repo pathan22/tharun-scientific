@@ -1,5 +1,6 @@
 import {
   AlertTriangle,
+  BarChart3,
   Barcode,
   Bot,
   CheckCircle2,
@@ -45,6 +46,7 @@ import { BarcodeScanActionModal } from '../components/admin/BarcodeScanActionMod
 import { Code128Barcode } from '../components/admin/Code128Barcode';
 import { InvoiceEditorModal } from '../components/admin/InvoiceEditorModal';
 import { QuickOfflineSaleModal } from '../components/admin/QuickOfflineSaleModal';
+import { ReportsAnalyticsPanel } from '../components/admin/ReportsAnalyticsPanel';
 import { formatInr } from '../components/ProductCard';
 import { ProductImage } from '../components/ProductImage';
 import { TaxInvoiceDocument } from '../components/TaxInvoiceDocument';
@@ -89,6 +91,7 @@ import type {
 
 type AdminTab =
   | 'overview'
+  | 'reports'
   | 'products'
   | 'inventory'
   | 'barcodes'
@@ -1716,6 +1719,7 @@ export function AdminDashboard() {
         {(
           [
             { id: 'overview', label: 'Overview', icon: LayoutDashboard },
+            { id: 'reports', label: 'Reports & Analytics', icon: BarChart3 },
             { id: 'products', label: 'Products', icon: Package },
             { id: 'inventory', label: 'Inventory', icon: Layers },
             { id: 'barcodes', label: 'Barcodes', icon: Barcode },
@@ -1796,9 +1800,18 @@ export function AdminDashboard() {
               <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
                 {/* Sales Overview */}
                 <div className="lg:col-span-5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 space-y-4">
-                  <h2 className="font-display text-base font-bold text-[#0F2547] dark:text-slate-100">
-                    Sales Overview by Order Status
-                  </h2>
+                  <div className="flex items-center justify-between gap-2">
+                    <h2 className="font-display text-base font-bold text-[#0F2547] dark:text-slate-100">
+                      Sales Overview by Order Status
+                    </h2>
+                    <button
+                      type="button"
+                      onClick={() => setTab('reports')}
+                      className="text-xs font-semibold text-[#0891B2] dark:text-cyan-400 hover:underline cursor-pointer"
+                    >
+                      Reports &amp; Analytics →
+                    </button>
+                  </div>
                   <div className="space-y-3">
                     {ORDER_STATUSES.map((status) => {
                       const info = statusBreakdown[status];
@@ -1942,6 +1955,27 @@ export function AdminDashboard() {
                 )}
               </div>
             </div>
+          )}
+
+          {/* ======================== REPORTS & ANALYTICS TAB ======================== */}
+          {tab === 'reports' && (
+            <ReportsAnalyticsPanel
+              orders={data.orders || []}
+              offlineSales={data.offlineSales || []}
+              products={data.products || []}
+              inventory={data.inventory || []}
+              categories={data.categories || []}
+              settings={data.settings}
+              adminFetch={adminFetch}
+              loading={loading}
+              onRefresh={loadDashboard}
+              onViewOrder={(order) => {
+                openOrderModal(order);
+                setTab('orders');
+              }}
+              onViewOfflineInvoice={handleOpenOfflineSaleInvoice}
+              showToast={showToast}
+            />
           )}
 
           {/* ======================== PRODUCTS TAB ======================== */}
@@ -5978,6 +6012,8 @@ export function AdminDashboard() {
           }}
           initialIdentifier={barcodeScanInitialCode}
           autoStartCamera={barcodeScanAutoCamera}
+          inventory={data.inventory || []}
+          products={data.products || []}
           adminFetch={adminFetch}
           onInventoryUpdated={async () => {
             await Promise.all([loadDashboard(), refreshCatalogue()]);
@@ -5992,6 +6028,7 @@ export function AdminDashboard() {
             setBarcodeScanAutoCamera(false);
             openQuickSale('sale', product.id);
           }}
+          onOpenInvoice={handleOpenOfflineSaleInvoice}
           onPrintSingleLabel={(product) => handlePrintProductLabel(product, 1)}
           showToast={showToast}
         />

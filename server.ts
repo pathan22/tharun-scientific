@@ -59,6 +59,11 @@ import {
   type PrintableBarcodeItem,
 } from './server/barcodePdf.ts';
 import { buildTaxInvoicePdf } from './server/invoicePdf.ts';
+import { buildBusinessAnalyticsReportPdf } from './server/reportPdf.ts';
+import {
+  computeBusinessAnalyticsReport,
+  type ReportDatePreset,
+} from './src/utils/analytics.ts';
 import { encodeCode128B } from './src/utils/code128.ts';
 import { buildOfflineSaleOrderSnapshot, formatStateWithCode } from './src/utils/invoice.ts';
 import {
@@ -1985,7 +1990,7 @@ async function startServer() {
         store.listCatalogueDocuments(),
         store.listUploadedAssets(),
         store.listAuditLogs(),
-        store.listOfflineSales(200),
+        store.listOfflineSales(2000),
         store.listR2CleanupTasks(),
       ]);
 
@@ -4725,7 +4730,7 @@ async function startServer() {
     asyncHandler(async (_req: AdminRequest, res) => {
       const store = getDataStore();
       const [offlineSales, summary] = await Promise.all([
-        store.listOfflineSales(200),
+        store.listOfflineSales(2000),
         getInventorySummary(),
       ]);
       res.json({
@@ -4853,7 +4858,7 @@ async function startServer() {
 
         const [summary, offlineSales] = await Promise.all([
           getInventorySummary(),
-          store.listOfflineSales(200),
+          store.listOfflineSales(2000),
         ]);
 
         res.json({
@@ -4962,6 +4967,99 @@ async function startServer() {
           error: err instanceof Error ? err.message : 'Unable to generate offline invoice PDF.',
         });
       }
+    })
+  );
+
+  // Admin: Reports & Business Analytics (computed from existing orders, offline_sales, products, inventory, categories)
+  const parseReportQuery = (req: AdminRequest): {
+    preset: ReportDatePreset;
+    startDate?: string;
+    endDate?: string;
+  } => {
+    const rawPreset = String(req.query.preset || 'today').trim();
+    const validPresets: ReportDatePreset[] = [
+      'today',
+      'yesterday',
+      'last_7_days',
+      'last_30_days',
+      'this_month',
+      'custom',
+    ];
+    const preset: ReportDatePreset = (validPresets as string[]).includes(rawPreset)
+      ? (rawPreset as ReportDatePreset)
+      : 'today';
+    const startDate = req.query.startDate ? String(req.query.startDate).trim() : undefined;
+    const endDate = req.query.endDate ? String(req.query.endDate).trim() : undefined;
+    return { preset, startDate, endDate };
+  };
+
+  app.get(
+    '/api/admin/reports/analytics',
+    asyncHandler(async (req: AdminRequest, res) => {
+      const store = getDataStore();
+      const { preset, startDate, endDate } = parseReportQuery(req);
+      const [orders, offlineSales, products, inventory, categories] = await Promise.all([
+        store.listOrders(),
+        store.listOfflineSales(5000),
+        store.listProducts(),
+        listInventoryWithProducts(),
+        store.listCategories(),
+      ]);
+      const report = computeBusinessAnalyticsReport({
+        orders,
+        offlineSales,
+        products,
+        inventory,
+        categories,
+        preset,
+        customStart: startDate,
+        customEnd: endDate,
+      });
+      res.json(report);
+    })
+  );
+
+  app.get(
+    '/api/admin/reports/export.pdf',
+    asyncHandler(async (req: AdminRequest, res) => {
+      const store = getDataStore();
+      const { preset, startDate, endDate } = parseReportQuery(req);
+      const [orders, offlineSales, products, inventory, categories, settings] = await Promise.all([
+        store.listOrders(),
+        store.listOfflineSales(5000),
+        store.listProducts(),
+        listInventoryWithProducts(),
+        store.listCategories(),
+        store.getStoreSettingsRow(),
+      ]);
+      const report = computeBusinessAnalyticsReport({
+        orders,
+        offlineSales,
+        products,
+        inventory,
+        categories,
+        preset,
+        customStart: startDate,
+        customEnd: endDate,
+      });
+      const pdfBytes = await buildBusinessAnalyticsReportPdf(report, settings);
+      const safeStart = report.range.startDate.replace(/[^0-9-]/g, '');
+      const safeEnd = report.range.endDate.replace(/[^0-9-]/g, '');
+      await recordAuditLog(
+        req,
+        'REPORT_EXPORTED_PDF',
+        'report',
+        `${safeStart}_to_${safeEnd}`,
+        `Exported business analytics PDF (${report.range.label}, ${report.dailySales.totalInvoices} invoices)`
+      );
+      res.setHeader('Content-Type', 'application/pdf');
+      res.setHeader(
+        'Content-Disposition',
+        `attachment; filename="Tharun-Scientific-Report-${safeStart}-to-${safeEnd}.pdf"`
+      );
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Cache-Control', 'private, no-store');
+      res.send(Buffer.from(pdfBytes));
     })
   );
 

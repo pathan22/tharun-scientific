@@ -2295,7 +2295,7 @@ export function updateOfflineSaleInvoiceRow(
 }
 
 export function listOfflineSales(limit = 200): OfflineSaleRecord[] {
-  const safeLimit = Math.max(1, Math.min(500, Math.floor(limit)));
+  const safeLimit = Math.max(1, Math.min(5000, Math.floor(limit)));
   const rows = db
     .prepare('SELECT * FROM offline_sales ORDER BY createdAt DESC LIMIT ?')
     .all(safeLimit) as Record<string, unknown>[];
