@@ -4,8 +4,10 @@ import {
   Barcode,
   Bot,
   CheckCircle2,
+  ClipboardList,
   Download,
   ExternalLink,
+  FileCheck2,
   FileSpreadsheet,
   FileText,
   Globe,
@@ -43,8 +45,11 @@ import { AdminBarcodeManager } from '../components/admin/AdminBarcodeManager';
 import { AdminInventoryPanel } from '../components/admin/AdminInventoryPanel';
 import { BackupsTab } from '../components/admin/BackupsTab';
 import { BarcodeScanActionModal } from '../components/admin/BarcodeScanActionModal';
+import { BulkProductImportPanel } from '../components/admin/BulkProductImportPanel';
 import { Code128Barcode } from '../components/admin/Code128Barcode';
 import { InvoiceEditorModal } from '../components/admin/InvoiceEditorModal';
+import { OrdersTasksPanel } from '../components/admin/OrdersTasksPanel';
+import { PurchaseOrdersPanel } from '../components/admin/PurchaseOrdersPanel';
 import { QuickOfflineSaleModal } from '../components/admin/QuickOfflineSaleModal';
 import { ReportsAnalyticsPanel } from '../components/admin/ReportsAnalyticsPanel';
 import { formatInr } from '../components/ProductCard';
@@ -75,9 +80,11 @@ import type {
   InventorySummary,
   OfflineSaleRecord,
   Order,
+  OrderDeliveryTask,
   OrderStatus,
   PaymentStatus,
   Product,
+  PurchaseOrder,
   R2CleanupTask,
   SafetyClassification,
   StockMovement,
@@ -93,11 +100,14 @@ type AdminTab =
   | 'overview'
   | 'reports'
   | 'products'
+  | 'bulk-import'
   | 'inventory'
   | 'barcodes'
   | 'ai-stock'
   | 'import'
   | 'orders'
+  | 'orders-tasks'
+  | 'purchase-orders'
   | 'website'
   | 'customers'
   | 'ai'
@@ -145,6 +155,8 @@ interface DashboardPayload {
   }>;
   offlineSales?: OfflineSaleRecord[];
   r2CleanupTasks?: R2CleanupTask[];
+  orderTasks?: OrderDeliveryTask[];
+  purchaseOrders?: PurchaseOrder[];
 }
 
 const ORDER_STATUSES: OrderStatus[] = [
@@ -182,7 +194,10 @@ export function AdminDashboard() {
 
   const [tab, setTab] = useState<AdminTab>('overview');
   const [loading, setLoading] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
   const [data, setData] = useState<DashboardPayload | null>(null);
+  const dashboardReqIdRef = useRef(0);
+  const hasLoadedDashboardRef = useRef(false);
 
   // Product management state
   const [productQuery, setProductQuery] = useState('');
@@ -354,35 +369,66 @@ export function AdminDashboard() {
     setAccountEmail(adminAuth.adminEmail || '');
   }, [adminAuth.adminUsername, adminAuth.adminEmail]);
 
-  const loadDashboard = useCallback(async () => {
-    if (!adminAuth.authenticated) return;
-    setLoading(true);
-    try {
-      const res = await adminFetch('/api/admin/dashboard');
-      if (res.status === 401) {
-        showToast('Administrator session expired. Please sign in again.', 'error');
-        navigate('admin-login');
-        return;
+  const loadDashboard = useCallback(
+    async (opts?: { forceHydrateForms?: boolean }) => {
+      if (!adminAuth.authenticated) return;
+      const reqId = ++dashboardReqIdRef.current;
+      if (!hasLoadedDashboardRef.current) {
+        setLoading(true);
+      } else {
+        setRefreshing(true);
       }
-      if (!res.ok) {
-        throw new Error('Failed to load Admin Portal data.');
+      try {
+        const res = await adminFetch('/api/admin/dashboard');
+        if (reqId !== dashboardReqIdRef.current) return;
+        if (res.status === 401) {
+          showToast('Administrator session expired. Please sign in again.', 'error');
+          navigate('admin-login');
+          return;
+        }
+        if (!res.ok) {
+          throw new Error('Failed to load Admin Portal data.');
+        }
+        const payload = (await res.json()) as DashboardPayload;
+        if (reqId !== dashboardReqIdRef.current) return;
+        hasLoadedDashboardRef.current = true;
+        setData(payload);
+
+        // Preserve unsaved form edits on background refreshes; hydrate on initial load or explicit save
+        const force = Boolean(opts?.forceHydrateForms);
+        setSettingsForm((prev) => (force || !prev ? payload.settings : prev));
+        setWebsiteForm((prev) => (force || !prev ? payload.websiteContent : prev));
+        setAiForm((prev) => (force || !prev ? payload.aiSettings : prev));
+        setEnquiryNotesMap((prev) => {
+          const next: Record<string, string> = {};
+          payload.enquiries.forEach((e) => {
+            next[e.id] = !force && Object.prototype.hasOwnProperty.call(prev, e.id) ? prev[e.id] : e.adminNotes || '';
+          });
+          return next;
+        });
+
+        // Keep open order / invoice modals synchronized with fresh server records
+        setSelectedOrder((prev) => {
+          if (!prev) return null;
+          return payload.orders.find((o) => o.id === prev.id) || prev;
+        });
+        setPrintingOrder((prev) => {
+          if (!prev || prev.isOfflineInvoice) return prev;
+          return payload.orders.find((o) => o.id === prev.id) || prev;
+        });
+      } catch (err) {
+        if (reqId === dashboardReqIdRef.current) {
+          showToast(err instanceof Error ? err.message : 'Unable to load dashboard.', 'error');
+        }
+      } finally {
+        if (reqId === dashboardReqIdRef.current) {
+          setLoading(false);
+          setRefreshing(false);
+        }
       }
-      const payload = (await res.json()) as DashboardPayload;
-      setData(payload);
-      setSettingsForm(payload.settings);
-      setWebsiteForm(payload.websiteContent);
-      setAiForm(payload.aiSettings);
-      const notesInit: Record<string, string> = {};
-      payload.enquiries.forEach((e) => {
-        notesInit[e.id] = e.adminNotes || '';
-      });
-      setEnquiryNotesMap(notesInit);
-    } catch (err) {
-      showToast(err instanceof Error ? err.message : 'Unable to load dashboard.', 'error');
-    } finally {
-      setLoading(false);
-    }
-  }, [adminAuth.authenticated, adminFetch, navigate, showToast]);
+    },
+    [adminAuth.authenticated, adminFetch, navigate, showToast],
+  );
 
   useEffect(() => {
     if (adminAuth.authenticated) {
@@ -1243,7 +1289,7 @@ export function AdminDashboard() {
       });
       const out = (await res.json()) as { error?: string };
       if (!res.ok) throw new Error(out.error || 'Failed to update settings.');
-      await Promise.all([loadDashboard(), refreshCatalogue()]);
+      await Promise.all([loadDashboard({ forceHydrateForms: true }), refreshCatalogue()]);
       showToast('Store contact & tax settings saved.', 'success');
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Save failed.', 'error');
@@ -1264,7 +1310,7 @@ export function AdminDashboard() {
       });
       const out = (await res.json()) as { error?: string };
       if (!res.ok) throw new Error(out.error || 'Failed to save website content.');
-      await Promise.all([loadDashboard(), refreshCatalogue()]);
+      await Promise.all([loadDashboard({ forceHydrateForms: true }), refreshCatalogue()]);
       showToast('Website content, logo, FAQs, and policies saved.', 'success');
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Save failed.', 'error');
@@ -1565,7 +1611,7 @@ export function AdminDashboard() {
         body: JSON.stringify(aiForm),
       });
       if (!res.ok) throw new Error('Failed to update AI settings.');
-      await Promise.all([loadDashboard(), refreshCatalogue()]);
+      await Promise.all([loadDashboard({ forceHydrateForms: true }), refreshCatalogue()]);
       showToast('Tharun AI Assistant settings saved.', 'success');
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Failed to save AI settings.', 'error');
@@ -1689,10 +1735,10 @@ export function AdminDashboard() {
           <ThemeToggle variant="compact" />
           <button
             type="button"
-            onClick={loadDashboard}
+            onClick={() => void loadDashboard()}
             className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium bg-slate-800 hover:bg-slate-700 rounded-lg cursor-pointer"
           >
-            <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
+            <RefreshCw className={`w-3.5 h-3.5 ${loading || refreshing ? 'animate-spin' : ''}`} />
             Refresh
           </button>
           <button
@@ -1721,11 +1767,14 @@ export function AdminDashboard() {
             { id: 'overview', label: 'Overview', icon: LayoutDashboard },
             { id: 'reports', label: 'Reports & Analytics', icon: BarChart3 },
             { id: 'products', label: 'Products', icon: Package },
+            { id: 'bulk-import', label: 'Bulk Product Import', icon: Upload },
             { id: 'inventory', label: 'Inventory', icon: Layers },
             { id: 'barcodes', label: 'Barcodes', icon: Barcode },
             { id: 'ai-stock', label: 'Tharun AI Assistant', icon: Sparkles },
             { id: 'import', label: 'Catalogue Import', icon: FileSpreadsheet },
             { id: 'orders', label: 'Orders', icon: ShoppingBag },
+            { id: 'orders-tasks', label: 'Orders & Tasks', icon: ClipboardList },
+            { id: 'purchase-orders', label: 'Purchase Orders (PO)', icon: FileCheck2 },
             { id: 'website', label: 'Website & Settings', icon: Globe },
             { id: 'customers', label: 'Customers & Enquiries', icon: Users },
             { id: 'ai', label: 'Storefront AI Settings', icon: Bot },
@@ -2017,11 +2066,11 @@ export function AdminDashboard() {
                   </button>
                   <button
                     type="button"
-                    onClick={() => setTab('import')}
+                    onClick={() => setTab('bulk-import')}
                     className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium border border-cyan-600 dark:border-cyan-500 text-[#0891B2] dark:text-cyan-400 rounded-lg hover:bg-cyan-50 dark:hover:bg-cyan-950/50 cursor-pointer"
                   >
                     <Upload className="w-3.5 h-3.5" />
-                    Import PDF / Excel
+                    Bulk Product Import
                   </button>
                   <button
                     type="button"
@@ -2127,6 +2176,11 @@ export function AdminDashboard() {
                               <div>
                                 <div className="font-semibold text-[#0F2547] dark:text-slate-100 flex flex-wrap items-center gap-1.5">
                                   <span>{p.name}</span>
+                                  {p.needsDetailsCompletion && (
+                                    <span className="px-1.5 py-0.5 text-[10px] font-semibold bg-sky-100 dark:bg-sky-950/70 text-sky-800 dark:text-sky-300 rounded">
+                                      Details Pending
+                                    </span>
+                                  )}
                                   {pendingCleanupByProductId.has(p.id) && (
                                     <span className="px-1.5 py-0.5 text-[10px] font-semibold bg-amber-100 dark:bg-amber-950/70 text-amber-800 dark:text-amber-300 rounded">
                                       Pending R2 Cleanup
@@ -2140,20 +2194,34 @@ export function AdminDashboard() {
                             </div>
                           </td>
                           <td className="py-3 px-3 font-mono text-slate-700 dark:text-slate-300">
-                            <div>{p.sku}</div>
+                            <div>{p.sku || <span className="text-slate-400 italic font-sans">Not set</span>}</div>
                             {p.barcode && (
                               <div className="text-[10px] text-[#0891B2] dark:text-cyan-400">
                                 {p.barcode}
                               </div>
                             )}
                           </td>
-                          <td className="py-3 px-3 text-slate-700 dark:text-slate-200">{p.brand}</td>
-                          <td className="py-3 px-3 text-slate-600 dark:text-slate-400">{p.categoryName}</td>
+                          <td className="py-3 px-3 text-slate-700 dark:text-slate-200">
+                            {p.brand || <span className="text-slate-400">—</span>}
+                          </td>
+                          <td className="py-3 px-3 text-slate-600 dark:text-slate-400">
+                            {p.categoryName || <span className="text-slate-400">—</span>}
+                          </td>
                           <td className="py-3 px-3 font-mono tabular-nums font-semibold text-slate-900 dark:text-slate-100">
-                            {formatInr(p.priceInr)}
+                            {p.priceInr > 0 ? (
+                              formatInr(p.priceInr)
+                            ) : (
+                              <span className="text-[11px] font-sans font-medium text-amber-700 dark:text-amber-400">
+                                Price on Request
+                              </span>
+                            )}
                           </td>
                           <td className="py-3 px-3 text-[11px] font-mono text-slate-600 dark:text-slate-300 whitespace-nowrap">
-                            <div>GST {normalizeGstRate(p.gstRate, 18)}%</div>
+                            <div>
+                              {typeof p.gstRate === 'number'
+                                ? `GST ${normalizeGstRate(p.gstRate, 18)}%`
+                                : 'GST —'}
+                            </div>
                             <div
                               className={
                                 p.freeDelivery || normalizeDeliveryCharge(p.deliveryChargeInr, 0) === 0
@@ -2195,15 +2263,17 @@ export function AdminDashboard() {
                             </span>
                           </td>
                           <td className="py-3 px-4 text-right space-x-1.5 whitespace-nowrap">
-                            <button
-                              type="button"
-                              onClick={() => handlePrintProductLabel(p, 1)}
-                              className="inline-flex items-center gap-1 px-2.5 py-1 border border-cyan-600 dark:border-cyan-500 text-[#0891B2] dark:text-cyan-400 rounded-md hover:bg-cyan-50 dark:hover:bg-cyan-950/40 cursor-pointer"
-                              title="Print Code 128 Barcode Sticker PDF"
-                            >
-                              <Printer className="w-3 h-3" />
-                              Barcode
-                            </button>
+                            {p.sku && (
+                              <button
+                                type="button"
+                                onClick={() => handlePrintProductLabel(p, 1)}
+                                className="inline-flex items-center gap-1 px-2.5 py-1 border border-cyan-600 dark:border-cyan-500 text-[#0891B2] dark:text-cyan-400 rounded-md hover:bg-cyan-50 dark:hover:bg-cyan-950/40 cursor-pointer"
+                                title="Print Code 128 Barcode Sticker PDF"
+                              >
+                                <Printer className="w-3 h-3" />
+                                Barcode
+                              </button>
+                            )}
                             <button
                               type="button"
                               onClick={() => setEditingProduct(p)}
@@ -3016,6 +3086,48 @@ export function AdminDashboard() {
                 )}
               </div>
             </div>
+          )}
+
+          {/* ======================== BULK PRODUCT IMPORT TAB ======================== */}
+          {tab === 'bulk-import' && (
+            <BulkProductImportPanel
+              categories={data.categories}
+              onImportComplete={async () => {
+                await Promise.all([loadDashboard(), refreshCatalogue()]);
+              }}
+              onOpenProductsTab={() => setTab('products')}
+            />
+          )}
+
+          {/* ======================== ORDERS & DELIVERY TASKS TAB ======================== */}
+          {tab === 'orders-tasks' && (
+            <OrdersTasksPanel
+              orders={data.orders || []}
+              orderTasks={data.orderTasks || []}
+              products={data.products || []}
+              onTasksChange={(nextTasks) =>
+                setData((prev) => (prev ? { ...prev, orderTasks: nextTasks } : prev))
+              }
+              onRefreshDashboard={async () => {
+                await Promise.all([loadDashboard(), refreshCatalogue()]);
+              }}
+              onOpenOnlineOrder={(order) => {
+                openOrderModal(order);
+                setTab('orders');
+              }}
+            />
+          )}
+
+          {/* ======================== PURCHASE ORDERS (PO) TAB ======================== */}
+          {tab === 'purchase-orders' && (
+            <PurchaseOrdersPanel
+              purchaseOrders={data.purchaseOrders || []}
+              products={data.products || []}
+              orders={data.orders || []}
+              onPurchaseOrdersChange={(nextPos) =>
+                setData((prev) => (prev ? { ...prev, purchaseOrders: nextPos } : prev))
+              }
+            />
           )}
 
           {/* ======================== ORDERS TAB ======================== */}

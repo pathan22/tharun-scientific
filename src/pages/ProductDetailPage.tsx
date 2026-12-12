@@ -59,7 +59,8 @@ export function ProductDetailPage({ productId }: { productId?: string }) {
   }
 
   const images = product.images && product.images.length > 0 ? product.images : [''];
-  const isUnconfirmed = product.availability === 'unconfirmed';
+  const isUnpriced = product.priceInr <= 0 || Boolean(product.needsDetailsCompletion);
+  const isUnconfirmed = product.availability === 'unconfirmed' || isUnpriced;
   const isOut = !isUnconfirmed && (product.availability === 'out_of_stock' || product.stockQuantity <= 0);
   const needsCompliance = product.safetyClass === 'restricted' || product.requiresDocumentation;
 
@@ -138,13 +139,21 @@ export function ProductDetailPage({ productId }: { productId?: string }) {
         <div className="lg:col-span-6 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-6 sm:p-8 space-y-6">
           <div>
             <div className="text-xs text-slate-500 dark:text-slate-400 flex flex-wrap items-center gap-2 mb-2">
-              <span className="font-semibold text-[#0891B2] dark:text-cyan-400 uppercase tracking-wide">
-                {product.brand}
-              </span>
-              <span aria-hidden="true">·</span>
-              <span>{product.categoryName}</span>
-              <span aria-hidden="true">·</span>
-              <span className="font-mono">SKU: {product.sku}</span>
+              {product.brand && (
+                <>
+                  <span className="font-semibold text-[#0891B2] dark:text-cyan-400 uppercase tracking-wide">
+                    {product.brand}
+                  </span>
+                  <span aria-hidden="true">·</span>
+                </>
+              )}
+              <span>{product.categoryName || 'Uncategorized'}</span>
+              {product.sku && (
+                <>
+                  <span aria-hidden="true">·</span>
+                  <span className="font-mono">SKU: {product.sku}</span>
+                </>
+              )}
             </div>
 
             <h1 className="font-display text-2xl sm:text-3xl font-bold text-[#0F2547] dark:text-slate-100 leading-tight">
@@ -155,10 +164,14 @@ export function ProductDetailPage({ productId }: { productId?: string }) {
           <div className="flex flex-wrap items-baseline gap-4 pb-5 border-b border-slate-100 dark:border-slate-800">
             <div>
               <div className="font-mono tabular-nums text-3xl font-bold text-[#0F2547] dark:text-slate-100">
-                {formatInr(product.priceInr)}
+                {isUnpriced ? 'Price on Request' : formatInr(product.priceInr)}
               </div>
               <div className="text-xs text-slate-500 dark:text-slate-400 mt-1">
-                Excl. {normalizeGstRate(product.gstRate, 18)}% GST ·{' '}
+                {product.gstRate !== undefined ? (
+                  <>Excl. {normalizeGstRate(product.gstRate, 18)}% GST · </>
+                ) : (
+                  <>GST as applicable · </>
+                )}
                 {product.freeDelivery || normalizeDeliveryCharge(product.deliveryChargeInr, 0) === 0 ? (
                   <span className="font-semibold text-emerald-700 dark:text-emerald-400">Free Delivery</span>
                 ) : (
@@ -232,7 +245,7 @@ export function ProductDetailPage({ productId }: { productId?: string }) {
             <div>
               <dt className="text-xs text-slate-500 dark:text-slate-400">Applicable GST</dt>
               <dd className="font-mono font-medium text-slate-900 dark:text-slate-100 mt-0.5">
-                {normalizeGstRate(product.gstRate, 18)}%
+                {product.gstRate !== undefined ? `${normalizeGstRate(product.gstRate, 18)}%` : 'As applicable'}
               </dd>
             </div>
             <div>

@@ -25,9 +25,11 @@ import type {
   OfflineSaleRecord,
   OfflineSaleTransactionType,
   Order,
+  OrderDeliveryTask,
   OrderItem,
   OrderStatus,
   Product,
+  PurchaseOrder,
   R2CleanupTask,
   Review,
   SavedAddress,
@@ -262,7 +264,12 @@ function cleanProductFromData(raw: Record<string, unknown>, idFallback?: string)
     description: String(raw.description || ''),
     priceInr: Number(raw.priceInr || 0),
     mrpInr: raw.mrpInr !== undefined && raw.mrpInr !== null ? Number(raw.mrpInr) : undefined,
-    gstRate: normalizeGstRate(raw.gstRate, 18),
+    gstRate:
+      raw.gstRate !== undefined && raw.gstRate !== null && raw.gstRate !== ''
+        ? normalizeGstRate(raw.gstRate, 18)
+        : Boolean(raw.needsDetailsCompletion)
+        ? undefined
+        : 18,
     deliveryChargeInr: normalizeDeliveryCharge(raw.deliveryChargeInr, 0),
     freeDelivery: Boolean(raw.freeDelivery),
     packagingSize: raw.packagingSize ? String(raw.packagingSize) : undefined,
@@ -284,6 +291,8 @@ function cleanProductFromData(raw: Record<string, unknown>, idFallback?: string)
     keywords: Array.isArray(raw.keywords) ? raw.keywords.map(String) : [],
     chemicalFormula: raw.chemicalFormula ? String(raw.chemicalFormula) : undefined,
     casNumber: raw.casNumber ? String(raw.casNumber) : undefined,
+    needsDetailsCompletion: Boolean(raw.needsDetailsCompletion) || undefined,
+    bulkImportedAt: raw.bulkImportedAt ? String(raw.bulkImportedAt) : undefined,
     createdAt: String(raw.createdAt || ''),
     updatedAt: String(raw.updatedAt || ''),
   };
@@ -579,6 +588,8 @@ export interface FullBackupSnapshot {
     uploaded_assets: UploadedAssetWithStorageKey[];
     admin_accounts: AdminAccountRecord[];
     audit_logs: AuditLogEntry[];
+    order_tasks?: OrderDeliveryTask[];
+    purchase_orders?: PurchaseOrder[];
     settings: {
       store: StoreSettings;
       website: WebsiteContent;
@@ -912,7 +923,12 @@ export class FirestoreDataStore {
       const payload: Product = {
         ...p,
         barcode: nextBc || undefined,
-        gstRate: normalizeGstRate(p.gstRate, 18),
+        gstRate:
+          p.gstRate !== undefined && p.gstRate !== null
+            ? normalizeGstRate(p.gstRate, 18)
+            : p.needsDetailsCompletion
+            ? undefined
+            : 18,
         deliveryChargeInr: normalizeDeliveryCharge(p.deliveryChargeInr, 0),
         freeDelivery: Boolean(p.freeDelivery),
       };
@@ -930,9 +946,61 @@ export class FirestoreDataStore {
   }
 
   async batchUpsertProducts(products: Product[]): Promise<void> {
-    for (const p of products) {
+    if (products.length === 0) return;
+    // Fast Firestore batch path for bulk-imported draft products without SKU/barcode index writes
+    const bulkDrafts = products.filter(
+      (p) => !p.sku.trim() && !normalizeBarcodeString(p.barcode || '')
+    );
+    const indexedProducts = products.filter(
+      (p) => Boolean(p.sku.trim() || normalizeBarcodeString(p.barcode || ''))
+    );
+
+    for (let i = 0; i < bulkDrafts.length; i += 350) {
+      const chunk = bulkDrafts.slice(i, i + 350);
+      const batch = this.fs.batch();
+      for (const p of chunk) {
+        const payload: Product = {
+          ...p,
+          sku: '',
+          barcode: undefined,
+          gstRate:
+            p.gstRate !== undefined && p.gstRate !== null
+              ? normalizeGstRate(p.gstRate, 18)
+              : p.needsDetailsCompletion
+              ? undefined
+              : 18,
+          deliveryChargeInr: normalizeDeliveryCharge(p.deliveryChargeInr, 0),
+          freeDelivery: Boolean(p.freeDelivery),
+        };
+        batch.set(this.fs.collection('products').doc(p.id), stripUndefined({ ...payload }));
+        batch.set(
+          this.fs.collection('inventory').doc(p.id),
+          stripUndefined({
+            productId: p.id,
+            sku: '',
+            totalQuantity: Math.max(0, Math.floor(Number(p.stockQuantity || 0))),
+            reservedQuantity: 0,
+            availableQuantity: Math.max(0, Math.floor(Number(p.stockQuantity || 0))),
+            minThreshold: 5,
+            status: computeInventoryStatus(
+              Math.max(0, Math.floor(Number(p.stockQuantity || 0))),
+              5,
+              p.availability
+            ),
+            lastUpdatedBy: 'bulk_import',
+            updatedAt: p.updatedAt,
+          }),
+          { merge: true }
+        );
+      }
+      await batch.commit();
+    }
+
+    for (const p of indexedProducts) {
       await this.upsertProductRow(p);
     }
+
+    this.invalidateCache('products');
   }
 
   async deleteProductRow(id: string): Promise<void> {
@@ -976,6 +1044,8 @@ export class FirestoreDataStore {
     const seenBarcodes = new Set<string>();
 
     for (const p of products) {
+      // Never auto-invent SKUs or barcodes for bulk-imported draft items awaiting owner details
+      if (p.needsDetailsCompletion) continue;
       let nextSku = p.sku.trim();
       let nextBc = normalizeBarcodeString(p.barcode || '');
       let changed = false;
@@ -4069,6 +4139,8 @@ export class FirestoreDataStore {
       storeSettings,
       websiteContent,
       aiSettings,
+      orderTasks,
+      purchaseOrders,
     ] = await Promise.all([
       this.listProducts(),
       this.listCategories(),
@@ -4090,6 +4162,8 @@ export class FirestoreDataStore {
       this.getStoreSettingsRow(),
       this.getWebsiteContentRow(),
       this.getAiSettingsRow(),
+      this.listOrderTasks(),
+      this.listPurchaseOrders(),
     ]);
 
     const invoiceAuditLogs: InvoiceAuditEntry[] = [];
@@ -4149,6 +4223,8 @@ export class FirestoreDataStore {
       uploaded_assets: uploadedAssets.length,
       admin_accounts: adminAccounts.length,
       audit_logs: auditLogs.length,
+      order_tasks: orderTasks.length,
+      purchase_orders: purchaseOrders.length,
       settings: 3,
     };
 
@@ -4181,6 +4257,8 @@ export class FirestoreDataStore {
         uploaded_assets: uploadedAssets,
         admin_accounts: adminAccounts,
         audit_logs: auditLogs,
+        order_tasks: orderTasks,
+        purchase_orders: purchaseOrders,
         settings: {
           store: storeSettings,
           website: websiteContent,
@@ -4303,6 +4381,12 @@ export class FirestoreDataStore {
     for (const aud of c.audit_logs || []) {
       ops.push({ ref: this.fs.collection('audit_logs').doc(aud.id), data: stripUndefined({ ...aud }) });
     }
+    for (const task of c.order_tasks || []) {
+      ops.push({ ref: this.fs.collection('order_tasks').doc(task.id), data: stripUndefined({ ...task }) });
+    }
+    for (const po of c.purchase_orders || []) {
+      ops.push({ ref: this.fs.collection('purchase_orders').doc(po.id), data: stripUndefined({ ...po }) });
+    }
     if (opts?.includeAdminAccounts) {
       for (const acc of c.admin_accounts || []) {
         ops.push({
@@ -4348,6 +4432,8 @@ export class FirestoreDataStore {
         offline_sales: (c.offline_sales || []).length,
         catalogue_documents: (c.catalogue_documents || []).length,
         uploaded_assets: (c.uploaded_assets || []).length,
+        order_tasks: (c.order_tasks || []).length,
+        purchase_orders: (c.purchase_orders || []).length,
       },
     };
   }
@@ -4383,5 +4469,62 @@ export class FirestoreDataStore {
       .filter((t) => (!status ? true : t.status === status))
       .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
       .slice(0, 200);
+  }
+
+  // ---- Order & Delivery Task Management ----
+  async listOrderTasks(): Promise<OrderDeliveryTask[]> {
+    const snap = await this.fs.collection('order_tasks').get();
+    return snap.docs
+      .map((d) => ({ ...(d.data() as unknown as OrderDeliveryTask), id: String(d.data().id || d.id) }))
+      .sort((a, b) => String(b.updatedAt || b.createdAt || '').localeCompare(String(a.updatedAt || a.createdAt || '')));
+  }
+
+  async getOrderTaskById(id: string): Promise<OrderDeliveryTask | null> {
+    const snap = await this.fs.collection('order_tasks').doc(id).get();
+    if (!snap.exists) return null;
+    const d = snap.data() || {};
+    return { ...(d as unknown as OrderDeliveryTask), id: String(d.id || snap.id) };
+  }
+
+  async getOrderTaskByLinkedOrderId(orderId: string): Promise<OrderDeliveryTask | null> {
+    const snap = await this.fs
+      .collection('order_tasks')
+      .where('linkedOrderId', '==', orderId)
+      .limit(1)
+      .get();
+    if (snap.empty) return null;
+    const d = snap.docs[0].data() || {};
+    return { ...(d as unknown as OrderDeliveryTask), id: String(d.id || snap.docs[0].id) };
+  }
+
+  async saveOrderTask(task: OrderDeliveryTask): Promise<void> {
+    await this.fs.collection('order_tasks').doc(task.id).set(stripUndefined({ ...task }));
+  }
+
+  async deleteOrderTask(id: string): Promise<void> {
+    await this.fs.collection('order_tasks').doc(id).delete();
+  }
+
+  // ---- Purchase Order (PO) Management ----
+  async listPurchaseOrders(): Promise<PurchaseOrder[]> {
+    const snap = await this.fs.collection('purchase_orders').get();
+    return snap.docs
+      .map((d) => ({ ...(d.data() as unknown as PurchaseOrder), id: String(d.data().id || d.id) }))
+      .sort((a, b) => String(b.poDate || b.createdAt || '').localeCompare(String(a.poDate || a.createdAt || '')));
+  }
+
+  async getPurchaseOrderById(id: string): Promise<PurchaseOrder | null> {
+    const snap = await this.fs.collection('purchase_orders').doc(id).get();
+    if (!snap.exists) return null;
+    const d = snap.data() || {};
+    return { ...(d as unknown as PurchaseOrder), id: String(d.id || snap.id) };
+  }
+
+  async savePurchaseOrder(po: PurchaseOrder): Promise<void> {
+    await this.fs.collection('purchase_orders').doc(po.id).set(stripUndefined({ ...po }));
+  }
+
+  async deletePurchaseOrder(id: string): Promise<void> {
+    await this.fs.collection('purchase_orders').doc(id).delete();
   }
 }

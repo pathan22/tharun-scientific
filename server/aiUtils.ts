@@ -1,7 +1,7 @@
 import { type GenerateContentResponse, GoogleGenAI, ThinkingLevel } from '@google/genai';
 
 export const GEMINI_MODEL = 'gemini-4-hydrogen';
-export const GEMINI_FALLBACK_MODEL = 'gemini-3.1-flash-lite';
+export const GEMINI_FALLBACK_MODEL = 'gemini-3.5-flash-lite';
 export const GEMINI_TEXT_MODELS = [GEMINI_MODEL, GEMINI_FALLBACK_MODEL] as const;
 
 const MODEL_COOLDOWN_MS = 45_000;

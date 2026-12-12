@@ -42,8 +42,10 @@ import type {
   OfflineSaleRecord,
   OfflineSaleTransactionType,
   Order,
+  OrderDeliveryTask,
   OrderStatus,
   Product,
+  PurchaseOrder,
   R2CleanupTask,
   Review,
   SavedAddress,
@@ -189,6 +191,15 @@ export type AppDataStore = Pick<
   | 'getR2CleanupTaskById'
   | 'getPendingR2CleanupTaskByProductId'
   | 'listR2CleanupTasks'
+  | 'listOrderTasks'
+  | 'getOrderTaskById'
+  | 'getOrderTaskByLinkedOrderId'
+  | 'saveOrderTask'
+  | 'deleteOrderTask'
+  | 'listPurchaseOrders'
+  | 'getPurchaseOrderById'
+  | 'savePurchaseOrder'
+  | 'deletePurchaseOrder'
 >;
 
 /**
@@ -222,6 +233,19 @@ class SqlitePreviewFallbackStore implements AppDataStore {
         quantity INTEGER NOT NULL,
         updatedAt TEXT NOT NULL,
         PRIMARY KEY (userId, productId)
+      );
+      CREATE TABLE IF NOT EXISTS order_tasks (
+        id TEXT PRIMARY KEY,
+        linkedOrderId TEXT DEFAULT '',
+        updatedAt TEXT NOT NULL,
+        jsonPayload TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS purchase_orders (
+        id TEXT PRIMARY KEY,
+        poNumber TEXT NOT NULL,
+        poDate TEXT NOT NULL,
+        updatedAt TEXT NOT NULL,
+        jsonPayload TEXT NOT NULL
       );
     `);
     this.extraTablesInitialized = true;
@@ -2178,6 +2202,8 @@ class SqlitePreviewFallbackStore implements AppDataStore {
       websiteContent,
       aiSettings,
       inventoryItems,
+      orderTasks,
+      purchaseOrders,
     ] = await Promise.all([
       this.listProducts(),
       this.listCategories(),
@@ -2197,6 +2223,8 @@ class SqlitePreviewFallbackStore implements AppDataStore {
       this.getWebsiteContentRow(),
       this.getAiSettingsRow(),
       this.listInventoryWithProducts(),
+      this.listOrderTasks(),
+      this.listPurchaseOrders(),
     ]);
     const claimed = await this.getClaimedAdminAccount();
     const adminAccounts = claimed ? [claimed] : [];
@@ -2240,6 +2268,8 @@ class SqlitePreviewFallbackStore implements AppDataStore {
         uploaded_assets: uploadedAssets.length,
         admin_accounts: adminAccounts.length,
         audit_logs: auditLogs.length,
+        order_tasks: orderTasks.length,
+        purchase_orders: purchaseOrders.length,
         settings: 3,
       },
       collections: {
@@ -2265,6 +2295,8 @@ class SqlitePreviewFallbackStore implements AppDataStore {
         uploaded_assets: uploadedAssets,
         admin_accounts: adminAccounts,
         audit_logs: auditLogs,
+        order_tasks: orderTasks,
+        purchase_orders: purchaseOrders,
         settings: {
           store: storeSettings,
           website: websiteContent,
@@ -2283,6 +2315,8 @@ class SqlitePreviewFallbackStore implements AppDataStore {
     for (const b of c.banners || []) await this.upsertBannerRow(b);
     for (const p of c.products || []) await this.upsertProductRow(p);
     for (const u of c.users || []) await this.upsertCustomerRow(u);
+    for (const task of c.order_tasks || []) await this.saveOrderTask(task);
+    for (const po of c.purchase_orders || []) await this.savePurchaseOrder(po);
     if (c.settings?.store) await this.saveStoreSettingsRow(c.settings.store);
     if (c.settings?.website) await this.saveWebsiteContentRow(c.settings.website);
     if (c.settings?.ai) await this.saveAiSettingsRow(c.settings.ai);
@@ -2295,6 +2329,8 @@ class SqlitePreviewFallbackStore implements AppDataStore {
         categories: (c.categories || []).length,
         banners: (c.banners || []).length,
         users: (c.users || []).length,
+        order_tasks: (c.order_tasks || []).length,
+        purchase_orders: (c.purchase_orders || []).length,
       },
     };
   }
@@ -2313,6 +2349,74 @@ class SqlitePreviewFallbackStore implements AppDataStore {
 
   async listR2CleanupTasks(status?: R2CleanupTask['status']): Promise<R2CleanupTask[]> {
     return legacyDb.listR2CleanupTaskRows(status);
+  }
+
+  async listOrderTasks(): Promise<OrderDeliveryTask[]> {
+    this.ensureExtraTables();
+    const rows = legacyDb.db
+      .prepare('SELECT jsonPayload FROM order_tasks ORDER BY updatedAt DESC')
+      .all() as Array<{ jsonPayload: string }>;
+    return rows.map((r) => JSON.parse(r.jsonPayload) as OrderDeliveryTask);
+  }
+
+  async getOrderTaskById(id: string): Promise<OrderDeliveryTask | null> {
+    this.ensureExtraTables();
+    const row = legacyDb.db
+      .prepare('SELECT jsonPayload FROM order_tasks WHERE id = ? LIMIT 1')
+      .get(id) as { jsonPayload: string } | undefined;
+    return row ? (JSON.parse(row.jsonPayload) as OrderDeliveryTask) : null;
+  }
+
+  async getOrderTaskByLinkedOrderId(orderId: string): Promise<OrderDeliveryTask | null> {
+    this.ensureExtraTables();
+    const row = legacyDb.db
+      .prepare('SELECT jsonPayload FROM order_tasks WHERE linkedOrderId = ? LIMIT 1')
+      .get(orderId) as { jsonPayload: string } | undefined;
+    return row ? (JSON.parse(row.jsonPayload) as OrderDeliveryTask) : null;
+  }
+
+  async saveOrderTask(task: OrderDeliveryTask): Promise<void> {
+    this.ensureExtraTables();
+    legacyDb.db
+      .prepare(
+        'INSERT OR REPLACE INTO order_tasks (id, linkedOrderId, updatedAt, jsonPayload) VALUES (?, ?, ?, ?)'
+      )
+      .run(task.id, task.linkedOrderId || '', task.updatedAt, JSON.stringify(task));
+  }
+
+  async deleteOrderTask(id: string): Promise<void> {
+    this.ensureExtraTables();
+    legacyDb.db.prepare('DELETE FROM order_tasks WHERE id = ?').run(id);
+  }
+
+  async listPurchaseOrders(): Promise<PurchaseOrder[]> {
+    this.ensureExtraTables();
+    const rows = legacyDb.db
+      .prepare('SELECT jsonPayload FROM purchase_orders ORDER BY poDate DESC, updatedAt DESC')
+      .all() as Array<{ jsonPayload: string }>;
+    return rows.map((r) => JSON.parse(r.jsonPayload) as PurchaseOrder);
+  }
+
+  async getPurchaseOrderById(id: string): Promise<PurchaseOrder | null> {
+    this.ensureExtraTables();
+    const row = legacyDb.db
+      .prepare('SELECT jsonPayload FROM purchase_orders WHERE id = ? LIMIT 1')
+      .get(id) as { jsonPayload: string } | undefined;
+    return row ? (JSON.parse(row.jsonPayload) as PurchaseOrder) : null;
+  }
+
+  async savePurchaseOrder(po: PurchaseOrder): Promise<void> {
+    this.ensureExtraTables();
+    legacyDb.db
+      .prepare(
+        'INSERT OR REPLACE INTO purchase_orders (id, poNumber, poDate, updatedAt, jsonPayload) VALUES (?, ?, ?, ?, ?)'
+      )
+      .run(po.id, po.poNumber, po.poDate, po.updatedAt, JSON.stringify(po));
+  }
+
+  async deletePurchaseOrder(id: string): Promise<void> {
+    this.ensureExtraTables();
+    legacyDb.db.prepare('DELETE FROM purchase_orders WHERE id = ?').run(id);
   }
 }
 

@@ -537,6 +537,8 @@ for (const alterSql of [
   `ALTER TABLE offline_sales ADD COLUMN roundOffInr REAL DEFAULT 0;`,
   `ALTER TABLE offline_sales ADD COLUMN finalTotalInr REAL DEFAULT 0;`,
   `ALTER TABLE offline_sales ADD COLUMN itemsSnapshotJson TEXT DEFAULT '[]';`,
+  `ALTER TABLE products ADD COLUMN needsDetailsCompletion INTEGER NOT NULL DEFAULT 0;`,
+  `ALTER TABLE products ADD COLUMN bulkImportedAt TEXT DEFAULT '';`,
 ]) {
   try {
     db.exec(alterSql);
@@ -822,7 +824,7 @@ function rowToProduct(r: Record<string, unknown>): Product {
     description: String(r.description),
     priceInr: Number(r.priceInr),
     mrpInr: r.mrpInr != null ? Number(r.mrpInr) : undefined,
-    gstRate: normalizeGstRate(r.gstRate, 18),
+    gstRate: Number(r.gstRate) < 0 ? undefined : normalizeGstRate(r.gstRate, 18),
     deliveryChargeInr: normalizeDeliveryCharge(r.deliveryChargeInr, 0),
     freeDelivery: Boolean(r.freeDelivery),
     packagingSize: r.packagingSize ? String(r.packagingSize) : undefined,
@@ -841,6 +843,8 @@ function rowToProduct(r: Record<string, unknown>): Product {
     keywords: JSON.parse(String(r.keywordsJson || '[]')),
     chemicalFormula: r.chemicalFormula ? String(r.chemicalFormula) : undefined,
     casNumber: r.casNumber ? String(r.casNumber) : undefined,
+    needsDetailsCompletion: Boolean(r.needsDetailsCompletion) || undefined,
+    bulkImportedAt: r.bulkImportedAt ? String(r.bulkImportedAt) : undefined,
     createdAt: String(r.createdAt),
     updatedAt: String(r.updatedAt),
   };
@@ -1000,12 +1004,15 @@ export function ensureAllProductsHaveSkusAndBarcodes(): {
   generatedBarcodes: number;
 } {
   const rows = db
-    .prepare('SELECT id, sku, barcode, categoryId FROM products ORDER BY createdAt ASC, id ASC')
+    .prepare(
+      'SELECT id, sku, barcode, categoryId, needsDetailsCompletion FROM products ORDER BY createdAt ASC, id ASC'
+    )
     .all() as Array<{
     id: string;
     sku: string;
     barcode: string;
     categoryId: string;
+    needsDetailsCompletion?: number;
   }>;
 
   const usedSkus = new Set<string>();
@@ -1035,6 +1042,7 @@ export function ensureAllProductsHaveSkusAndBarcodes(): {
     const updateBarcodeStmt = db.prepare('UPDATE products SET barcode = ? WHERE id = ?');
 
     for (const r of rows) {
+      if (Number(r.needsDetailsCompletion || 0) === 1) continue;
       const currentSku = String(r.sku || '').trim();
       const currentSkuLower = currentSku.toLowerCase();
       if (!currentSku || seenSkus.has(currentSkuLower)) {
@@ -1083,6 +1091,12 @@ export function ensureAllProductsHaveSkusAndBarcodes(): {
 }
 
 export function upsertProductRow(p: Product): void {
+  const gstVal =
+    p.gstRate !== undefined && p.gstRate !== null
+      ? normalizeGstRate(p.gstRate, 18)
+      : p.needsDetailsCompletion
+      ? -1
+      : 18;
   db.prepare(`
     INSERT INTO products (
       id, slug, sku, barcode, hsnCode, name, brand, manufacturer, categoryId, categoryName,
@@ -1090,8 +1104,8 @@ export function upsertProductRow(p: Product): void {
       stockQuantity, availability, safetyClass, restrictionNotice,
       requiresDocumentation, isSampleData, isFeatured, isBestSeller,
       isNewArrival, isOffer, imagesJson, keywordsJson, chemicalFormula,
-      casNumber, createdAt, updatedAt
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      casNumber, needsDetailsCompletion, bulkImportedAt, createdAt, updatedAt
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(id) DO UPDATE SET
       slug=excluded.slug, sku=excluded.sku, barcode=excluded.barcode, hsnCode=excluded.hsnCode, name=excluded.name, brand=excluded.brand,
       manufacturer=excluded.manufacturer, categoryId=excluded.categoryId,
@@ -1106,7 +1120,8 @@ export function upsertProductRow(p: Product): void {
       isBestSeller=excluded.isBestSeller, isNewArrival=excluded.isNewArrival,
       isOffer=excluded.isOffer, imagesJson=excluded.imagesJson,
       keywordsJson=excluded.keywordsJson, chemicalFormula=excluded.chemicalFormula,
-      casNumber=excluded.casNumber, updatedAt=excluded.updatedAt
+      casNumber=excluded.casNumber, needsDetailsCompletion=excluded.needsDetailsCompletion,
+      bulkImportedAt=excluded.bulkImportedAt, updatedAt=excluded.updatedAt
   `).run(
     p.id,
     p.slug,
@@ -1121,7 +1136,7 @@ export function upsertProductRow(p: Product): void {
     p.description,
     p.priceInr,
     p.mrpInr ?? p.priceInr,
-    normalizeGstRate(p.gstRate, 18),
+    gstVal,
     normalizeDeliveryCharge(p.deliveryChargeInr, 0),
     p.freeDelivery ? 1 : 0,
     p.packagingSize || '',
@@ -1140,6 +1155,8 @@ export function upsertProductRow(p: Product): void {
     JSON.stringify(p.keywords || []),
     p.chemicalFormula || '',
     p.casNumber || '',
+    p.needsDetailsCompletion ? 1 : 0,
+    p.bulkImportedAt || '',
     p.createdAt,
     p.updatedAt
   );

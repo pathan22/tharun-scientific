@@ -246,11 +246,19 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
 
   const [cart, setCart] = useState<CartItem[]>(() => readGuestCart());
   const [toast, setToast] = useState<{ message: string; type: 'info' | 'success' | 'error' } | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
+  const catalogueReqIdRef = useRef(0);
+  const hasLoadedCatalogueRef = useRef(false);
+  const adminAuthReqIdRef = useRef(0);
 
   const showToast = useCallback((message: string, type: 'info' | 'success' | 'error' = 'info') => {
+    if (toastTimerRef.current !== null) {
+      window.clearTimeout(toastTimerRef.current);
+    }
     setToast({ message, type });
-    setTimeout(() => {
+    toastTimerRef.current = window.setTimeout(() => {
       setToast((prev) => (prev?.message === message ? null : prev));
+      toastTimerRef.current = null;
     }, 3600);
   }, []);
 
@@ -293,22 +301,19 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     };
   }, []);
 
-  const adminFetch = useCallback(
-    (url: string, init: RequestInit = {}) => {
-      const headers = new Headers(init.headers || {});
-      headers.set('X-Requested-With', 'XMLHttpRequest');
-      const activeToken = adminTokenRef.current ?? adminToken;
-      if (activeToken) {
-        headers.set('Authorization', `Bearer ${activeToken}`);
-      }
-      return fetch(url, {
-        ...init,
-        headers,
-        credentials: 'include',
-      });
-    },
-    [adminToken]
-  );
+  const adminFetch = useCallback((url: string, init: RequestInit = {}) => {
+    const headers = new Headers(init.headers || {});
+    headers.set('X-Requested-With', 'XMLHttpRequest');
+    const activeToken = adminTokenRef.current;
+    if (activeToken) {
+      headers.set('Authorization', `Bearer ${activeToken}`);
+    }
+    return fetch(url, {
+      ...init,
+      headers,
+      credentials: 'include',
+    });
+  }, []);
 
   const adminUploadFormData = useCallback(
     <T = unknown>(
@@ -321,7 +326,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         xhr.open('POST', url, true);
         xhr.withCredentials = true;
         xhr.setRequestHeader('X-Requested-With', 'XMLHttpRequest');
-        const activeToken = adminTokenRef.current ?? adminToken;
+        const activeToken = adminTokenRef.current;
         if (activeToken) {
           xhr.setRequestHeader('Authorization', `Bearer ${activeToken}`);
         }
@@ -347,18 +352,21 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         xhr.send(formData);
       });
     },
-    [adminToken]
+    []
   );
 
   const refreshAdminAuth = useCallback(async () => {
+    const reqId = ++adminAuthReqIdRef.current;
     try {
       const headers: Record<string, string> = { 'X-Requested-With': 'XMLHttpRequest' };
-      const activeToken = adminTokenRef.current ?? adminToken;
+      const activeToken = adminTokenRef.current;
       if (activeToken) headers.Authorization = `Bearer ${activeToken}`;
       const res = await fetch('/api/admin/auth/status', {
         headers,
         credentials: 'include',
+        cache: 'no-store',
       });
+      if (reqId !== adminAuthReqIdRef.current) return;
       if (res.ok) {
         const data = (await res.json()) as {
           mode: 'env' | 'claimed' | 'unclaimed';
@@ -366,6 +374,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
           adminEmail?: string;
           adminUsername?: string;
         };
+        if (reqId !== adminAuthReqIdRef.current) return;
         setAdminAuth({
           mode: data.mode,
           authenticated: Boolean(data.authenticated),
@@ -382,16 +391,18 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         } catch {
           // ignore non-JSON error body
         }
+        if (reqId !== adminAuthReqIdRef.current) return;
         setAdminAuth((prev) => ({ ...prev, loading: false, error: errorMsg }));
       }
     } catch {
+      if (reqId !== adminAuthReqIdRef.current) return;
       setAdminAuth((prev) => ({
         ...prev,
         loading: false,
         error: 'Unable to reach backend server to check administrator status.',
       }));
     }
-  }, [adminToken]);
+  }, []);
 
   const setAdminSession = useCallback((token: string, email: string, username?: string) => {
     adminTokenRef.current = token;
@@ -427,9 +438,13 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
   }, [adminFetch, navigate, refreshAdminAuth, showToast]);
 
   const refreshCatalogue = useCallback(async () => {
-    setLoadingCatalogue(true);
+    const reqId = ++catalogueReqIdRef.current;
+    if (!hasLoadedCatalogueRef.current) {
+      setLoadingCatalogue(true);
+    }
     try {
       const res = await fetch('/api/store/bootstrap', { cache: 'no-store' });
+      if (reqId !== catalogueReqIdRef.current) return;
       if (res.ok) {
         const data = (await res.json()) as {
           products: Product[];
@@ -440,6 +455,8 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
           websiteContent: WebsiteContent;
           aiEnabled: boolean;
         };
+        if (reqId !== catalogueReqIdRef.current) return;
+        hasLoadedCatalogueRef.current = true;
         setProducts(Array.isArray(data.products) ? data.products : []);
         setCategories(Array.isArray(data.categories) ? data.categories : []);
         setBanners(Array.isArray(data.banners) ? data.banners : []);
@@ -452,10 +469,13 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         setCatalogueError(`Unable to load live catalogue (HTTP ${res.status}).`);
       }
     } catch (err) {
+      if (reqId !== catalogueReqIdRef.current) return;
       console.error('Catalogue bootstrap error:', err);
       setCatalogueError('Network error while fetching live catalogue.');
     } finally {
-      setLoadingCatalogue(false);
+      if (reqId === catalogueReqIdRef.current) {
+        setLoadingCatalogue(false);
+      }
     }
   }, []);
 

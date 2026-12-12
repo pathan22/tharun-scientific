@@ -51,6 +51,8 @@ export interface Product {
   keywords?: string[];
   chemicalFormula?: string;
   casNumber?: string;
+  needsDetailsCompletion?: boolean;
+  bulkImportedAt?: string;
   createdAt: string;
   updatedAt: string;
 }
@@ -753,4 +755,216 @@ export interface R2CleanupTask {
   updatedAt: string;
   resolvedAt?: string;
 }
+
+// ---- Bulk Product Import (Catalog Import) ----
+export interface BulkCatalogExtractedItem {
+  rowId: string;
+  name: string;
+  normalizedName: string;
+  sourceLocation?: string;
+  isDuplicateInFile: boolean;
+  existsInCatalog: boolean;
+  existingProductId?: string;
+  selected: boolean;
+}
+
+export interface BulkCatalogExtractionResponse {
+  filename: string;
+  fileType: 'pdf' | 'xlsx' | 'xls' | 'csv';
+  extractionMethod: 'spreadsheet' | 'pdf_text' | 'pdf_ocr_gemini' | 'pdf_hybrid';
+  totalExtracted: number;
+  uniqueInFileCount: number;
+  duplicateInFileCount: number;
+  alreadyInCatalogCount: number;
+  warnings: string[];
+  items: BulkCatalogExtractedItem[];
+}
+
+export interface BulkCatalogImportSummary {
+  importedCount: number;
+  duplicateSkippedCount: number;
+  errorCount: number;
+  createdProductIds: string[];
+  errors: Array<{ name: string; reason: string }>;
+}
+
+// ---- Order & Delivery Task Management ----
+export type OrderTaskStatus =
+  | 'New'
+  | 'Processing'
+  | 'Ready for Dispatch'
+  | 'Dispatched'
+  | 'Delivered'
+  | 'Partially Delivered'
+  | 'Cancelled';
+
+export interface OrderTaskChecklistItem {
+  id: string;
+  label: string;
+  completed: boolean;
+  completedAt?: string;
+  completedBy?: string;
+}
+
+export interface OrderTaskLineItem {
+  id: string;
+  productId?: string;
+  sku?: string;
+  productName: string;
+  quantity: number;
+  unitPriceInr: number;
+  deliveredQuantity: number;
+  remainingQuantity: number;
+  lineTotalInr: number;
+}
+
+export interface OrderDeliveryLogEntry {
+  id: string;
+  date: string;
+  items: Array<{
+    lineId: string;
+    productId?: string;
+    productName: string;
+    quantityDelivered: number;
+    stockDeducted: boolean;
+  }>;
+  note?: string;
+  recordedBy: string;
+  createdAt: string;
+}
+
+export interface OrderDeliveryTask {
+  id: string;
+  source: 'online' | 'offline';
+  linkedOrderId?: string;
+  orderNumber: string;
+  customerName: string;
+  customerPhone: string;
+  customerAddress: string;
+  orderDate: string;
+  deliveryDate?: string;
+  deliveryInstructions?: string;
+  assignedStaff?: string;
+  status: OrderTaskStatus;
+  items: OrderTaskLineItem[];
+  totalAmountInr: number;
+  advancePaidInr: number;
+  balanceDueInr: number;
+  checklist: OrderTaskChecklistItem[];
+  deliveryHistory: OrderDeliveryLogEntry[];
+  notes?: string;
+  createdBy: string;
+  updatedBy?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+// ---- Purchase Order (PO) Management ----
+export type PurchaseOrderStatus =
+  | 'Draft'
+  | 'Received'
+  | 'Confirmed'
+  | 'Processing'
+  | 'Partially Delivered'
+  | 'Fully Delivered'
+  | 'Partially Paid'
+  | 'Fully Paid'
+  | 'Cancelled';
+
+export type PurchaseOrderPaymentMethod =
+  | 'Cash'
+  | 'UPI'
+  | 'Bank Transfer / NEFT'
+  | 'Cheque'
+  | 'Card'
+  | 'Other';
+
+export interface PurchaseOrderItem {
+  id: string;
+  productId?: string;
+  productName: string;
+  sku: string;
+  description: string;
+  orderedQuantity: number;
+  unit: string;
+  rateInr: number;
+  gstPercent: number;
+  discountPercent: number;
+  discountAmountInr: number;
+  taxableAmountInr: number;
+  gstAmountInr: number;
+  totalAmountInr: number;
+  deliveredQuantity: number;
+  remainingQuantity: number;
+}
+
+export interface PurchaseOrderPayment {
+  id: string;
+  date: string;
+  amountInr: number;
+  method: PurchaseOrderPaymentMethod;
+  reference?: string;
+  notes?: string;
+  recordedBy: string;
+  createdAt: string;
+}
+
+export interface PurchaseOrderDeliveryEntry {
+  id: string;
+  date: string;
+  items: Array<{
+    itemId: string;
+    productName: string;
+    quantityDelivered: number;
+  }>;
+  challanOrRef?: string;
+  note?: string;
+  recordedBy: string;
+  createdAt: string;
+}
+
+export interface PurchaseOrderAttachment {
+  id: string;
+  filename: string;
+  mimeType: string;
+  sizeBytes: number;
+  storageKey?: string;
+  bucketType?: 'private' | 'local';
+  uploadedAt: string;
+  uploadedBy: string;
+}
+
+export interface PurchaseOrder {
+  id: string;
+  poNumber: string;
+  poDate: string;
+  quotationNumber: string;
+  quotationDate: string;
+  linkedQuoteOrderId?: string;
+  customerName: string;
+  customerContact: string;
+  customerPhone: string;
+  customerEmail: string;
+  customerGstin: string;
+  deliveryAddress: string;
+  expectedDeliveryDate: string;
+  paymentTerms: string;
+  notes: string;
+  status: PurchaseOrderStatus;
+  items: PurchaseOrderItem[];
+  subtotalInr: number;
+  totalDiscountInr: number;
+  totalGstInr: number;
+  grandTotalInr: number;
+  amountReceivedInr: number;
+  balanceDueInr: number;
+  payments: PurchaseOrderPayment[];
+  deliveries: PurchaseOrderDeliveryEntry[];
+  attachments: PurchaseOrderAttachment[];
+  createdBy: string;
+  updatedBy?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
 

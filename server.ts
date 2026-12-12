@@ -61,9 +61,22 @@ import {
 import { buildTaxInvoicePdf } from './server/invoicePdf.ts';
 import { buildBusinessAnalyticsReportPdf } from './server/reportPdf.ts';
 import {
+  commitBulkImportedProducts,
+  extractBulkCatalogProducts,
+} from './server/bulkCatalogImport.ts';
+import { buildPurchaseOrderPdf } from './server/purchaseOrderPdf.ts';
+import {
   computeBusinessAnalyticsReport,
   type ReportDatePreset,
 } from './src/utils/analytics.ts';
+import {
+  createDefaultOrderTaskChecklist,
+  deriveOrderTaskDeliveryStatus,
+  normalizeOrderTaskItems,
+  ORDER_TASK_STATUSES,
+  PURCHASE_ORDER_STATUSES,
+  recalculatePurchaseOrderFinancials,
+} from './src/utils/purchaseOrders.ts';
 import { encodeCode128B } from './src/utils/code128.ts';
 import { buildOfflineSaleOrderSnapshot, formatStateWithCode } from './src/utils/invoice.ts';
 import {
@@ -1972,6 +1985,8 @@ async function startServer() {
         auditLogs,
         offlineSales,
         r2CleanupTasks,
+        orderTasks,
+        purchaseOrders,
       ] = await Promise.all([
         store.listProducts(),
         store.listOrders(),
@@ -1992,6 +2007,8 @@ async function startServer() {
         store.listAuditLogs(),
         store.listOfflineSales(2000),
         store.listR2CleanupTasks(),
+        store.listOrderTasks(),
+        store.listPurchaseOrders(),
       ]);
 
       const activeOrders = orders.filter((o) => !o.isDeleted);
@@ -2034,6 +2051,8 @@ async function startServer() {
         inventoryImportBatches,
         offlineSales,
         r2CleanupTasks,
+        orderTasks,
+        purchaseOrders,
       });
     })
   );
@@ -2719,6 +2738,11 @@ async function startServer() {
         isSampleData: Boolean(p.isSampleData),
         images: Array.isArray(p.images) ? p.images.slice(0, 8) : [],
         keywords: Array.isArray(p.keywords) ? p.keywords.slice(0, 30) : [],
+        needsDetailsCompletion:
+          p.priceInr > 0 && finalSku.trim().length > 0
+            ? undefined
+            : Boolean(existing?.needsDetailsCompletion || p.needsDetailsCompletion) || undefined,
+        bulkImportedAt: existing?.bulkImportedAt || p.bulkImportedAt,
         createdAt: existing?.createdAt || p.createdAt || now,
         updatedAt: now,
       };
@@ -5060,6 +5084,1272 @@ async function startServer() {
       res.setHeader('X-Content-Type-Options', 'nosniff');
       res.setHeader('Cache-Control', 'private, no-store');
       res.send(Buffer.from(pdfBytes));
+    })
+  );
+
+  // ==========================================
+  // BULK PRODUCT IMPORT (CATALOG EXTRACT & COMMIT)
+  // ==========================================
+  const bulkCatalogUpload = multer({
+    storage: multer.memoryStorage(),
+    limits: { fileSize: 25 * 1024 * 1024, files: 1 },
+  });
+
+  app.post(
+    '/api/admin/bulk-import/extract',
+    (req, res, next) => {
+      bulkCatalogUpload.single('file')(req, res, (err) => {
+        if (err) {
+          res.status(400).json({
+            error:
+              err instanceof multer.MulterError && err.code === 'LIMIT_FILE_SIZE'
+                ? 'File exceeds maximum allowed size of 25 MB.'
+                : err.message || 'Upload failed.',
+          });
+          return;
+        }
+        next();
+      });
+    },
+    asyncHandler(async (req: AdminRequest, res) => {
+      const file = req.file;
+      if (!file || !file.buffer?.length) {
+        res.status(400).json({ error: 'Please upload a PDF, Excel (.xlsx/.xls), or CSV catalog file.' });
+        return;
+      }
+
+      const filename = String(file.originalname || 'catalog').slice(0, 180);
+      const ext = filename.toLowerCase().split('.').pop() || '';
+      if (!['pdf', 'xlsx', 'xls', 'csv'].includes(ext)) {
+        res.status(400).json({
+          error: 'Unsupported file format. Please upload PDF, Excel (.xlsx / .xls), or CSV files only.',
+        });
+        return;
+      }
+
+      if (ext === 'pdf') {
+        const pdfCheck = await verifyPdfBufferReadable(file.buffer);
+        if (!pdfCheck.readable) {
+          res.status(400).json({ error: pdfCheck.error || 'Invalid or unreadable PDF file.' });
+          return;
+        }
+      } else {
+        const sheetCheck = verifySpreadsheetBufferReadable(file.buffer, filename);
+        if (!sheetCheck.readable) {
+          res.status(400).json({ error: sheetCheck.error || 'Invalid or unreadable spreadsheet file.' });
+          return;
+        }
+      }
+
+      const existingProducts = await getDataStore().listProducts();
+      const result = await extractBulkCatalogProducts({
+        buffer: file.buffer,
+        filename,
+        mimeType: file.mimetype || '',
+        existingProducts,
+      });
+
+      res.json({ ok: true, ...result });
+    })
+  );
+
+  app.post(
+    '/api/admin/bulk-import/commit',
+    asyncHandler(async (req: AdminRequest, res) => {
+      const body = req.body as {
+        items?: Array<{ name?: string; categoryId?: string }>;
+        defaultCategoryId?: string;
+      };
+      const items = Array.isArray(body?.items) ? body.items : [];
+      if (items.length === 0) {
+        res.status(400).json({ error: 'No products selected for import.' });
+        return;
+      }
+      if (items.length > 500) {
+        res.status(400).json({
+          error: 'Please submit at most 500 products per batch chunk.',
+        });
+        return;
+      }
+
+      const summary = await commitBulkImportedProducts({
+        store: getDataStore(),
+        items: items.map((it) => ({
+          name: String(it?.name || ''),
+          categoryId: it?.categoryId ? String(it.categoryId) : undefined,
+        })),
+        defaultCategoryId: body.defaultCategoryId ? String(body.defaultCategoryId) : undefined,
+        adminActor: req.adminUser?.email || 'admin',
+      });
+
+      res.json({ ok: true, summary });
+    })
+  );
+
+  // ==========================================
+  // ORDER & DELIVERY TASK MANAGEMENT
+  // ==========================================
+  app.get(
+    '/api/admin/order-tasks',
+    asyncHandler(async (_req: AdminRequest, res) => {
+      res.setHeader('Cache-Control', 'no-store');
+      const tasks = await getDataStore().listOrderTasks();
+      res.json({ ok: true, tasks });
+    })
+  );
+
+  app.post(
+    '/api/admin/order-tasks',
+    asyncHandler(async (req: AdminRequest, res) => {
+      const store = getDataStore();
+      const body = req.body as Record<string, unknown>;
+      const source = body.source === 'online' ? 'online' : 'offline';
+      const linkedOrderId = body.linkedOrderId ? String(body.linkedOrderId).trim() : undefined;
+      const now = new Date().toISOString();
+      const adminActor = req.adminUser?.email || 'admin';
+
+      // If initializing a task wrapper for an existing online order, reuse existing if present
+      if (source === 'online' && linkedOrderId) {
+        const existingForOrder = await store.getOrderTaskByLinkedOrderId(linkedOrderId);
+        if (existingForOrder) {
+          res.json({ ok: true, task: existingForOrder });
+          return;
+        }
+        const onlineOrder = await store.getOrderById(linkedOrderId);
+        if (!onlineOrder) {
+          res.status(404).json({ error: 'Linked online order not found.' });
+          return;
+        }
+
+        const addr = onlineOrder.shippingAddress;
+        const formattedAddr = [addr?.line1, addr?.line2, addr?.city, addr?.state, addr?.pinCode]
+          .filter(Boolean)
+          .join(', ');
+        const mappedItems = onlineOrder.items.map((it, idx) => ({
+          id: `oline-${idx + 1}`,
+          productId: it.productId,
+          sku: it.sku,
+          productName: it.name,
+          quantity: it.quantity,
+          unitPriceInr: it.unitPriceInr,
+          deliveredQuantity: onlineOrder.status === 'Delivered' ? it.quantity : 0,
+          remainingQuantity: onlineOrder.status === 'Delivered' ? 0 : it.quantity,
+          lineTotalInr: it.lineTotalInr,
+        }));
+        const mappedStatus =
+          onlineOrder.status === 'Delivered'
+            ? 'Delivered'
+            : onlineOrder.status === 'Shipped'
+            ? 'Dispatched'
+            : onlineOrder.status === 'Processing' || onlineOrder.status === 'Confirmed'
+            ? 'Processing'
+            : onlineOrder.status === 'Cancelled'
+            ? 'Cancelled'
+            : 'New';
+
+        const advancePaid =
+          onlineOrder.paymentStatus === 'paid_verified'
+            ? onlineOrder.totalInr
+            : Number(onlineOrder.receivedAmountInr || 0);
+
+        const task = {
+          id: `otask-${crypto.randomUUID().slice(0, 10)}`,
+          source: 'online' as const,
+          linkedOrderId: onlineOrder.id,
+          orderNumber: onlineOrder.orderNumber,
+          customerName: onlineOrder.customerName,
+          customerPhone: onlineOrder.customerPhone,
+          customerAddress: formattedAddr,
+          orderDate: onlineOrder.createdAt.slice(0, 10),
+          deliveryDate: body.deliveryDate ? String(body.deliveryDate).slice(0, 20) : undefined,
+          deliveryInstructions: body.deliveryInstructions
+            ? String(body.deliveryInstructions).slice(0, 500)
+            : onlineOrder.notes || '',
+          assignedStaff: body.assignedStaff ? String(body.assignedStaff).trim().slice(0, 100) : '',
+          status: mappedStatus as import('./src/types/store.ts').OrderTaskStatus,
+          items: mappedItems,
+          totalAmountInr: roundCurrency(onlineOrder.totalInr),
+          advancePaidInr: roundCurrency(Math.max(0, advancePaid)),
+          balanceDueInr: roundCurrency(Math.max(0, onlineOrder.totalInr - advancePaid)),
+          checklist: createDefaultOrderTaskChecklist(),
+          deliveryHistory: [],
+          notes: onlineOrder.notes || '',
+          createdBy: adminActor,
+          updatedBy: adminActor,
+          createdAt: now,
+          updatedAt: now,
+        };
+        await store.saveOrderTask(task);
+        await recordAuditLog(
+          req,
+          'ORDER_TASK_CREATED',
+          'order_task',
+          task.id,
+          `Created delivery task for online order ${task.orderNumber}`
+        );
+        res.status(201).json({ ok: true, task });
+        return;
+      }
+
+      // Manual Offline Order creation — NEVER deducts stock or creates a completed sale!
+      const customerName = String(body.customerName || '').trim().slice(0, 140);
+      if (!customerName) {
+        res.status(400).json({ error: 'Customer name is required.' });
+        return;
+      }
+      const rawItems = Array.isArray(body.items) ? body.items : [];
+      const { items, totalAmountInr } = normalizeOrderTaskItems(
+        rawItems as Array<Partial<import('./src/types/store.ts').OrderTaskLineItem>>
+      );
+      if (items.length === 0) {
+        res.status(400).json({ error: 'Add at least one product to the offline order.' });
+        return;
+      }
+
+      const advancePaidInr = roundCurrency(Math.max(0, Number(body.advancePaidInr) || 0));
+      const balanceDueInr = roundCurrency(Math.max(0, totalAmountInr - advancePaidInr));
+      const requestedStatus = String(body.status || 'New');
+      const status = (ORDER_TASK_STATUSES.includes(
+        requestedStatus as import('./src/types/store.ts').OrderTaskStatus
+      )
+        ? requestedStatus
+        : 'New') as import('./src/types/store.ts').OrderTaskStatus;
+
+      const orderNumber =
+        String(body.orderNumber || '').trim().slice(0, 60) ||
+        `OFF-${new Date().toISOString().slice(0, 10).replace(/-/g, '')}-${crypto
+          .randomBytes(2)
+          .toString('hex')
+          .toUpperCase()}`;
+
+      const task = {
+        id: `otask-${crypto.randomUUID().slice(0, 10)}`,
+        source: 'offline' as const,
+        orderNumber,
+        customerName,
+        customerPhone: String(body.customerPhone || '').trim().slice(0, 40),
+        customerAddress: String(body.customerAddress || '').trim().slice(0, 400),
+        orderDate: String(body.orderDate || now.slice(0, 10)).slice(0, 20),
+        deliveryDate: body.deliveryDate ? String(body.deliveryDate).slice(0, 20) : undefined,
+        deliveryInstructions: body.deliveryInstructions
+          ? String(body.deliveryInstructions).trim().slice(0, 500)
+          : '',
+        assignedStaff: body.assignedStaff ? String(body.assignedStaff).trim().slice(0, 100) : '',
+        status,
+        items,
+        totalAmountInr,
+        advancePaidInr,
+        balanceDueInr,
+        checklist:
+          Array.isArray(body.checklist) && body.checklist.length > 0
+            ? (body.checklist as import('./src/types/store.ts').OrderTaskChecklistItem[])
+            : createDefaultOrderTaskChecklist(),
+        deliveryHistory: [],
+        notes: body.notes ? String(body.notes).trim().slice(0, 800) : '',
+        createdBy: adminActor,
+        updatedBy: adminActor,
+        createdAt: now,
+        updatedAt: now,
+      };
+
+      await store.saveOrderTask(task);
+      await recordAuditLog(
+        req,
+        'OFFLINE_ORDER_TASK_CREATED',
+        'order_task',
+        task.id,
+        `Created manual offline order ${task.orderNumber} for ${task.customerName} (${task.items.length} items, ₹${task.totalAmountInr}; stock NOT deducted on creation)`
+      );
+      res.status(201).json({ ok: true, task });
+    })
+  );
+
+  app.put(
+    '/api/admin/order-tasks/:id',
+    asyncHandler(async (req: AdminRequest, res) => {
+      const store = getDataStore();
+      const id = String(req.params.id || '').trim();
+      const existing = await store.getOrderTaskById(id);
+      if (!existing) {
+        res.status(404).json({ error: 'Order task not found.' });
+        return;
+      }
+
+      const body = req.body as Record<string, unknown>;
+      const now = new Date().toISOString();
+      const adminActor = req.adminUser?.email || 'admin';
+
+      const nextItemsResult = Array.isArray(body.items)
+        ? normalizeOrderTaskItems(
+            body.items as Array<Partial<import('./src/types/store.ts').OrderTaskLineItem>>
+          )
+        : { items: existing.items, totalAmountInr: existing.totalAmountInr };
+
+      const nextAdvance =
+        body.advancePaidInr !== undefined
+          ? roundCurrency(Math.max(0, Number(body.advancePaidInr) || 0))
+          : existing.advancePaidInr;
+      const nextBalance = roundCurrency(Math.max(0, nextItemsResult.totalAmountInr - nextAdvance));
+
+      const requestedStatus = body.status ? String(body.status) : existing.status;
+      const nextStatus = (ORDER_TASK_STATUSES.includes(
+        requestedStatus as import('./src/types/store.ts').OrderTaskStatus
+      )
+        ? requestedStatus
+        : existing.status) as import('./src/types/store.ts').OrderTaskStatus;
+
+      const prevChecklistMap = new Map(existing.checklist.map((c) => [c.id, c]));
+      const nextChecklist = Array.isArray(body.checklist)
+        ? (body.checklist as Array<Partial<import('./src/types/store.ts').OrderTaskChecklistItem>>)
+            .filter((c) => String(c.label || '').trim().length > 0)
+            .map((c, idx) => {
+              const cid = String(c.id || `chk-${idx + 1}`);
+              const prev = prevChecklistMap.get(cid);
+              const completed = Boolean(c.completed);
+              return {
+                id: cid,
+                label: String(c.label || '').trim().slice(0, 160),
+                completed,
+                completedAt: completed
+                  ? prev?.completed
+                    ? prev.completedAt || c.completedAt || now
+                    : now
+                  : undefined,
+                completedBy: completed
+                  ? prev?.completed
+                    ? prev.completedBy || c.completedBy || adminActor
+                    : adminActor
+                  : undefined,
+              };
+            })
+        : existing.checklist;
+
+      const updated = {
+        ...existing,
+        customerName:
+          body.customerName !== undefined
+            ? String(body.customerName).trim().slice(0, 140) || existing.customerName
+            : existing.customerName,
+        customerPhone:
+          body.customerPhone !== undefined
+            ? String(body.customerPhone).trim().slice(0, 40)
+            : existing.customerPhone,
+        customerAddress:
+          body.customerAddress !== undefined
+            ? String(body.customerAddress).trim().slice(0, 400)
+            : existing.customerAddress,
+        orderDate:
+          body.orderDate !== undefined
+            ? String(body.orderDate).slice(0, 20) || existing.orderDate
+            : existing.orderDate,
+        deliveryDate:
+          body.deliveryDate !== undefined
+            ? String(body.deliveryDate).slice(0, 20) || undefined
+            : existing.deliveryDate,
+        deliveryInstructions:
+          body.deliveryInstructions !== undefined
+            ? String(body.deliveryInstructions).trim().slice(0, 500)
+            : existing.deliveryInstructions,
+        assignedStaff:
+          body.assignedStaff !== undefined
+            ? String(body.assignedStaff).trim().slice(0, 100)
+            : existing.assignedStaff,
+        status: nextStatus,
+        items: nextItemsResult.items,
+        totalAmountInr: nextItemsResult.totalAmountInr,
+        advancePaidInr: nextAdvance,
+        balanceDueInr: nextBalance,
+        checklist: nextChecklist,
+        notes:
+          body.notes !== undefined
+            ? String(body.notes).trim().slice(0, 800)
+            : existing.notes,
+        updatedBy: adminActor,
+        updatedAt: now,
+      };
+
+      await store.saveOrderTask(updated);
+      await recordAuditLog(
+        req,
+        'ORDER_TASK_UPDATED',
+        'order_task',
+        updated.id,
+        `Updated order task ${updated.orderNumber} (status: ${updated.status}, staff: ${updated.assignedStaff || 'unassigned'})`
+      );
+      res.json({ ok: true, task: updated });
+    })
+  );
+
+  app.post(
+    '/api/admin/order-tasks/:id/deliver',
+    asyncHandler(async (req: AdminRequest, res) => {
+      const store = getDataStore();
+      const id = String(req.params.id || '').trim();
+      const existing = await store.getOrderTaskById(id);
+      if (!existing) {
+        res.status(404).json({ error: 'Order task not found.' });
+        return;
+      }
+
+      const body = req.body as {
+        deliveries?: Array<{ lineId?: string; quantityDelivered?: number }>;
+        deductStock?: boolean;
+        date?: string;
+        note?: string;
+      };
+      const reqDeliveries = Array.isArray(body.deliveries) ? body.deliveries : [];
+      if (reqDeliveries.length === 0) {
+        res.status(400).json({ error: 'Specify at least one item quantity being delivered.' });
+        return;
+      }
+
+      const deliveryMap = new Map<string, number>();
+      for (const d of reqDeliveries) {
+        const lineId = String(d.lineId || '').trim();
+        const qty = Math.floor(Number(d.quantityDelivered) || 0);
+        if (lineId && qty > 0) {
+          deliveryMap.set(lineId, (deliveryMap.get(lineId) || 0) + qty);
+        }
+      }
+      if (deliveryMap.size === 0) {
+        res.status(400).json({ error: 'Delivery quantities must be positive numbers.' });
+        return;
+      }
+
+      const deductStock = Boolean(body.deductStock);
+      const adminActor = req.adminUser?.email || 'admin';
+      const now = new Date().toISOString();
+      const logItems: import('./src/types/store.ts').OrderDeliveryLogEntry['items'] = [];
+
+      // Validate all requested delivery quantities against remainingQuantity first
+      for (const line of existing.items) {
+        const addQty = deliveryMap.get(line.id) || 0;
+        if (addQty <= 0) continue;
+        if (addQty > line.remainingQuantity) {
+          res.status(400).json({
+            error: `Cannot deliver ${addQty} of "${line.productName}" — only ${line.remainingQuantity} remaining.`,
+          });
+          return;
+        }
+      }
+
+      const nextItems = [];
+      for (const line of existing.items) {
+        const addQty = deliveryMap.get(line.id) || 0;
+        if (addQty <= 0) {
+          nextItems.push(line);
+          continue;
+        }
+
+        let stockDeducted = false;
+        if (deductStock && line.productId && existing.source === 'offline') {
+          await applyInventoryMutation({
+            productIdOrSku: line.productId,
+            operation: 'stock_out',
+            quantity: addQty,
+            reason: `Offline order delivery (${existing.orderNumber} - ${existing.customerName})`,
+            source: 'manual',
+            performedBy: adminActor,
+            referenceId: existing.id,
+          });
+          stockDeducted = true;
+        }
+
+        const nextDelivered = Math.min(line.quantity, line.deliveredQuantity + addQty);
+        const nextRemaining = Math.max(0, line.quantity - nextDelivered);
+        nextItems.push({
+          ...line,
+          deliveredQuantity: nextDelivered,
+          remainingQuantity: nextRemaining,
+        });
+        logItems.push({
+          lineId: line.id,
+          productId: line.productId,
+          productName: line.productName,
+          quantityDelivered: addQty,
+          stockDeducted,
+        });
+      }
+
+      const nextStatus = deriveOrderTaskDeliveryStatus(nextItems, existing.status);
+      const logEntry: import('./src/types/store.ts').OrderDeliveryLogEntry = {
+        id: `del-${crypto.randomUUID().slice(0, 8)}`,
+        date: String(body.date || now.slice(0, 10)).slice(0, 20),
+        items: logItems,
+        note: body.note ? String(body.note).trim().slice(0, 400) : undefined,
+        recordedBy: adminActor,
+        createdAt: now,
+      };
+
+      const updated = {
+        ...existing,
+        items: nextItems,
+        status: nextStatus,
+        deliveryHistory: [logEntry, ...(existing.deliveryHistory || [])],
+        updatedBy: adminActor,
+        updatedAt: now,
+      };
+
+      await store.saveOrderTask(updated);
+      await recordAuditLog(
+        req,
+        'ORDER_TASK_DELIVERY_RECORDED',
+        'order_task',
+        updated.id,
+        `Recorded delivery for ${updated.orderNumber}: ${logItems
+          .map((i) => `${i.productName} x${i.quantityDelivered}${i.stockDeducted ? ' [stock deducted]' : ''}`)
+          .join(', ')}`
+      );
+      res.json({ ok: true, task: updated });
+    })
+  );
+
+  app.delete(
+    '/api/admin/order-tasks/:id',
+    asyncHandler(async (req: AdminRequest, res) => {
+      const store = getDataStore();
+      const id = String(req.params.id || '').trim();
+      const existing = await store.getOrderTaskById(id);
+      if (!existing) {
+        res.status(404).json({ error: 'Order task not found.' });
+        return;
+      }
+      await store.deleteOrderTask(id);
+      await recordAuditLog(
+        req,
+        'ORDER_TASK_DELETED',
+        'order_task',
+        id,
+        `Deleted order task ${existing.orderNumber} (${existing.customerName})`
+      );
+      res.json({ ok: true });
+    })
+  );
+
+  // ==========================================
+  // PURCHASE ORDER (PO) MANAGEMENT
+  // ==========================================
+  const poAttachmentUpload = multer({
+    storage: multer.memoryStorage(),
+    limits: { fileSize: 15 * 1024 * 1024, files: 1 },
+  });
+
+  app.get(
+    '/api/admin/purchase-orders',
+    asyncHandler(async (_req: AdminRequest, res) => {
+      res.setHeader('Cache-Control', 'no-store');
+      const purchaseOrders = await getDataStore().listPurchaseOrders();
+      res.json({ ok: true, purchaseOrders });
+    })
+  );
+
+  app.post(
+    '/api/admin/purchase-orders',
+    asyncHandler(async (req: AdminRequest, res) => {
+      const store = getDataStore();
+      const body = req.body as Record<string, unknown>;
+      const poNumber = String(body.poNumber || '').trim().slice(0, 80);
+      const customerName = String(body.customerName || '').trim().slice(0, 160);
+      if (!poNumber) {
+        res.status(400).json({ error: 'PO Number is required.' });
+        return;
+      }
+      if (!customerName) {
+        res.status(400).json({ error: 'Customer / Organization Name is required.' });
+        return;
+      }
+      const rawItems = Array.isArray(body.items) ? body.items : [];
+      if (rawItems.length === 0) {
+        res.status(400).json({ error: 'Add at least one product line to the Purchase Order.' });
+        return;
+      }
+
+      const now = new Date().toISOString();
+      const adminActor = req.adminUser?.email || 'admin';
+      const reqStatus = String(body.status || 'Received');
+      const safeStatus = (PURCHASE_ORDER_STATUSES.includes(
+        reqStatus as import('./src/types/store.ts').PurchaseOrderStatus
+      )
+        ? reqStatus
+        : 'Received') as import('./src/types/store.ts').PurchaseOrderStatus;
+
+      const calc = recalculatePurchaseOrderFinancials(
+        rawItems as Array<Partial<import('./src/types/store.ts').PurchaseOrderItem>>,
+        [],
+        safeStatus
+      );
+      if (calc.items.length === 0) {
+        res.status(400).json({ error: 'Add at least one valid product name to the Purchase Order.' });
+        return;
+      }
+
+      const po: import('./src/types/store.ts').PurchaseOrder = {
+        id: `po-${crypto.randomUUID().slice(0, 10)}`,
+        poNumber,
+        poDate: String(body.poDate || now.slice(0, 10)).slice(0, 20),
+        quotationNumber: String(body.quotationNumber || '').trim().slice(0, 80),
+        quotationDate: String(body.quotationDate || '').trim().slice(0, 20),
+        linkedQuoteOrderId: body.linkedQuoteOrderId
+          ? String(body.linkedQuoteOrderId).trim().slice(0, 100)
+          : undefined,
+        customerName,
+        customerContact: String(body.customerContact || '').trim().slice(0, 140),
+        customerPhone: String(body.customerPhone || '').trim().slice(0, 40),
+        customerEmail: String(body.customerEmail || '').trim().slice(0, 140),
+        customerGstin: String(body.customerGstin || '').trim().toUpperCase().slice(0, 20),
+        deliveryAddress: String(body.deliveryAddress || '').trim().slice(0, 500),
+        expectedDeliveryDate: String(body.expectedDeliveryDate || '').trim().slice(0, 20),
+        paymentTerms: String(body.paymentTerms || '').trim().slice(0, 240),
+        notes: String(body.notes || '').trim().slice(0, 1000),
+        status: calc.status,
+        items: calc.items,
+        subtotalInr: calc.subtotalInr,
+        totalDiscountInr: calc.totalDiscountInr,
+        totalGstInr: calc.totalGstInr,
+        grandTotalInr: calc.grandTotalInr,
+        amountReceivedInr: calc.amountReceivedInr,
+        balanceDueInr: calc.balanceDueInr,
+        payments: [],
+        deliveries: [],
+        attachments: [],
+        createdBy: adminActor,
+        updatedBy: adminActor,
+        createdAt: now,
+        updatedAt: now,
+      };
+
+      await store.savePurchaseOrder(po);
+      await recordAuditLog(
+        req,
+        'PURCHASE_ORDER_CREATED',
+        'purchase_order',
+        po.id,
+        `Created PO ${po.poNumber} for ${po.customerName} (${po.items.length} items, Grand Total ₹${po.grandTotalInr})`
+      );
+      res.status(201).json({ ok: true, purchaseOrder: po });
+    })
+  );
+
+  app.put(
+    '/api/admin/purchase-orders/:id',
+    asyncHandler(async (req: AdminRequest, res) => {
+      const store = getDataStore();
+      const id = String(req.params.id || '').trim();
+      const existing = await store.getPurchaseOrderById(id);
+      if (!existing) {
+        res.status(404).json({ error: 'Purchase Order not found.' });
+        return;
+      }
+
+      const body = req.body as Record<string, unknown>;
+      const now = new Date().toISOString();
+      const adminActor = req.adminUser?.email || 'admin';
+
+      const reqStatus = body.status ? String(body.status) : existing.status;
+      const safeStatus = (PURCHASE_ORDER_STATUSES.includes(
+        reqStatus as import('./src/types/store.ts').PurchaseOrderStatus
+      )
+        ? reqStatus
+        : existing.status) as import('./src/types/store.ts').PurchaseOrderStatus;
+
+      const rawItems = Array.isArray(body.items) ? body.items : existing.items;
+      const calc = recalculatePurchaseOrderFinancials(
+        rawItems as Array<Partial<import('./src/types/store.ts').PurchaseOrderItem>>,
+        existing.payments || [],
+        safeStatus
+      );
+      if (calc.items.length === 0) {
+        res.status(400).json({ error: 'Purchase Order must contain at least one product.' });
+        return;
+      }
+
+      const updated: import('./src/types/store.ts').PurchaseOrder = {
+        ...existing,
+        poNumber:
+          body.poNumber !== undefined
+            ? String(body.poNumber).trim().slice(0, 80) || existing.poNumber
+            : existing.poNumber,
+        poDate:
+          body.poDate !== undefined
+            ? String(body.poDate).trim().slice(0, 20) || existing.poDate
+            : existing.poDate,
+        quotationNumber:
+          body.quotationNumber !== undefined
+            ? String(body.quotationNumber).trim().slice(0, 80)
+            : existing.quotationNumber,
+        quotationDate:
+          body.quotationDate !== undefined
+            ? String(body.quotationDate).trim().slice(0, 20)
+            : existing.quotationDate,
+        linkedQuoteOrderId:
+          body.linkedQuoteOrderId !== undefined
+            ? String(body.linkedQuoteOrderId).trim().slice(0, 100) || undefined
+            : existing.linkedQuoteOrderId,
+        customerName:
+          body.customerName !== undefined
+            ? String(body.customerName).trim().slice(0, 160) || existing.customerName
+            : existing.customerName,
+        customerContact:
+          body.customerContact !== undefined
+            ? String(body.customerContact).trim().slice(0, 140)
+            : existing.customerContact,
+        customerPhone:
+          body.customerPhone !== undefined
+            ? String(body.customerPhone).trim().slice(0, 40)
+            : existing.customerPhone,
+        customerEmail:
+          body.customerEmail !== undefined
+            ? String(body.customerEmail).trim().slice(0, 140)
+            : existing.customerEmail,
+        customerGstin:
+          body.customerGstin !== undefined
+            ? String(body.customerGstin).trim().toUpperCase().slice(0, 20)
+            : existing.customerGstin,
+        deliveryAddress:
+          body.deliveryAddress !== undefined
+            ? String(body.deliveryAddress).trim().slice(0, 500)
+            : existing.deliveryAddress,
+        expectedDeliveryDate:
+          body.expectedDeliveryDate !== undefined
+            ? String(body.expectedDeliveryDate).trim().slice(0, 20)
+            : existing.expectedDeliveryDate,
+        paymentTerms:
+          body.paymentTerms !== undefined
+            ? String(body.paymentTerms).trim().slice(0, 240)
+            : existing.paymentTerms,
+        notes:
+          body.notes !== undefined
+            ? String(body.notes).trim().slice(0, 1000)
+            : existing.notes,
+        status:
+          body.status && PURCHASE_ORDER_STATUSES.includes(body.status as import('./src/types/store.ts').PurchaseOrderStatus)
+            ? (body.status as import('./src/types/store.ts').PurchaseOrderStatus)
+            : calc.status,
+        items: calc.items,
+        subtotalInr: calc.subtotalInr,
+        totalDiscountInr: calc.totalDiscountInr,
+        totalGstInr: calc.totalGstInr,
+        grandTotalInr: calc.grandTotalInr,
+        amountReceivedInr: calc.amountReceivedInr,
+        balanceDueInr: calc.balanceDueInr,
+        updatedBy: adminActor,
+        updatedAt: now,
+      };
+
+      await store.savePurchaseOrder(updated);
+      await recordAuditLog(
+        req,
+        'PURCHASE_ORDER_UPDATED',
+        'purchase_order',
+        updated.id,
+        `Updated PO ${updated.poNumber} (Grand Total ₹${updated.grandTotalInr}, Balance ₹${updated.balanceDueInr}, Status ${updated.status})`
+      );
+      res.json({ ok: true, purchaseOrder: updated });
+    })
+  );
+
+  app.post(
+    '/api/admin/purchase-orders/:id/payments',
+    asyncHandler(async (req: AdminRequest, res) => {
+      const store = getDataStore();
+      const id = String(req.params.id || '').trim();
+      const existing = await store.getPurchaseOrderById(id);
+      if (!existing) {
+        res.status(404).json({ error: 'Purchase Order not found.' });
+        return;
+      }
+
+      const body = req.body as {
+        date?: string;
+        amountInr?: number;
+        method?: import('./src/types/store.ts').PurchaseOrderPaymentMethod;
+        reference?: string;
+        notes?: string;
+      };
+      const amountInr = roundCurrency(Number(body.amountInr) || 0);
+      if (amountInr <= 0 || !Number.isFinite(amountInr)) {
+        res.status(400).json({ error: 'Enter a valid positive payment amount.' });
+        return;
+      }
+
+      const now = new Date().toISOString();
+      const adminActor = req.adminUser?.email || 'admin';
+      const allowedMethods: import('./src/types/store.ts').PurchaseOrderPaymentMethod[] = [
+        'Cash',
+        'UPI',
+        'Bank Transfer / NEFT',
+        'Cheque',
+        'Card',
+        'Other',
+      ];
+      const method = allowedMethods.includes(body.method as import('./src/types/store.ts').PurchaseOrderPaymentMethod)
+        ? (body.method as import('./src/types/store.ts').PurchaseOrderPaymentMethod)
+        : 'Bank Transfer / NEFT';
+
+      const payment: import('./src/types/store.ts').PurchaseOrderPayment = {
+        id: `pmt-${crypto.randomUUID().slice(0, 8)}`,
+        date: String(body.date || now.slice(0, 10)).slice(0, 20),
+        amountInr,
+        method,
+        reference: body.reference ? String(body.reference).trim().slice(0, 120) : undefined,
+        notes: body.notes ? String(body.notes).trim().slice(0, 300) : undefined,
+        recordedBy: adminActor,
+        createdAt: now,
+      };
+
+      const nextPayments = [...(existing.payments || []), payment];
+      const calc = recalculatePurchaseOrderFinancials(existing.items, nextPayments, existing.status);
+
+      const updated: import('./src/types/store.ts').PurchaseOrder = {
+        ...existing,
+        payments: nextPayments,
+        amountReceivedInr: calc.amountReceivedInr,
+        balanceDueInr: calc.balanceDueInr,
+        status: calc.status,
+        updatedBy: adminActor,
+        updatedAt: now,
+      };
+
+      await store.savePurchaseOrder(updated);
+      await recordAuditLog(
+        req,
+        'PURCHASE_ORDER_PAYMENT_ADDED',
+        'purchase_order',
+        updated.id,
+        `Recorded ₹${amountInr} (${method}) payment on PO ${updated.poNumber}. Balance Due: ₹${updated.balanceDueInr}`
+      );
+      res.json({ ok: true, purchaseOrder: updated, payment });
+    })
+  );
+
+  app.delete(
+    '/api/admin/purchase-orders/:id/payments/:paymentId',
+    asyncHandler(async (req: AdminRequest, res) => {
+      const store = getDataStore();
+      const id = String(req.params.id || '').trim();
+      const paymentId = String(req.params.paymentId || '').trim();
+      const existing = await store.getPurchaseOrderById(id);
+      if (!existing) {
+        res.status(404).json({ error: 'Purchase Order not found.' });
+        return;
+      }
+
+      const nextPayments = (existing.payments || []).filter((p) => p.id !== paymentId);
+      if (nextPayments.length === (existing.payments || []).length) {
+        res.status(404).json({ error: 'Payment entry not found.' });
+        return;
+      }
+
+      const now = new Date().toISOString();
+      const adminActor = req.adminUser?.email || 'admin';
+      const baseStatus =
+        existing.status === 'Fully Paid' || existing.status === 'Partially Paid'
+          ? 'Processing'
+          : existing.status;
+      const calc = recalculatePurchaseOrderFinancials(existing.items, nextPayments, baseStatus);
+
+      const updated: import('./src/types/store.ts').PurchaseOrder = {
+        ...existing,
+        payments: nextPayments,
+        amountReceivedInr: calc.amountReceivedInr,
+        balanceDueInr: calc.balanceDueInr,
+        status: calc.status,
+        updatedBy: adminActor,
+        updatedAt: now,
+      };
+
+      await store.savePurchaseOrder(updated);
+      await recordAuditLog(
+        req,
+        'PURCHASE_ORDER_PAYMENT_DELETED',
+        'purchase_order',
+        updated.id,
+        `Removed payment ${paymentId} from PO ${updated.poNumber}. Balance Due: ₹${updated.balanceDueInr}`
+      );
+      res.json({ ok: true, purchaseOrder: updated });
+    })
+  );
+
+  app.post(
+    '/api/admin/purchase-orders/:id/deliveries',
+    asyncHandler(async (req: AdminRequest, res) => {
+      const store = getDataStore();
+      const id = String(req.params.id || '').trim();
+      const existing = await store.getPurchaseOrderById(id);
+      if (!existing) {
+        res.status(404).json({ error: 'Purchase Order not found.' });
+        return;
+      }
+
+      const body = req.body as {
+        deliveries?: Array<{ itemId?: string; quantityDelivered?: number }>;
+        date?: string;
+        challanOrRef?: string;
+        note?: string;
+      };
+      const reqList = Array.isArray(body.deliveries) ? body.deliveries : [];
+      const addMap = new Map<string, number>();
+      for (const entry of reqList) {
+        const itemId = String(entry.itemId || '').trim();
+        const qty = Number(entry.quantityDelivered) || 0;
+        if (itemId && qty > 0) {
+          addMap.set(itemId, roundCurrency((addMap.get(itemId) || 0) + qty));
+        }
+      }
+      if (addMap.size === 0) {
+        res.status(400).json({ error: 'Enter a positive delivered quantity for at least one item.' });
+        return;
+      }
+
+      for (const item of existing.items) {
+        const addQty = addMap.get(item.id) || 0;
+        if (addQty > item.remainingQuantity + 0.0001) {
+          res.status(400).json({
+            error: `Delivered quantity (${addQty}) exceeds remaining quantity (${item.remainingQuantity}) for "${item.productName}".`,
+          });
+          return;
+        }
+      }
+
+      const logItems: import('./src/types/store.ts').PurchaseOrderDeliveryEntry['items'] = [];
+      const nextItems = existing.items.map((item) => {
+        const addQty = addMap.get(item.id) || 0;
+        if (addQty <= 0) return item;
+        const deliveredQuantity = roundCurrency(Math.min(item.orderedQuantity, item.deliveredQuantity + addQty));
+        const remainingQuantity = roundCurrency(Math.max(0, item.orderedQuantity - deliveredQuantity));
+        logItems.push({
+          itemId: item.id,
+          productName: item.productName,
+          quantityDelivered: addQty,
+        });
+        return {
+          ...item,
+          deliveredQuantity,
+          remainingQuantity,
+        };
+      });
+
+      const now = new Date().toISOString();
+      const adminActor = req.adminUser?.email || 'admin';
+      const deliveryEntry: import('./src/types/store.ts').PurchaseOrderDeliveryEntry = {
+        id: `podel-${crypto.randomUUID().slice(0, 8)}`,
+        date: String(body.date || now.slice(0, 10)).slice(0, 20),
+        items: logItems,
+        challanOrRef: body.challanOrRef ? String(body.challanOrRef).trim().slice(0, 100) : undefined,
+        note: body.note ? String(body.note).trim().slice(0, 400) : undefined,
+        recordedBy: adminActor,
+        createdAt: now,
+      };
+
+      const totalOrdered = nextItems.reduce((s, it) => s + it.orderedQuantity, 0);
+      const totalDelivered = nextItems.reduce((s, it) => s + it.deliveredQuantity, 0);
+      let nextStatus = existing.status;
+      if (nextStatus !== 'Cancelled' && nextStatus !== 'Fully Paid') {
+        nextStatus =
+          totalOrdered > 0 && totalDelivered >= totalOrdered - 0.0001
+            ? 'Fully Delivered'
+            : 'Partially Delivered';
+      }
+
+      const updated: import('./src/types/store.ts').PurchaseOrder = {
+        ...existing,
+        items: nextItems,
+        deliveries: [deliveryEntry, ...(existing.deliveries || [])],
+        status: nextStatus,
+        updatedBy: adminActor,
+        updatedAt: now,
+      };
+
+      await store.savePurchaseOrder(updated);
+      await recordAuditLog(
+        req,
+        'PURCHASE_ORDER_DELIVERY_RECORDED',
+        'purchase_order',
+        updated.id,
+        `Recorded partial/full delivery on PO ${updated.poNumber}: ${logItems
+          .map((i) => `${i.productName} x${i.quantityDelivered}`)
+          .join(', ')}`
+      );
+      res.json({ ok: true, purchaseOrder: updated, delivery: deliveryEntry });
+    })
+  );
+
+  app.post(
+    '/api/admin/purchase-orders/:id/attachments',
+    (req, res, next) => {
+      poAttachmentUpload.single('file')(req, res, (err) => {
+        if (err) {
+          res.status(400).json({
+            error:
+              err instanceof multer.MulterError && err.code === 'LIMIT_FILE_SIZE'
+                ? 'Attachment exceeds maximum allowed size of 15 MB.'
+                : err.message || 'Upload failed.',
+          });
+          return;
+        }
+        next();
+      });
+    },
+    asyncHandler(async (req: AdminRequest, res) => {
+      const store = getDataStore();
+      const id = String(req.params.id || '').trim();
+      const existing = await store.getPurchaseOrderById(id);
+      if (!existing) {
+        res.status(404).json({ error: 'Purchase Order not found.' });
+        return;
+      }
+
+      const file = req.file;
+      if (!file || !file.buffer?.length) {
+        res.status(400).json({ error: 'Please select a PDF or image file to attach.' });
+        return;
+      }
+
+      const originalName = String(file.originalname || 'po-document.pdf').slice(0, 140);
+      const ext = originalName.toLowerCase().split('.').pop() || '';
+      const isPdf = ext === 'pdf' || file.mimetype === 'application/pdf';
+      const isImg = ['png', 'jpg', 'jpeg', 'webp'].includes(ext);
+
+      if (!isPdf && !isImg) {
+        res.status(400).json({ error: 'Only PDF, PNG, JPEG, or WebP files can be attached to a PO.' });
+        return;
+      }
+
+      if (isPdf) {
+        const check = await verifyPdfBufferReadable(file.buffer);
+        if (!check.readable) {
+          res.status(400).json({ error: check.error || 'Uploaded PDF is not valid.' });
+          return;
+        }
+      } else {
+        const check = verifyImageBufferReadable(file.buffer, originalName);
+        if (!check.readable) {
+          res.status(400).json({ error: check.error || 'Uploaded image is not valid.' });
+          return;
+        }
+      }
+
+      const attId = `poatt-${crypto.randomUUID().slice(0, 10)}`;
+      const safeName = originalName.replace(/[^a-zA-Z0-9._-]/g, '_');
+      const contentType = isPdf
+        ? 'application/pdf'
+        : ext === 'png'
+        ? 'image/png'
+        : ext === 'webp'
+        ? 'image/webp'
+        : 'image/jpeg';
+
+      let storageKey: string;
+      let bucketType: 'private' | 'local';
+
+      if (isR2Configured()) {
+        const targetKey = `purchase-orders/${existing.id}/${attId}-${safeName}`;
+        const uploaded = await uploadPrivateFileToR2({
+          storageKey: targetKey,
+          buffer: file.buffer,
+          contentType,
+        });
+        storageKey = uploaded.storageKey || targetKey;
+        bucketType = 'private';
+      } else {
+        if (process.env.NODE_ENV === 'production') {
+          res.status(503).json({
+            error:
+              'Cloudflare R2 storage is required in production to persist Purchase Order documents. Please configure R2 environment variables.',
+          });
+          return;
+        }
+        const localDir = path.resolve(UPLOADS_ROOT_DIR, 'purchase_orders', existing.id);
+        fs.mkdirSync(localDir, { recursive: true });
+        const localFile = `${attId}-${safeName}`;
+        fs.writeFileSync(path.resolve(localDir, localFile), file.buffer);
+        storageKey = `purchase_orders/${existing.id}/${localFile}`;
+        bucketType = 'local';
+      }
+
+      const now = new Date().toISOString();
+      const adminActor = req.adminUser?.email || 'admin';
+      const attachment: import('./src/types/store.ts').PurchaseOrderAttachment = {
+        id: attId,
+        filename: originalName,
+        mimeType: contentType,
+        sizeBytes: file.buffer.byteLength,
+        storageKey,
+        bucketType,
+        uploadedAt: now,
+        uploadedBy: adminActor,
+      };
+
+      const updated: import('./src/types/store.ts').PurchaseOrder = {
+        ...existing,
+        attachments: [attachment, ...(existing.attachments || [])],
+        updatedBy: adminActor,
+        updatedAt: now,
+      };
+
+      await store.savePurchaseOrder(updated);
+      await recordAuditLog(
+        req,
+        'PURCHASE_ORDER_ATTACHMENT_UPLOADED',
+        'purchase_order',
+        updated.id,
+        `Uploaded customer PO document "${originalName}" (${bucketType}) to PO ${updated.poNumber}`
+      );
+      res.status(201).json({ ok: true, purchaseOrder: updated, attachment });
+    })
+  );
+
+  app.get(
+    '/api/admin/purchase-orders/:id/attachments/:attachmentId',
+    asyncHandler(async (req: AdminRequest, res) => {
+      const store = getDataStore();
+      const id = String(req.params.id || '').trim();
+      const attachmentId = String(req.params.attachmentId || '').trim();
+      const existing = await store.getPurchaseOrderById(id);
+      if (!existing) {
+        res.status(404).json({ error: 'Purchase Order not found.' });
+        return;
+      }
+      const att = (existing.attachments || []).find((a) => a.id === attachmentId);
+      if (!att || !att.storageKey) {
+        res.status(404).json({ error: 'Attachment not found.' });
+        return;
+      }
+
+      let fileBuf: Buffer;
+      if (att.bucketType === 'private') {
+        const fetched = await getR2ObjectBuffer('private', att.storageKey);
+        if (!fetched) {
+          res.status(404).json({ error: 'Attachment file is missing from R2 storage.' });
+          return;
+        }
+        fileBuf = fetched.buffer;
+      } else {
+        const fullPath = resolveSafeUploadPath(att.storageKey);
+        if (!fullPath || !fs.existsSync(fullPath)) {
+          res.status(404).json({ error: 'Attachment file not found on local preview storage.' });
+          return;
+        }
+        fileBuf = fs.readFileSync(fullPath);
+      }
+
+      const safeDownloadName = att.filename.replace(/[^a-zA-Z0-9._-]/g, '_');
+      res.setHeader('Content-Type', att.mimeType || 'application/octet-stream');
+      res.setHeader(
+        'Content-Disposition',
+        req.query.download === '1'
+          ? `attachment; filename="${safeDownloadName}"`
+          : `inline; filename="${safeDownloadName}"`
+      );
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Cache-Control', 'private, no-store');
+      res.send(fileBuf);
+    })
+  );
+
+  app.delete(
+    '/api/admin/purchase-orders/:id/attachments/:attachmentId',
+    asyncHandler(async (req: AdminRequest, res) => {
+      const store = getDataStore();
+      const id = String(req.params.id || '').trim();
+      const attachmentId = String(req.params.attachmentId || '').trim();
+      const existing = await store.getPurchaseOrderById(id);
+      if (!existing) {
+        res.status(404).json({ error: 'Purchase Order not found.' });
+        return;
+      }
+      const att = (existing.attachments || []).find((a) => a.id === attachmentId);
+      if (!att) {
+        res.status(404).json({ error: 'Attachment not found.' });
+        return;
+      }
+
+      if (att.storageKey) {
+        if (att.bucketType === 'private' && isR2Configured()) {
+          await deleteR2Object('private', att.storageKey);
+        } else if (att.bucketType === 'local') {
+          const fullPath = resolveSafeUploadPath(att.storageKey);
+          if (fullPath && fs.existsSync(fullPath)) {
+            fs.unlinkSync(fullPath);
+          }
+        }
+      }
+
+      const now = new Date().toISOString();
+      const adminActor = req.adminUser?.email || 'admin';
+      const updated: import('./src/types/store.ts').PurchaseOrder = {
+        ...existing,
+        attachments: (existing.attachments || []).filter((a) => a.id !== attachmentId),
+        updatedBy: adminActor,
+        updatedAt: now,
+      };
+      await store.savePurchaseOrder(updated);
+      res.json({ ok: true, purchaseOrder: updated });
+    })
+  );
+
+  app.get(
+    '/api/admin/purchase-orders/:id/pdf',
+    asyncHandler(async (req: AdminRequest, res) => {
+      const store = getDataStore();
+      const id = String(req.params.id || '').trim();
+      const po = await store.getPurchaseOrderById(id);
+      if (!po) {
+        res.status(404).json({ error: 'Purchase Order not found.' });
+        return;
+      }
+      const settings = await store.getStoreSettingsRow();
+      const pdfBytes = await buildPurchaseOrderPdf(po, settings);
+      const safePoNum = po.poNumber.replace(/[^a-zA-Z0-9_-]/g, '_');
+
+      res.setHeader('Content-Type', 'application/pdf');
+      res.setHeader(
+        'Content-Disposition',
+        req.query.download === '1'
+          ? `attachment; filename="PO-${safePoNum}.pdf"`
+          : `inline; filename="PO-${safePoNum}.pdf"`
+      );
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Cache-Control', 'private, no-store');
+      res.send(Buffer.from(pdfBytes));
+    })
+  );
+
+  app.delete(
+    '/api/admin/purchase-orders/:id',
+    asyncHandler(async (req: AdminRequest, res) => {
+      const store = getDataStore();
+      const id = String(req.params.id || '').trim();
+      const existing = await store.getPurchaseOrderById(id);
+      if (!existing) {
+        res.status(404).json({ error: 'Purchase Order not found.' });
+        return;
+      }
+
+      // Clean up any R2/local attachments belonging exclusively to this PO
+      for (const att of existing.attachments || []) {
+        if (!att.storageKey) continue;
+        try {
+          if (att.bucketType === 'private' && isR2Configured()) {
+            await deleteR2Object('private', att.storageKey);
+          } else if (att.bucketType === 'local') {
+            const fullPath = resolveSafeUploadPath(att.storageKey);
+            if (fullPath && fs.existsSync(fullPath)) fs.unlinkSync(fullPath);
+          }
+        } catch {
+          // Non-fatal cleanup error during PO deletion
+        }
+      }
+
+      await store.deletePurchaseOrder(id);
+      await recordAuditLog(
+        req,
+        'PURCHASE_ORDER_DELETED',
+        'purchase_order',
+        id,
+        `Deleted PO ${existing.poNumber} (${existing.customerName})`
+      );
+      res.json({ ok: true });
     })
   );
 

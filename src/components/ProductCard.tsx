@@ -16,7 +16,8 @@ export function formatInr(amount: number): string {
 
 export function ProductCard({ product }: { product: Product }) {
   const { navigate, addToCart } = useStore();
-  const isUnconfirmed = product.availability === 'unconfirmed';
+  const isUnpriced = product.priceInr <= 0 || Boolean(product.needsDetailsCompletion);
+  const isUnconfirmed = product.availability === 'unconfirmed' || isUnpriced;
   const isOut = !isUnconfirmed && (product.availability === 'out_of_stock' || product.stockQuantity <= 0);
 
   const availabilityLabel = isUnconfirmed
@@ -43,9 +44,13 @@ export function ProductCard({ product }: { product: Product }) {
 
       <div className="p-5 flex-1 flex flex-col">
         <div className="text-xs text-slate-500 dark:text-slate-400 flex items-center gap-1.5 mb-1.5 truncate">
-          <span className="font-medium text-slate-700 dark:text-slate-300 truncate">{product.brand}</span>
-          <span aria-hidden="true">·</span>
-          <span className="truncate">{product.categoryName}</span>
+          {product.brand && (
+            <>
+              <span className="font-medium text-slate-700 dark:text-slate-300 truncate">{product.brand}</span>
+              <span aria-hidden="true">·</span>
+            </>
+          )}
+          <span className="truncate">{product.categoryName || 'Uncategorized'}</span>
         </div>
 
         <button
@@ -56,15 +61,13 @@ export function ProductCard({ product }: { product: Product }) {
           {product.name}
         </button>
 
-        <div className="mt-2 text-xs font-mono tabular-nums text-slate-500 dark:text-slate-400 flex flex-wrap items-center gap-x-2 gap-y-1">
-          <span>SKU: {product.sku}</span>
-          {product.packagingSize && (
-            <>
-              <span aria-hidden="true">·</span>
-              <span className="truncate">{product.packagingSize}</span>
-            </>
-          )}
-        </div>
+        {(product.sku || product.packagingSize) && (
+          <div className="mt-2 text-xs font-mono tabular-nums text-slate-500 dark:text-slate-400 flex flex-wrap items-center gap-x-2 gap-y-1">
+            {product.sku && <span>SKU: {product.sku}</span>}
+            {product.sku && product.packagingSize && <span aria-hidden="true">·</span>}
+            {product.packagingSize && <span className="truncate">{product.packagingSize}</span>}
+          </div>
+        )}
 
         {product.safetyClass !== 'standard' && (
           <div className="mt-2.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs">
@@ -80,7 +83,7 @@ export function ProductCard({ product }: { product: Product }) {
         <div className="mt-auto pt-4 border-t border-slate-100 dark:border-slate-800 flex items-end justify-between gap-3">
           <div>
             <div className="font-mono tabular-nums text-lg font-semibold text-[#0F2547] dark:text-slate-100">
-              {formatInr(product.priceInr)}
+              {isUnpriced ? 'Price on Request' : formatInr(product.priceInr)}
             </div>
             <div
               className={`text-xs font-medium ${
